@@ -150,6 +150,11 @@ def _seed_ssd_then_evict_hbm(mgr: ReplicaKVCacheManager, hashes: list[int],
     )
     assert mgr.allocate_slots(seeder, num_tokens=num_blocks * bs,
                              new_computed_blocks=[]) is not None
+    # Phase 2 store-hook migration (修订点3): the incremental SSD store no
+    # longer fires from allocate_slots; it is batch-boundary driven via
+    # plan_store_for_batch. Drive it here to materialize the SSD writes that
+    # phase 1 asserted happened inside allocate_slots.
+    mgr.plan_store_for_batch([seeder], is_decode_batch=False)
     for h in hashes:
         assert mgr.ssd_tier.contains(h), f"seeder did not store hash {h} to SSD"
     mgr.free(seeder)
@@ -227,9 +232,12 @@ def test_store_chunk_increment() -> None:
                    blocks_per_chunk=1)
     req = _req(1, num_prefill_tokens=48, block_hash_ids=[11, 22, 33])
     # First allocate_slots: full prefill of 48 tokens -> num_full_blocks = 3.
-    # All 3 newly-completed full blocks are fanned out to SSD in this call.
+    # All 3 newly-completed full blocks are fanned out to SSD at the batch
+    # boundary (plan_store_for_batch), NOT inside allocate_slots (phase 2
+    # store-hook migration).
     new = mgr.allocate_slots(req, num_tokens=48, new_computed_blocks=[])
     assert new is not None
+    mgr.plan_store_for_batch([req], is_decode_batch=False)
     assert mgr.ssd_tier.contains(11)
     assert mgr.ssd_tier.contains(22)
     assert mgr.ssd_tier.contains(33)
@@ -248,6 +256,7 @@ def test_store_chunk_increment() -> None:
     r2 = _req(2, num_prefill_tokens=48, block_hash_ids=[111, 222, 333])
     # Step A: first 16 tokens -> 1 full block (cursor 0 -> 1, only 111 stored).
     mgr2.allocate_slots(r2, num_tokens=16, new_computed_blocks=[])
+    mgr2.plan_store_for_batch([r2], is_decode_batch=False)
     assert mgr2.ssd_tier.contains(111)
     assert mgr2._next_stored_chunk_idx[r2.id] == 1
     assert not mgr2.ssd_tier.contains(222)
@@ -255,11 +264,13 @@ def test_store_chunk_increment() -> None:
     # Cursor advances 1 -> 2; only 222 is newly stored (111 deduped).
     r2.num_processed_tokens = 16
     mgr2.allocate_slots(r2, num_tokens=16, new_computed_blocks=[])
+    mgr2.plan_store_for_batch([r2], is_decode_batch=False)
     assert mgr2.ssd_tier.contains(222)
     assert mgr2._next_stored_chunk_idx[r2.id] == 2
     # Step C: final 16 -> 3 full blocks; cursor 2 -> 3.
     r2.num_processed_tokens = 32
     mgr2.allocate_slots(r2, num_tokens=16, new_computed_blocks=[])
+    mgr2.plan_store_for_batch([r2], is_decode_batch=False)
     assert mgr2.ssd_tier.contains(333)
     assert mgr2._next_stored_chunk_idx[r2.id] == 3
     assert mgr2.ssd_tier.num_stored_blocks == 3

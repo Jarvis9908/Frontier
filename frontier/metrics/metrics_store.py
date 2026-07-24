@@ -3053,12 +3053,24 @@ class MetricsStore:
                     RequestMetricsTimeDistributions.TTFT_KV_TRANSFER
                 ].put(request.id, request.kv_cache_transfer_time)
 
+                # Phase 2 multi-tier SSD->GPU load time (design J2). Adds into
+                # the TTFT breakdown: a below-hit admit-defer (P2.2) stalls the
+                # request before it can join running, so that load window is part
+                # of TTFT but not prefill execution nor PD KV transfer.
+                kv_tier_load_time = getattr(request, "kv_tier_load_time", 0.0)
+                self._request_metrics_time_distributions[
+                    RequestMetricsTimeDistributions.TTFT_KV_TIER_LOAD
+                ].put(request.id, kv_tier_load_time)
+
                 # Legacy TTFT residual kept for backward-compatible reporting.
                 # This is no longer the canonical first pure decode latency.
                 # Use decode_first_token_latency for the actual first pure decode
                 # token duration after TTFT re-anchoring.
                 ttft_decode_first = (
-                    ttft_value - prefill_exec_time - request.kv_cache_transfer_time
+                    ttft_value
+                    - prefill_exec_time
+                    - request.kv_cache_transfer_time
+                    - kv_tier_load_time
                 )
                 self._request_metrics_time_distributions[
                     RequestMetricsTimeDistributions.TTFT_DECODE_FIRST_TOKEN
@@ -3109,8 +3121,19 @@ class MetricsStore:
                 RequestMetricsTimeDistributions.TPOT_TRANSFER
             ].put(request.id, tpot_transfer)
 
-            # Computation time per token = TPOT - transfer_per_token
-            tpot_computation = request.tpot - tpot_transfer
+            # Phase 2 multi-tier GPU->SSD store time per token (design J2). The
+            # batch-end store blocking (F1.1) stalls the ->next batch boundary,
+            # spreading its latency across all post-first decode tokens.
+            kv_tier_store_time = getattr(request, "kv_tier_store_time", 0.0)
+            tpot_kv_tier_store = kv_tier_store_time / (
+                request.num_decode_tokens - 1
+            )
+            self._request_metrics_time_distributions[
+                RequestMetricsTimeDistributions.TPOT_KV_TIER_STORE
+            ].put(request.id, tpot_kv_tier_store)
+
+            # Computation time per token = TPOT - transfer_per_token - kv_tier_store_per_token
+            tpot_computation = request.tpot - tpot_transfer - tpot_kv_tier_store
             self._request_metrics_time_distributions[
                 RequestMetricsTimeDistributions.TPOT_COMPUTATION
             ].put(request.id, max(0, tpot_computation))  # Ensure non-negative

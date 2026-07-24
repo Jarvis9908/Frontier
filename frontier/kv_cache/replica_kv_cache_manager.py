@@ -5,7 +5,7 @@ from typing import Optional
 from frontier.entities.request import Request
 from frontier.kv_cache.base_kv_cache_manager import KVCacheManager
 from frontier.kv_cache.kv_cache_block import KVCacheBlock
-from frontier.kv_cache.multi_tier_storage import SSDTier
+from frontier.kv_cache.multi_tier_storage import SSDTier, TierLatencyCalculator
 
 
 class ReplicaKVCacheManager(KVCacheManager):
@@ -19,15 +19,25 @@ class ReplicaKVCacheManager(KVCacheManager):
       as "computed" (carried blocks), so the downstream admission path keeps
       ``num_new_tokens > 0`` and never trips the ``num_tokens must be > 0``
       guard in :meth:`KVCacheManager._get_num_new_blocks_required`.
-    - **incremental store** (§3 / 修订点3): after each ``allocate_slots``
-      finishes caching full HBM blocks, the newly completed prefill chunk is
+    - **incremental store** (§3 / 修订点3): the newly completed prefill chunk is
       fanned out to SSD via ``next_stored_chunk_idx`` (monotonic, no re-store of
-      already-stored hashes, deduped by ``SSDTier.contains``).
+      already-stored hashes, deduped by ``SSDTier.contains``). In phase 2 the
+      store hook moved OFF ``allocate_slots`` (phase 1) to ``plan_store_for_batch``
+      (batch-end), so the SSD write physically happens at a batch boundary
+      while its transport latency is modeled by the Store event pair.
     - **LRU eviction** (§2) on the SSD tier using real ``bytes_per_gpu_block``.
 
-    When the SSD tier is disabled (``_ssd_tier is None``), every multi-tier
-    code path is short-circuited and behavior is byte-level identical to the
-    base :class:`KVCacheManager` (the phase-0 regression exit criterion).
+    Phase 2 scope (design J2): transports carry **deterministic latency** via
+    :class:`TierLatencyCalculator` (bandwidth-bound, no GC tail — K1). Load
+    (SSD->GPU) defers a below-hit request's admission; store (GPU->SSD) blocks
+    a batch boundary -> next batch. Latency does NOT enter the ExecutionTime
+    Predictor; it is the interval between paired Start/End events plus the
+    per-request ``_kv_tier_load_time`` / ``_kv_tier_store_time`` fields.
+
+    When the SSD tier is disabled (``_ssd_tier is None``) or
+    ``TierLatencyCalculator.is_active()`` is False, every multi-tier code path
+    short-circuits and behavior is byte-level identical to the base
+    :class:`KVCacheManager` (phase-0 regression exit criterion).
 
     The public surface (``get_computed_blocks`` / ``can_allocate_slots`` /
     ``allocate_slots`` / ``free`` / ``usage`` / ``num_used_blocks`` /
@@ -48,6 +58,7 @@ class ReplicaKVCacheManager(KVCacheManager):
         offload_prompt_only: bool = True,
         blocks_per_chunk: int = 1,
         enable_gc: bool = False,
+        tier_latency: Optional[TierLatencyCalculator] = None,
     ) -> None:
         super().__init__(
             block_size=block_size,
@@ -66,6 +77,22 @@ class ReplicaKVCacheManager(KVCacheManager):
                 "ReplicaKVCacheManager: enable_gc=True requires an SSD tier "
                 "(ssd_capacity_gb > 0)."
             )
+        # Phase 2 deterministic transport-latency calculator (design J2).
+        # Always constructed (defaults to inactive when SSD is None) so the
+        # public plan_* methods can be invoked unconditionally; they return
+        # zero latency / bytes when inactive (byte-level regression).
+        self._tier_latency: TierLatencyCalculator = (
+            tier_latency
+            if tier_latency is not None
+            else TierLatencyCalculator(
+                host_link_bandwidth_gbps=0.0,
+                dram_to_ssd_read_bandwidth_gbps=0.0,
+                dram_to_ssd_write_bandwidth_gbps=0.0,
+                ssd_direct_bandwidth_gbps=0.0,
+                gds_enabled=False,
+                ssd_active=self._is_ssd_enabled(),
+            )
+        )
         # Per-request below-hit admission state: request_id -> carried SSD
         # block hashes to allocate as fresh HBM blocks during allocate_slots.
         self._pending_below_hit: dict[int, list[int]] = {}
@@ -249,58 +276,150 @@ class ReplicaKVCacheManager(KVCacheManager):
                 num_full_blocks=num_full_blocks,
             )
             self.num_cached_blocks[request.id] = num_full_blocks
-            # --- Incremental SSD store (修订点3) ---
-            self._store_completed_chunks(request, request_blocks, num_full_blocks)
+            # Phase 2 store-hook migration (修订点3): the incremental SSD store
+            # is NO LONGER fired from allocate_slots. It is driven from
+            # ``plan_store_for_batch`` at the batch boundary
+            # (GlobalBatchEndEvent), so the physical SSD write and its
+            # transport latency both model at a batch boundary (design F1.1).
 
         return new_blocks
 
     # ------------------------------------------------------------------
-    # Incremental SSD store (修订点3)
+    # Phase 2 transport-latency planning (design J2)
     # ------------------------------------------------------------------
+    @property
+    def tier_latency(self) -> TierLatencyCalculator:
+        return self._tier_latency
+
+    def plan_load_for_admission(
+        self, request: Request
+    ) -> "tuple[float, int, list[int]]":
+        """Plan the SSD->GPU load for a below-hit admit-defer (P2.2).
+
+        Reads the pending below-hit hash set (populated by
+        :meth:`set_pending_below_hit` during admission prep) WITHOUT consuming
+        it. Returns ``(latency_sec, total_bytes, hashes)``. ``latency_sec`` is 0
+        when the calculator is inactive (byte-level regression) or when the
+        request has no below-hit block (non below-hit admit -> no load).
+        """
+        hashes = list(self._pending_below_hit.get(request.id, []))
+        if not hashes or self._ssd_tier is None:
+            return 0.0, 0, []
+        bytes_per_block = self._ssd_tier.bytes_per_block
+        total_bytes = len(hashes) * int(bytes_per_block)
+        latency = self._tier_latency.load_latency(total_bytes)
+        return latency, total_bytes, hashes
+
+    def on_load_complete(self, request: Request, load_hashes: list[int]) -> None:
+        """SSD->GPU load completion: touch LRU for the loaded hashes (design).
+
+        Phase 2: the SSD physical read is modeled purely as a latency interval
+        (Start->End). The LRU refresh happens at completion so a just-loaded
+        prefix is spared by subsequent eviction. No HBM mutation here: the
+        carry blocks were already allocated during the admit (or are allocated
+        by the re-admit path when the request was deferred).
+        """
+        if self._ssd_tier is None or not load_hashes:
+            return
+        self._ssd_tier.load_blocks(load_hashes)
+
+    def plan_store_for_batch(
+        self,
+        requests: "list[Request]",
+        *,
+        is_decode_batch: bool = False,
+    ) -> "tuple[float, int, list[Request]]":
+        """Plan the GPU->SSD store for a completed batch boundary (F1.1).
+
+        Performs the incremental SSD write for each request via
+        :meth:`_store_completed_chunks_instant` (dedup + cursor advance), sums
+        the bytes newly stored across the batch, and returns
+        ``(store_latency_sec, total_bytes, touched_requests)``.
+
+        - ``offload_prompt_only=True`` (default): only prefill-completing
+          batches store (decode-step batches are skipped -> ``latency=0``).
+        - ``offload_prompt_only=False``: decode batches also store (decode-step
+          KV offload, design L1), modeled per-step.
+        """
+        if self._ssd_tier is None:
+            return 0.0, 0, []
+        if is_decode_batch and self._offload_prompt_only:
+            return 0.0, 0, []
+        touched: list[Request] = []
+        total_bytes = 0
+        for request in requests:
+            newly_bytes = self._store_completed_chunks_instant(request)
+            if newly_bytes > 0:
+                total_bytes += newly_bytes
+                touched.append(request)
+        latency = self._tier_latency.store_latency(total_bytes)
+        return latency, total_bytes, touched
+
+    # ------------------------------------------------------------------
+    # Incremental SSD store (修订点3) — now batch-boundary driven
+    # ------------------------------------------------------------------
+    def _store_completed_chunks_instant(self, request: Request) -> int:
+        """Fan out newly-completed full HBM blocks to SSD, return bytes stored.
+
+        Phase 2 rename of the phase-1 ``_store_completed_chunks``: the physical
+        SSD write now happens at the batch boundary
+        (:meth:`plan_store_for_batch`) rather than inside ``allocate_slots``.
+        Returns the **newly-inserted** bytes (deduped by ``SSDTier.contains``),
+        which :meth:`plan_store_for_batch` sums for the store latency.
+
+        ``next_stored_chunk_idx`` is the first full-block index not yet stored;
+        it advances monotonically, so a re-call for the same request (e.g. next
+        chunked-prefill step or next decode step) only stores the delta.
+        """
+        assert self._ssd_tier is not None
+        if not self.enable_caching:
+            return 0
+        block_hashes = self._get_request_block_hashes(request)
+        if not block_hashes:
+            return 0
+        # num_full_blocks is the number of fully-completed (cacheable) prefix
+        # blocks the HBM layer has stamped for this request so far.
+        num_full_blocks = int(self.num_cached_blocks.get(request.id, 0))
+        if num_full_blocks <= 0:
+            return 0
+        prev_stored = self._stored_full_blocks.get(request.id, 0)
+        cursor = self._next_stored_chunk_idx.get(request.id, prev_stored)
+        # Only advance forward; never re-store older blocks.
+        start = max(cursor, prev_stored)
+        upper = min(num_full_blocks, len(block_hashes))
+        if start >= upper:
+            self._stored_full_blocks[request.id] = num_full_blocks
+            return 0
+        to_store = [block_hashes[idx] for idx in range(start, upper)]
+        bytes_per_block = int(self._ssd_tier.bytes_per_block)
+        # store_blocks dedupes against already-present hashes (refreshes LRU)
+        # and returns only the newly-inserted hashes; we charge latency only
+        # for the newly-inserted bytes (D2 dedup: a re-store of an existing
+        # hash is a no-op write).
+        newly_inserted = self._ssd_tier.store_blocks(to_store) if to_store else []
+        newly_bytes = len(newly_inserted) * bytes_per_block
+        # Advance the cursor monotonically (never goes backward).
+        self._next_stored_chunk_idx[request.id] = max(cursor, upper)
+        self._stored_full_blocks[request.id] = num_full_blocks
+        return newly_bytes
+
     def _store_completed_chunks(
         self,
         request: Request,
         request_blocks: list[KVCacheBlock],
         num_full_blocks: int,
     ) -> None:
-        """Fan out newly-completed full HBM blocks to SSD in chunk increments.
+        """Legacy phase-1 signature retained for back-compat (no callers in phase 2).
 
-        ``next_stored_chunk_idx`` is the first full-block index not yet stored;
-        it advances monotonically. Within one ``allocate_slots`` call, **all**
-        newly-completed full blocks since the last call (the delta from the
-        cursor to ``num_full_blocks``) are fanned out: phase 1 has zero
-        transport latency, so ``blocks_per_chunk`` does not impose a per-call
-        store cap; it is a phase-2 offload-scheduling granularity knob (design
-        §3: "只扇出新完成的 chunk" = only fan out the newly-completed delta,
-        never re-store old blocks). Already-present hashes are deduped by
-        :meth:`SSDTier.store_blocks` (refreshes LRU, returns only
-        newly-inserted hashes).
-
-        The store runs after ``cache_full_blocks`` (design §3: "cache_full_blocks
-        之后调用"). The drop-one admission fixup only affects HBM carry, not
-        SSD-stored content.
+        Phase 1 called this from ``allocate_slots``. Phase 2 migrated the store
+        to the batch boundary (:meth:`plan_store_for_batch`), so this entry
+        point is kept only so external callers / tests referencing it do not
+        break; it delegates to the instant-store path using the manager's
+        cached ``num_cached_blocks`` state.
         """
-        assert self._ssd_tier is not None
-        if not self.enable_caching:
-            return
-        prev_stored = self._stored_full_blocks.get(request.id, 0)
-        cursor = self._next_stored_chunk_idx.get(request.id, prev_stored)
-        # Only advance forward; never re-store older blocks.
-        start = max(cursor, prev_stored)
-        if start >= num_full_blocks:
-            self._stored_full_blocks[request.id] = num_full_blocks
-            return
-        block_hashes = self._get_request_block_hashes(request)
-        # Fan out the full delta of newly-completed full blocks in one call.
-        upper = min(num_full_blocks, len(block_hashes))
-        to_store = [block_hashes[idx] for idx in range(start, upper)]
-        if to_store:
-            # store_blocks dedupes against already-present hashes and applies
-            # LRU eviction internally when SSD capacity is exceeded.
-            self._ssd_tier.store_blocks(to_store)
-        # Advance the cursor monotonically (never goes backward).
-        self._next_stored_chunk_idx[request.id] = max(cursor, upper)
-        self._stored_full_blocks[request.id] = num_full_blocks
+        # Stamp the caller-provided num_full_blocks so the instant path sees it.
+        self.num_cached_blocks[request.id] = num_full_blocks
+        self._store_completed_chunks_instant(request)
 
     # ------------------------------------------------------------------
     # Override: free drops per-request multi-tier cursors (SSD content kept)

@@ -17,5 +17,6 @@ admission / store / LRU machinery to be validated in isolation.
 """
 
 from frontier.kv_cache.multi_tier_storage.ssd_tier import SSDTier
+from frontier.kv_cache.multi_tier_storage.tier_latency import TierLatencyCalculator
 
-__all__ = ["SSDTier"]
+__all__ = ["SSDTier", "TierLatencyCalculator"]

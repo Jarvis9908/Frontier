@@ -86,9 +86,23 @@ class ReplicaScheduleEvent(BaseEvent):
         # also consider current running batch in pipeline stage
         self._batches = replica_scheduler.on_schedule(self.time)
 
+        # Phase 2 multi-tier KV transport: drain load/store Start events that
+        # the scheduler stashed inline (on_schedule returns List[Batch]; these
+        # transport events ride alongside the batch-arrival events to the heap).
+        if hasattr(replica_scheduler, "consume_pending_emitted_events"):
+            pending_transport_events = replica_scheduler.consume_pending_emitted_events()
+        else:
+            pending_transport_events = []
+
         # if there are no batches, we return an empty list
         if not self._batches:
             logger.info(f"Replica scheduling completed: no batches formed for replica {self._replica_id}")
+            if pending_transport_events:
+                logger.info(
+                    "Replica scheduling completed: %d transport event(s) emitted "
+                    "with no batches (below-hit load defer)",
+                    len(pending_transport_events),
+                )
             if (
                 hasattr(
                     replica_scheduler,
@@ -100,7 +114,7 @@ class ReplicaScheduleEvent(BaseEvent):
                     "Replica scheduling completed: emitting one empty follow-up "
                     "schedule poll after MONOLITHIC+PP terminal release"
                 )
-                return [
+                return pending_transport_events + [
                     ReplicaScheduleEvent(
                         self.time,
                         self._replica_id,
@@ -119,7 +133,7 @@ class ReplicaScheduleEvent(BaseEvent):
                     "Replica scheduling completed: emitting one empty follow-up "
                     "schedule poll after MONOLITHIC+PP MTP output wait"
                 )
-                return [
+                return pending_transport_events + [
                     ReplicaScheduleEvent(
                         self.time,
                         self._replica_id,
@@ -127,7 +141,7 @@ class ReplicaScheduleEvent(BaseEvent):
                         self._dp_id,
                     )
                 ]
-            return []
+            return pending_transport_events
 
         # Log batching results
         total_requests = sum(len(batch.requests) for batch in self._batches)
@@ -163,7 +177,7 @@ class ReplicaScheduleEvent(BaseEvent):
                             f"requests={[req.id for req in batch.requests]}")
             raise
 
-        return [
+        return pending_transport_events + [
             BatchStageArrivalEvent(
                 self.time,
                 self._replica_id,

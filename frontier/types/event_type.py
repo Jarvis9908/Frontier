@@ -27,3 +27,11 @@ class EventType(BaseIntEnum):
     DECODE_SYNC = 23
     DECODE_SYNC_COLLECTIVE = 24
     THINKING_ROUND_REQUEUE = 25
+    # Phase 2 (multi-tier storage transport latency): two paired Start/End
+    # event types per direction (load = SSD->GPU admit path; store = GPU->SSD
+    # batch-end path). They carry no execution-time; their time interval IS the
+    # transport latency (inserted between batch boundaries), see design J2.
+    KV_TIER_LOAD_START = 26
+    KV_TIER_LOAD_END = 27
+    KV_TIER_STORE_START = 28
+    KV_TIER_STORE_END = 29

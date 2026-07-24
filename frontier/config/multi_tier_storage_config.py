@@ -95,6 +95,18 @@ class MultiTierStorageConfig:
         metadata={"help": "SSD->DRAM read bandwidth (NVMe) in GB/s for the load path first segment "
                           "under strong-gateway (C1). Placeholder pending calibration. See H1.1."},
     )
+    host_link_bandwidth_gbps_override: float = field(
+        default=0.0,
+        metadata={"help": "HBM<->DRAM (GPU<->host) DMA bandwidth override in GB/s (H1.1). The "
+                          "primary source is the device SKU's host_link_bandwidth_gbps, which is "
+                          "a placeholder (0.0) pending hardware calibration and is NOT exposed as "
+                          "a CLI flag (SKU-internal). This override lets experiments supply a real "
+                          "host-link value via CLI without editing SKU sources: >0 takes "
+                          "precedence over the SKU value; <=0 falls back to the SKU value. Without "
+                          "this, the store path and non-GDS load path short-circuit to 0 latency "
+                          "(host_link=0 -> is_active=False), which would deaden phase-3/4 store-"
+                          "driven GC->TPOT experiments."},
+    )
 
     # --- GDS direct path option (P5.4; consumed in phase 2, placeholder in phase 0) ---
     gds_enabled: bool = field(
@@ -205,6 +217,7 @@ class MultiTierStorageConfig:
         _require_non_negative(self.ssd_capacity_gb, "ssd_capacity_gb")
         _require_non_negative(self.dram_to_ssd_write_bandwidth_gbps, "dram_to_ssd_write_bandwidth_gbps")
         _require_non_negative(self.dram_to_ssd_read_bandwidth_gbps, "dram_to_ssd_read_bandwidth_gbps")
+        _require_non_negative(self.host_link_bandwidth_gbps_override, "host_link_bandwidth_gbps_override")
         _require_non_negative(self.ssd_direct_bandwidth_gbps, "ssd_direct_bandwidth_gbps")
         _require_non_negative(self.gc_op_factor, "gc_op_factor")
         _require_non_negative(self.gc_lognormal_sigma, "gc_lognormal_sigma")

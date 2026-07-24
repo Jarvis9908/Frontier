@@ -15,6 +15,12 @@ from frontier.events.cluster_batch_end_event import ClusterBatchEndEvent
 from frontier.events.global_batch_end_event import GlobalBatchEndEvent
 from frontier.events.kv_cache_transfer_end_event import KVCacheTransferEndEvent
 from frontier.events.kv_cache_transfer_start_event import KVCacheTransferStartEvent
+from frontier.events.kv_tier_transfer_events import (
+    KVTierLoadStartEvent,
+    KVTierLoadEndEvent,
+    KVTierStoreStartEvent,
+    KVTierStoreEndEvent,
+)
 from frontier.events.thinking_round_requeue_event import ThinkingRoundRequeueEvent
 
 
@@ -36,5 +42,10 @@ __all__ = [
     "GlobalBatchEndEvent",
     "KVCacheTransferEndEvent",
     "KVCacheTransferStartEvent",
+    # Phase 2 multi-tier KV transport event pairs (load/store Start/End).
+    "KVTierLoadStartEvent",
+    "KVTierLoadEndEvent",
+    "KVTierStoreStartEvent",
+    "KVTierStoreEndEvent",
     "ThinkingRoundRequeueEvent",
 ]

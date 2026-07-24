@@ -246,6 +246,50 @@ class GlobalBatchEndEvent(BaseEvent):
                 continue
             metrics_store._on_request_end(self.time, request)
 
+        # --- Phase 2 multi-tier KV transport: batch->next batch store (F1.1) ---
+        # MONOLITHIC only (J2 first version). The incremental SSD write happens
+        # NOW (physically) inside plan_store_for_batch; the transport LATENCY is
+        # modeled as the Start->End interval. When store_latency > 0, emit a
+        # KVTierStoreStartEvent INSTEAD of the usual ReplicaScheduleEvent: its
+        # End handler will emit the deferred ReplicaScheduleEvent at +latency,
+        # effectively blocking batch->next. When latency == 0 (cap=0, bandwidth=0,
+        # or offload_prompt_only skips decode), fall through to the original path.
+        if self._cluster_type == ClusterType.MONOLITHIC:
+            kv_cache_manager = getattr(
+                replica_scheduler, "_kv_cache_manager", None
+            )
+            if kv_cache_manager is not None and kv_cache_manager.ssd_tier is not None:
+                # A decode batch is one where every request has finished prefill;
+                # offload_prompt_only=True skips decode-step stores (design L1).
+                batch_requests = list(self._batch.requests)
+                is_decode_batch = bool(batch_requests) and all(
+                    getattr(r, "is_prefill_complete", False)
+                    for r in batch_requests
+                )
+                store_latency, _store_bytes, touched = (
+                    kv_cache_manager.plan_store_for_batch(
+                        batch_requests, is_decode_batch=is_decode_batch
+                    )
+                )
+                if store_latency > 0.0 and touched:
+                    from frontier.events.kv_tier_transfer_events import (
+                        KVTierStoreStartEvent,
+                    )
+                    # Replace the immediate schedule-next with a store pair whose
+                    # End emits the deferred schedule-next at +latency.
+                    next_events = [
+                        KVTierStoreStartEvent(
+                            self.time,
+                            store_latency,
+                            touched,
+                            _store_bytes,
+                            self._replica_id,
+                            self._dp_id,
+                            self._cluster_type,
+                        )
+                    ]
+                    return next_events + thinking_requeue_events
+
         # Schedule next batch for this DP replica
         # Note: Idle batch mechanism now handles MoE synchronization when num_requests < dp_size
         next_events = [ReplicaScheduleEvent(self.time, self._replica_id, self._cluster_type, self._dp_id)]

@@ -117,7 +117,7 @@ def test_mounted_on_vllm_v1_scheduler_config() -> None:
 
 
 def test_cli_flat_flags_generated() -> None:
-    """flat_dataclass exposes 21 multi_tier_storage_config_* CLI flags."""
+    """flat_dataclass exposes the multi_tier_storage_config_* CLI flags."""
     from dataclasses import fields
 
     from frontier.config.config import SimulationConfig
@@ -125,10 +125,11 @@ def test_cli_flat_flags_generated() -> None:
 
     names = [f.name for f in fields(create_flat_dataclass(SimulationConfig))]
     mts = [n for n in names if n.startswith("multi_tier_storage_config_")]
-    # topology, blocks_per_chunk, dram/ssd capacity, 2 bw + gds+direct bw, offload_prompt_only,
-    # enable_gc, gc_op_factor, gc_lognormal_mu, gc_lognormal_sigma, gc_random_seed,
-    # gc_service_policy_type, gc_degraded_bandwidth_ratio, 4 mitigation toggles, disk_io_parallelism
-    assert len(mts) == 21
+    # topology, blocks_per_chunk, dram/ssd capacity, 3 host_link/2 ssd bw + gds+direct bw,
+    # offload_prompt_only, enable_gc, gc_op_factor, gc_lognormal_mu, gc_lognormal_sigma,
+    # gc_random_seed, gc_service_policy_type, gc_degraded_bandwidth_ratio, 4 mitigation
+    # toggles, disk_io_parallelism = 22 flags
+    assert len(mts) == 22
     for required in (
         "multi_tier_storage_config_topology",
         "multi_tier_storage_config_enable_gc",

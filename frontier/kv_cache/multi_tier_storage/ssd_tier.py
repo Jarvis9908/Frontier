@@ -97,3 +97,36 @@ class SSDTier:
 
     def reset(self) -> None:
         self._store.clear()
+
+    # ------------------------------------------------------------------
+    # GC stall skeleton (K1, phase 3 wiring). Phase 2 keeps enable_gc=False;
+    # these accessors are zero/empty so TierLatencyCalculator computes latency
+    # directly from bandwidths with no stochastic component. Phase 3 will make
+    # query_stall sample the lognormal tail and is_busy/io_queue reflect GC
+    # contention; phase 2 never calls them.
+    # ------------------------------------------------------------------
+    def query_stall(self, size_bytes: int) -> float:
+        """GC-induced stall for a transfer of ``size_bytes`` (seconds).
+
+        Phase 2 skeleton: always 0 (``enable_gc=False``). Phase 3 will inject the
+        lognormal tail (B4); until then latency is purely bandwidth-bound.
+        """
+        return 0.0
+
+    def is_busy(self) -> bool:
+        """Whether the SSD is currently servicing a GC pass (phase 3).
+
+        Phase 2: always False (no GC). Phase 3 will return True during an
+        in-flight GC pass so :meth:`query_stall` can degrade effective bandwidth.
+        """
+        return False
+
+    @property
+    def io_queue_depth(self) -> int:
+        """Outstanding IO queue depth (phase 3 contention model).
+
+        Phase 2: always 0 (no queueing modeled; transport is synchronous-blocking
+        per request/batch). Phase 3 may populate this for the degraded-bandwidth
+        GC service policy (B6).
+        """
+        return 0

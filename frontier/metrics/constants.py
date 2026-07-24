@@ -166,6 +166,10 @@ class RequestMetricsTimeDistributions(enum.Enum):
     TTFT_DECODE_FIRST_TOKEN = (
         "ttft_decode_first_token"  # Legacy TTFT residual kept for backward reference only
     )
+    # Phase 2 multi-tier KV transport (design J2): SSD->GPU load time accrued
+    # during a below-hit admit-defer (P2.2). Adds into the TTFT breakdown so
+    # ttft_decode_first_token = ttft - prefill - kv_transfer - kv_tier_load.
+    TTFT_KV_TIER_LOAD = "ttft_kv_tier_load"
 
     # =========================================================================
     # TPOT (TIME PER OUTPUT TOKEN) METRICS
@@ -174,6 +178,10 @@ class RequestMetricsTimeDistributions(enum.Enum):
     TPOT = "tpot"  # Average e2e time per output token (excluding first token)
     TPOT_COMPUTATION = "tpot_computation"  # Computation time per token
     TPOT_TRANSFER = "tpot_transfer"  # Transfer time per token (M2N, PD+AF mode)
+    # Phase 2 multi-tier KV transport (design J2): GPU->SSD store time accrued
+    # at batch-end (F1.1), normalized by (num_decode_tokens - 1). Adds into the
+    # TPOT breakdown as a separate transport component.
+    TPOT_KV_TIER_STORE = "tpot_kv_tier_store"
 
     # =========================================================================
     # TRANSFER TIME METRICS

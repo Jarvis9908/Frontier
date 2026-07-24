@@ -109,6 +109,21 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._waiting_requests: List[Request] = []
         # Requests waiting for prefill-side KV transfer completion.
         self._pending_kv_transfer_requests: set[int] = set()
+        # Phase 2 multi-tier KV transport (design J2/P2.2). Requests whose
+        # below-hit admit-defer load is in flight (KVTierLoadStartEvent emitted,
+        # KVTierLoadEndEvent pending). They are NOT in _running_requests and
+        # must not be re-deferred on retry.
+        self._pending_tier_load_requests: set[int] = set()
+        # Requests whose tier load already completed and are now eligible for a
+        # zero-latency (non-deferred) admit on retry. Prevents re-deferring a
+        # request that already paid its load latency.
+        self._tier_load_admitted: set[int] = set()
+        # Phase 2 deferred events emitted by _schedule_waiting_requests that
+        # must be returned to the DES heap. ``on_schedule`` returns List[Batch];
+        # these events are drained by ReplicaScheduleEvent.handle_event via
+        # :meth:`consume_pending_emitted_events` (zero-intrusion on the
+        # on_schedule / _schedule_waiting_requests return signatures).
+        self._pending_emitted_events: list = []
         self._scheduled_num_computed_tokens_by_request: Dict[int, int] = {}
         self._monolithic_pp_pending_terminal_release_iters: Dict[int, int] = {}
         self._monolithic_pp_waiting_sensitive_release_extensions: set[int] = set()
@@ -262,6 +277,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             # every multi-tier path (byte-level regression vs single-tier GPU KV).
             mts_cfg = getattr(self._config, "multi_tier_storage_config", None)
             ssd_tier = self._build_ssd_tier(mts_cfg)
+            tier_latency = self._build_tier_latency(mts_cfg, ssd_tier is not None)
             self._kv_cache_manager = ReplicaKVCacheManager(
                 block_size=int(self._config.block_size),
                 num_gpu_blocks=int(self._config.num_blocks),
@@ -278,6 +294,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 ),
                 blocks_per_chunk=int(getattr(mts_cfg, "blocks_per_chunk", 1)),
                 enable_gc=bool(getattr(mts_cfg, "enable_gc", False)),
+                tier_latency=tier_latency,
             )
 
     def _create_batch(self, requests: List[Request], num_tokens: List[int]) -> Batch:
@@ -1158,6 +1175,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             self._pending_kv_transfer_requests.discard(request.id)
 
     def _free_request_resources(self, request: Request) -> None:
+        # Phase 2 multi-tier: drop transport-admit pending state so a freed
+        # request's in-flight KVTierLoadEndEvent cannot re-append an already-
+        # released request to _running_requests (defensive; _complete_tier_load
+        # also asserts membership before re-admit).
+        self._pending_tier_load_requests.discard(request.id)
+        self._tier_load_admitted.discard(request.id)
         self._get_monolithic_pp_mtp_near_full_prefill_request_ids().discard(
             request.id
         )
@@ -1265,6 +1288,95 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             capacity_blocks=capacity_blocks,
             bytes_per_block=bytes_per_gpu_block,
         )
+
+    def _build_tier_latency(self, mts_cfg, ssd_active: bool):
+        """Build the :class:`TierLatencyCalculator` for phase 2 transport.
+
+        Host-link (GPU<->DRAM) bandwidth comes from the device SKU config
+        (design H1.1); the DRAM<->SSD and GDS-direct bandwidths come from the
+        multi-tier storage config. When ``ssd_active`` is False (cap=0) the
+        calculator is inactive and every multi-tier path short-circuits
+        (byte-level regression vs single-tier GPU KV).
+        """
+        from frontier.kv_cache.multi_tier_storage import TierLatencyCalculator
+
+        # Host-link (GPU<->DRAM) bandwidth: prefer an explicit CLI override on the
+        # multi-tier config (host_link_bandwidth_gbps_override > 0); otherwise fall
+        # back to the device SKU's host_link_bandwidth_gbps (H1.1). The SKU value is a
+        # placeholder (0.0) pending calibration and is not CLI-exposed, so the override
+        # is the experiment-facing knob.
+        host_link_gbps = 0.0
+        override = float(getattr(mts_cfg, "host_link_bandwidth_gbps_override", 0.0) or 0.0)
+        if override > 0.0:
+            host_link_gbps = override
+        else:
+            device_config = getattr(self._replica_config, "device_config", None)
+            if device_config is not None:
+                host_link_gbps = float(
+                    getattr(device_config, "host_link_bandwidth_gbps", 0.0)
+                )
+        if mts_cfg is None:
+            return TierLatencyCalculator.from_configs(
+                host_link_bandwidth_gbps=host_link_gbps,
+                mts_cfg=type("_BlankCfg", (), {})(),
+                ssd_active=False,
+            )
+        return TierLatencyCalculator.from_configs(
+            host_link_bandwidth_gbps=host_link_gbps,
+            mts_cfg=mts_cfg,
+            ssd_active=ssd_active,
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 2 multi-tier KV transport (design J2)
+    # ------------------------------------------------------------------
+    def consume_pending_emitted_events(self) -> list:
+        """Drain transport events deferred during ``_schedule_waiting_requests``.
+
+        ``on_schedule`` returns ``List[Batch]`` (preserve return signature); the
+        deferred load/store Start events emitted inline are stashed on
+        ``self._pending_emitted_events`` and drained here by
+        ``ReplicaScheduleEvent.handle_event`` so they reach the DES heap.
+        Returns the drained list and clears the buffer.
+        """
+        if not self._pending_emitted_events:
+            return []
+        events = list(self._pending_emitted_events)
+        self._pending_emitted_events = []
+        return events
+
+    def _complete_tier_load(self, request: Request, load_hashes: list) -> None:
+        """Re-admit a below-hit request whose SSD->GPU load just finished.
+
+        Called from :class:`KVTierLoadEndEvent`. Phase 2 (P2.2) keeps the admit
+        zero-latency on retry: the request already paid its load latency, so on
+        re-schedule it traverses the original phase-1 admit path without
+        re-deferral. This method only (a) asserts the deferred-pending contract,
+        (b) touches SSD LRU for the loaded hashes, (c) flips the deferred flags
+        so the next ``on_schedule`` retry admits it normally, and (d) re-enqueues
+        the request to the waiting queue so the ReplicaScheduleEvent (emitted by
+        the LoadEnd handler) re-enters and admits it.
+        """
+        # Defensive: if the request was freed/aborted while its load was in
+        # flight, _pending_tier_load_requests was discarded by
+        # _free_request_resources. Skip re-admit rather than asserting (the
+        # in-flight LoadEnd event is harmless when the request is gone).
+        if request.id not in self._pending_tier_load_requests:
+            return
+        self._pending_tier_load_requests.discard(request.id)
+        self._tier_load_admitted.add(request.id)
+        # SSD LRU touch for the loaded hashes (design: LoadEnd -> load_blocks).
+        assert self._kv_cache_manager is not None
+        self._kv_cache_manager.on_load_complete(request, load_hashes)
+        # Re-enqueue to the waiting queue so the next ReplicaScheduleEvent retry
+        # admits it via the original phase-1 path. MONOLITHIC uses _request_queue
+        # (FCFS); insert at front so the just-unblocked request is re-tried first.
+        if (
+            request not in self._request_queue
+            and request not in self._running_requests
+            and not getattr(request, "_preempted", False)
+        ):
+            self._request_queue.insert(0, request)
 
     def _prepare_prefix_cache_admission(
         self, request: Request
@@ -3276,6 +3388,54 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 # Cannot allocate - stop scheduling new requests
                 break
 
+            # --- Phase 2 multi-tier KV transport: below-hit admit-defer (P2.2) ---
+            # A below-hit request (prefix on SSD, not HBM) must pay an SSD->GPU
+            # load latency BEFORE it can join running. When the load latency is
+            # positive, defer the request: emit a KVTierLoadStartEvent (its End
+            # will re-admit via _complete_tier_load + ReplicaScheduleEvent) and
+            # skip the allocate/running-append. Gate MONOLITHIC only: PDD-PREFILL
+            # (:4055) and DECODE_ATTN (:4216) paths must not trigger below_hit
+            # load (J2 first version). A request already in _tier_load_admitted
+            # already paid its load latency and traverses the original path.
+            if (
+                self._cluster_type == ClusterType.MONOLITHIC
+                and request.id not in self._tier_load_admitted
+                and request.id not in self._pending_tier_load_requests
+                and self._kv_cache_manager is not None
+            ):
+                load_latency, _load_bytes, load_hashes = (
+                    self._kv_cache_manager.plan_load_for_admission(request)
+                )
+                if load_latency > 0.0:
+                    from frontier.events.kv_tier_transfer_events import (
+                        KVTierLoadStartEvent,
+                    )
+
+                    # Defer: extract from the waiting queue (not running), emit
+                    # the load Start. The request is held in
+                    # _pending_tier_load_requests until KVTierLoadEndEvent fires
+                    # _complete_tier_load, which re-enqueues it for a zero-
+                    # latency re-admit.
+                    waiting_queue.popleft()
+                    if request in self._request_queue:
+                        self._request_queue.remove(request)
+                    request.on_leave_waiting_queue(
+                        self._current_schedule_time, self._cluster_type
+                    )
+                    self._pending_tier_load_requests.add(request.id)
+                    self._pending_emitted_events.append(
+                        KVTierLoadStartEvent(
+                            self._current_schedule_time,
+                            request,
+                            load_latency,
+                            load_hashes,
+                            self._replica_id,
+                            self._dp_id,
+                            ClusterType.MONOLITHIC,
+                        )
+                    )
+                    continue
+
             # Remove from waiting queues and allocate
             waiting_queue.popleft()
             was_preempted = request in self._preempted_requests
@@ -3306,6 +3466,11 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
 
             # Clear preempted flag if set
             request._preempted = False
+
+            # Phase 2 multi-tier: this request successfully admitted to running.
+            # Clear the load-already-paid flag so a future re-admit (preempt/
+            # requeue) can re-defer if it again hits below_hit.
+            self._tier_load_admitted.discard(request.id)
 
             scheduled.append(request)
             num_tokens_list.append(num_new_tokens)
