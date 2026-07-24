@@ -13,6 +13,51 @@ if TYPE_CHECKING:
     from frontier.entities import Batch, Request
 
 
+_KV_CACHE_TRANSFER_OP_NAME = "kv_cache_transfer"
+
+
+def get_kv_cache_transfer_bytes_per_element(
+    *,
+    explicit_dtype_bytes: int | None = 2,
+) -> float:
+    """Resolve the per-element byte size for KV cache transfer storage sizing.
+
+    This is the single source of truth for the dtype-size step of
+    ``bytes_per_gpu_block`` derivation (design §9.2 injection correction #2).
+    It mirrors the historical logic of
+    :meth:`AnalyticalKVCacheTransferPredictor._get_kv_cache_dtype_size_bytes`
+    exactly: prefer an op-quantization precision for ``kv_cache_transfer`` when
+    explicitly configured, fall back to the deprecated
+    ``kv_cache_dtype_size_bytes`` field, and finally to the quantization
+    manager's default.
+
+    ``explicit_dtype_bytes`` corresponds to ``AnalyticalKVCacheTransferConfig.kv_cache_dtype_size_bytes``
+    (defaults to 2 = fp16/bf16). Pass ``None`` only when the caller has no
+    equivalent deprecated override.
+    """
+    quant_manager = get_quantization_manager()
+    has_explicit_quant = quant_manager.has_explicit_precision(_KV_CACHE_TRANSFER_OP_NAME)
+    quant_precision = quant_manager.get_precision(_KV_CACHE_TRANSFER_OP_NAME)
+    quant_dtype_size = quant_precision.bytes_per_element
+
+    if has_explicit_quant:
+        if (
+            explicit_dtype_bytes is not None
+            and explicit_dtype_bytes != quant_dtype_size
+        ):
+            raise ValueError(
+                "kv_cache_dtype_size_bytes is deprecated and conflicts with quantization "
+                f"config for kv_cache_transfer (config={explicit_dtype_bytes}, "
+                f"quantization={quant_dtype_size})."
+            )
+        return quant_dtype_size
+
+    if explicit_dtype_bytes is not None:
+        return explicit_dtype_bytes
+
+    return quant_dtype_size
+
+
 class AnalyticalKVCacheTransferPredictor(BaseKVCacheTransferPredictor):
     """Analytical KV cache transfer predictor using bandwidth and latency."""
 
@@ -85,27 +130,9 @@ class AnalyticalKVCacheTransferPredictor(BaseKVCacheTransferPredictor):
         )
 
     def _get_kv_cache_dtype_size_bytes(self) -> float:
-        quant_manager = get_quantization_manager()
-        has_explicit_quant = quant_manager.has_explicit_precision("kv_cache_transfer")
-        quant_precision = quant_manager.get_precision("kv_cache_transfer")
-        quant_dtype_size = quant_precision.bytes_per_element
-
-        if has_explicit_quant:
-            if (
-                self._config.kv_cache_dtype_size_bytes is not None
-                and self._config.kv_cache_dtype_size_bytes != quant_dtype_size
-            ):
-                raise ValueError(
-                    "kv_cache_dtype_size_bytes is deprecated and conflicts with quantization "
-                    f"config for kv_cache_transfer (config={self._config.kv_cache_dtype_size_bytes}, "
-                    f"quantization={quant_dtype_size})."
-                )
-            return quant_dtype_size
-
-        if self._config.kv_cache_dtype_size_bytes is not None:
-            return self._config.kv_cache_dtype_size_bytes
-
-        return quant_dtype_size
+        return get_kv_cache_transfer_bytes_per_element(
+            explicit_dtype_bytes=self._config.kv_cache_dtype_size_bytes,
+        )
 
     def supports_latency_hiding(self) -> bool:
         return self._config.enable_latency_hiding

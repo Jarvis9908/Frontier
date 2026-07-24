@@ -16,6 +16,12 @@ class PrefixCacheStats:
     requests: int = 0
     queries: int = 0
     hits: int = 0
+    # Phase 1 (multi-tier storage): below-tier (SSD) admission hits, kept
+    # separate from ``hits`` so the existing "HBM-only hit rate" semantics
+    # (consumed by system_metrics prefix_cache_hits) stay byte-level identical
+    # when the SSD tier is disabled. Incremented only by the ReplicaKVCacheManager
+    # below-hit admission path; remains 0 on the base single-tier manager.
+    below_hits: int = 0
 
 
 class KVCacheManager:

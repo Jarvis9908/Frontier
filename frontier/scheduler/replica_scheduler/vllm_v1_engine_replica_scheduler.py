@@ -24,6 +24,8 @@ import os
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from frontier.attention.memory import get_attention_runtime_kv_layout
+from frontier.attention.model_binding import bind_attention_family
 from frontier.config import global_vars
 from frontier.entities.batch import (
     Batch,
@@ -31,7 +33,11 @@ from frontier.entities.batch import (
     Request,
     SpecDecodeBatchMetadata,
 )
+from frontier.kv_cache.multi_tier_storage import SSDTier
 from frontier.kv_cache.replica_kv_cache_manager import ReplicaKVCacheManager
+from frontier.kv_cache_transfer.analytical_kv_cache_transfer_predictor import (
+    get_kv_cache_transfer_bytes_per_element,
+)
 from frontier.logger import get_cluster_logger
 from frontier.scheduler.replica_scheduler.base_replica_scheduler import (
     BaseReplicaScheduler,
@@ -251,6 +257,11 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             bool(getattr(self._config, "enable_prefix_caching", False))
             and self._cluster_type in (ClusterType.MONOLITHIC, ClusterType.PREFILL)
         ):
+            # Build the optional SSD below-tier. When ssd_capacity_gb == 0 the
+            # SSDTier is left as None and ReplicaKVCacheManager short-circuits
+            # every multi-tier path (byte-level regression vs single-tier GPU KV).
+            mts_cfg = getattr(self._config, "multi_tier_storage_config", None)
+            ssd_tier = self._build_ssd_tier(mts_cfg)
             self._kv_cache_manager = ReplicaKVCacheManager(
                 block_size=int(self._config.block_size),
                 num_gpu_blocks=int(self._config.num_blocks),
@@ -261,6 +272,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 num_preallocate_tokens=int(
                     getattr(self._config, "num_preallocate_tokens", 0)
                 ),
+                ssd_tier=ssd_tier,
+                offload_prompt_only=bool(
+                    getattr(mts_cfg, "offload_prompt_only", True)
+                ),
+                blocks_per_chunk=int(getattr(mts_cfg, "blocks_per_chunk", 1)),
+                enable_gc=bool(getattr(mts_cfg, "enable_gc", False)),
             )
 
     def _create_batch(self, requests: List[Request], num_tokens: List[int]) -> Batch:
@@ -1175,6 +1192,80 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             return
         self.free(request_id)
 
+    def _resolve_multi_tier_bytes_per_gpu_block(self) -> int:
+        """Derive bytes_per_gpu_block for the SSD tier (design §9.2 injection).
+
+        Uses the established attention-layout path
+        (``bind_attention_family(model_config).family`` +
+        ``get_attention_runtime_kv_layout``) and reuses the
+        AnalyticalKVCacheTransferPredictor dtype-size logic via the shared
+        ``get_kv_cache_transfer_bytes_per_element`` helper. This keeps the
+        derivation consistent with KV-cache-transfer sizing across the codebase
+        (injection correction #2/#3 in the task brief).
+        """
+        model_config = self._replica_config.model_config
+        family = bind_attention_family(model_config).family
+        num_kv_heads = model_config.get_runtime_num_kv_heads()
+        head_dim = model_config.get_runtime_head_size()
+        bytes_per_element = int(
+            get_kv_cache_transfer_bytes_per_element(explicit_dtype_bytes=2)
+        )
+        layout = get_attention_runtime_kv_layout(
+            family,
+            runtime_num_kv_heads_per_worker=num_kv_heads,
+            runtime_head_size=head_dim,
+        )
+        # page_bytes already factors bytes_per_element * block_size *
+        # kv_factor * runtime_num_kv_heads_per_worker * runtime_head_size.
+        # We override bytes_per_element through the layout constructor to keep
+        # the family-declared kv_factor / head counts intact.
+        from frontier.attention.memory import AttentionRuntimeKVLayout
+
+        layout = AttentionRuntimeKVLayout(
+            family_id=layout.family_id,
+            kv_factor=layout.kv_factor,
+            runtime_num_kv_heads_per_worker=layout.runtime_num_kv_heads_per_worker,
+            runtime_head_size=layout.runtime_head_size,
+            bytes_per_element=bytes_per_element,
+        )
+        return int(layout.page_bytes(int(self._config.block_size)))
+
+    def _build_ssd_tier(self, mts_cfg) -> Optional[SSDTier]:
+        """Construct the SSD below-tier from the multi-tier storage config.
+
+        Returns None (no SSD tier) when ``ssd_capacity_gb`` is 0, which disables
+        every multi-tier code path in ReplicaKVCacheManager (phase-0
+        byte-level regression). When positive, derives the real
+        ``bytes_per_gpu_block`` via :meth:`_resolve_multi_tier_bytes_per_gpu_block`
+        so SSD capacity in GPU blocks is sized correctly (design §9.2).
+        """
+        if mts_cfg is None:
+            return None
+        ssd_capacity_gb = float(getattr(mts_cfg, "ssd_capacity_gb", 0.0))
+        if ssd_capacity_gb <= 0.0:
+            return None
+        bytes_per_gpu_block = self._resolve_multi_tier_bytes_per_gpu_block()
+        capacity_bytes = int(ssd_capacity_gb * (1024 ** 3))
+        if bytes_per_gpu_block <= 0:
+            raise ValueError(
+                "bytes_per_gpu_block resolved to 0; cannot size SSD tier."
+            )
+        capacity_blocks = capacity_bytes // bytes_per_gpu_block
+        if capacity_blocks <= 0:
+            # SSD capacity smaller than one GPU block: treat as disabled so the
+            # run degrades to the single-tier baseline rather than crashing.
+            logger = get_cluster_logger(__name__, self._cluster_type.name)
+            logger.warning(
+                "[MultiTierStorage] ssd_capacity_gb=%s resolves to 0 GPU blocks "
+                "(bytes_per_gpu_block=%s); disabling SSD tier.",
+                ssd_capacity_gb, bytes_per_gpu_block,
+            )
+            return None
+        return SSDTier(
+            capacity_blocks=capacity_blocks,
+            bytes_per_block=bytes_per_gpu_block,
+        )
+
     def _prepare_prefix_cache_admission(
         self, request: Request
     ) -> Tuple[List[object], int, int]:
@@ -1185,15 +1276,40 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 "block_hash_ids are required when enable_prefix_caching=True"
             )
         assert self._kv_cache_manager is not None
-        computed_blocks, num_computed_tokens = self._kv_cache_manager.get_computed_blocks(
-            request
+        # --- 修订点1: below-hit probe + extended drop-one fixup ---
+        # below_hit_blocks/len is the contiguous SSD-resident prefix region
+        # (not in HBM). get_computed_blocks already recorded HBM hits in
+        # prefix_cache_stats.hits; below hits are recorded separately in
+        # prefix_cache_stats.below_hits (修订点5: hits stays HBM-only).
+        below_hit_blocks, below_hit_tokens = (
+            self._kv_cache_manager.get_below_hit_blocks(request)
         )
+        computed_blocks, hbm_computed_tokens = (
+            self._kv_cache_manager.get_computed_blocks(request)
+        )
+        num_computed_tokens = hbm_computed_tokens + below_hit_tokens
         num_new_tokens = int(request.num_prefill_tokens) - int(num_computed_tokens)
-        if num_new_tokens == 0 and computed_blocks:
+        if num_new_tokens == 0 and (computed_blocks or below_hit_blocks):
+            # Drop one "computed" block so num_new_tokens > 0 can traverse the
+            # :3140 ``if num_new_tokens <= 0: popleft(); continue`` short-circuit
+            # and the _get_num_new_blocks_required > 0 guard. Prefer dropping a
+            # HBM-computed block; only drop a below-hit block when no HBM block
+            # is available (the all-on-SSD scenario that motivated this fix).
             num_computed_tokens -= int(self._config.block_size)
             num_new_tokens = int(self._config.block_size)
-            computed_blocks = list(computed_blocks[:-1])
-            self._kv_cache_manager.prefix_cache_stats.hits -= 1
+            if computed_blocks:
+                computed_blocks = list(computed_blocks[:-1])
+                self._kv_cache_manager.prefix_cache_stats.hits -= 1
+            else:
+                below_hit_blocks = list(below_hit_blocks[:-1])
+                self._kv_cache_manager.prefix_cache_stats.below_hits -= 1
+        # Record the (possibly trimmed) below-hit set so allocate_slots can
+        # allocate fresh HBM blocks for the carry (修订点1c).
+        self._kv_cache_manager.set_pending_below_hit(
+            request,
+            below_hit_blocks,
+            len(below_hit_blocks) * int(self._config.block_size),
+        )
         return computed_blocks, int(num_computed_tokens), int(num_new_tokens)
 
     def _build_decode_cuda_graph_metadata(
