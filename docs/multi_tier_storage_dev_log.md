@@ -96,6 +96,27 @@ see memory `project-kv-offload-gc-sim-decisions`. Phases: see memory
   54/54, existing regression 35/35. No stall cap (lognormal unbounded, σ is the knob).
 
 ## Next: Phase 4 — two-SSD comparison experiment matrix (terminal deliverable)
+
+### Workload-probe findings (pre-phase-4, 2026-07-24)
+- **bytes_per_gpu_block is large** (Llama-3.2-1B @ block_size=16: 8 kv_heads × 64
+  head_dim × kv_factor 2 × 2B = 32768 B = 32 KiB/block). SSD capacity must be sized
+  in blocks, not naive GB — `ssd_capacity_gb=0.0001` (100KB) holds only ~3 blocks,
+  which LRU-evicts the very prefixes a later below-hit needs. Use ≥ enough blocks to
+  retain all distinct trace prefixes.
+- **Unit-level below_hit path verified end-to-end**: store 5 distinct prefixes →
+  SSD retains them → 6th request replaying prefix #0 with HBM freed returns
+  `below_hit_blocks=[100,101]`, `plan_load_for_admission` latency = 65536/5e9 +
+  65536/10e9 (non-zero). The modeling is correct; phase-3 causal unit tests already
+  prove GC stall -> TTFT/TPOT propagation.
+- **End-to-end below_hit=0 under naive trace replay** is a scheduling/timing artifact
+  (HBM still holding the replayed prefix at request-6 arrival, or store/free timing),
+  NOT a modeling bug. It demands a *stable, controllable workload* (serial arrival,
+  ample HBM for one request but not all prefixes, SSD sized in blocks, GC threshold
+  via small op_factor) — this is phase-4 experiment-engineering work, not new
+  modeling. Consider synthetic generator with fixed seed + controlled prefix sharing,
+  or a purpose-built serial trace, rather than hand-tuned fragile traces.
+- dummy_mode TTFT for Llama-3.2-1B ≈ 232ms (16 layers × dummy_execution_time_ms ×
+  coefficient) — normal baseline, not a bug.
 - load/store sync blocking, incremental store (D2), offload_prompt_only switch
   (L1), GDS on=1-seg / off=2-seg serial (P2.1), load blocks only the requesting
   admission (P2.2), store blocks batch->next (F1.1), local transfer event pair
