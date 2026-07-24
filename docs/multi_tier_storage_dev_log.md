@@ -123,3 +123,69 @@ see memory `project-kv-offload-gc-sim-decisions`. Phases: see memory
   + `_kv_tier_load_time` + metrics `TTFT_KV_TIER_LOAD`, NOT into ExecutionTime
   (J2). Hooks: load=_prepare_prefix_cache_admission post-probe;
   store=global_batch_end_event prefill_completed_this_call.
+
+## Phase 4 — two-SSD comparison (terminal deliverable)
+
+### Bug found + fixed in phase 3 while standing up E2E (the one authorized
+modeling change in phase 4)
+- The phase-3 B7 consecutive-fire probe at GCEnd used the *raw* cumulative
+  write counter vs threshold. The counter never resets (P3.2), so once
+  cumulative writes permanently exceed one threshold — which *every* E2E
+  store path does, since a single batch stores ~262KB against a ~5KB threshold
+  under the phase-3 reference `gc_op_factor=0.001` — `on_gc_end` re-fires GC at
+  every GCEnd forever, E2E deadlock/hang. The phase-3 unit tests avoided this
+  by driving only ONE `on_gc_end` (not recursing the chained GCEnd); the
+  phase-3 subprocess tests never exercised the store→GC path (below_hit=0 on
+  the shared trace), so the bug was latent.
+- FIX (minimal, `ssd_tier.py` only): record `_gc_counter_at_last_fire` at fire
+  time and gate the chained re-probe in `on_gc_end` on the delta accrued
+  *during* the just-finished GC window (`delta >= threshold`) instead of the
+  raw counter. B7 survives (a chained consecutive fire still happens when
+  writes stack during a GC) but converges (no new writes -> delta 0 -> no
+  re-fire). Phase 0-3 regression stays 54/54 green; the unit tests' manual-
+  counter fires still fire exactly once because their single `on_gc_end`
+  probes against their manually-set delta. `maybe_fire_gc`'s raw
+  `counter >= threshold` probe is retained (the unit statistics test
+  re-sets the counter each draw, which the delta rule would break).
+
+### Stable workload (fixture trace)
+- `examples/fixtures/multi_tier_gc_probe_trace.csv`: 8 concurrent distinct-
+  prefix prefills (chunked-prefill interleaving -> stores fire at prefill-
+  completion boundaries), then 4 replay requests reusing earlier prefixes.
+  `block_size=16, num_blocks=12` -> HBM LRU-evicts the earliest prefixes by the
+  time replays arrive; `ssd_capacity_gb=0.0007` (750KB ~= 23 blocks, fits all
+  distinct prefixes). Fixed bytes_per_gpu_block = 32768 (32KiB) for Llama-3.2-1B
+  @ block_size=16 (8 kv_heads x 64 head_dim x kv_factor 2 x 2B). `num_blocks`
+  sized to fit one concurrent prefill batch but not all prefixes -> HBM
+  evictions drive below_hit on replay.
+- Verified E2E store→GC→TPOT: req0/1/2 `tpot_kv_tier_store = 6.87ms`
+  (GC stall ~5ms median + bandwidth @ seed=42); `num_stored_blocks=15`.
+- Verified E2E below_hit→load→TTFT: replay req (100|101) -> 1 HBM hit + 1
+  SSD below_hit -> `ttft_kv_tier_load = 9.83us` (nonzero). Both KV-tier paths
+  now E2E-visible after the convergence fix.
+
+### Two-SSD comparison harness (`scripts/p4_ssd_compare.py`)
+- SSD-GDS (mitigated): `gc_op_factor=0.5` (rare GC) + `gc_lognormal_sigma=0.5`
+  (thin tail) + `gds_enabled=True` (single-seg direct load).
+- SSD-noGDS (unmitigated): `gc_op_factor=0.05` (frequent GC) +
+  `gc_lognormal_sigma=2.0` (fat tail) + `gds_enabled=False` (two-seg gateway).
+- Pooled 3 seeds × 12 requests (P4.1 protocol): SSD-noGDS tpot_p99 = 330.79ms
+  vs SSD-GDS 236.65ms (+39.7%); Σ tpot_kv_tier_store 341.7ms vs 25.8ms (×13.2);
+  Σ ttft_kv_tier_load 0.088 vs 0.015 (GDS direct load ~1/2 latency).
+
+### Degradation curves (`scripts/p4_degradation_sweep.py` ->
+  `outputs/p4_degradation/degradation_curve.csv`)
+- Knob b (sigma, stall tail-thickness) is the dominant tail driver, monotone:
+  0.3->235.1ms · 0.5->236.7 · 1.0->244.9 · 1.5->267.6 · 2.0->330.8 · 2.5->506.0
+  (p99 TPOT). Knob a (op_factor, GC frequency): 0.02–0.2 plateau at ~244.9ms
+  (GC fires at the same batch boundaries in that band), 0.5 slightly lower.
+- SSD-GDS reference (0.5/0.5) p99=236.65ms; noGC baseline p99=232.03ms.
+
+### Deliverables
+- `docs/multi_tier_phase4_comparison.html` — degradation curves + quantile
+  comparison dashboard (CVD-safe palette, both light/dark, fetches
+  `docs/p4_degradation/degradation_curve.csv`).
+- `tests/unit/test_multi_tier_storage_phase4_compare.py` — 3 tests: SSD-noGDS
+  tail > SSD-GDS tail (p99/p999 TPOT + GC-stall accrual, pooled 3 seeds);
+  E2E store→GC→TPOT fires+completes; E2E below_hit→load fires. All green.
+- Verified: phase 0-3 + phase4 57/57; phase4 specifically 3/3.

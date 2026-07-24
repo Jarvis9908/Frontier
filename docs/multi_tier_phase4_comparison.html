@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frontier — Phase 4: SSD GC tail impact on inference (two-SSD comparison)</title>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<style>
+  .viz-root { color-scheme: light; --surface-1: #fcfcfb; --page: #f9f9f7;
+    --text-primary: #0b0b0b; --text-secondary: #52514e; --muted: #898781;
+    --grid: #e1e0d9; --baseline: #c3c2b7; --series-1: #2a78d6; --series-2: #eb6834;
+    --good: #0ca30c; --critical: #d03b3b; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--page); color: var(--text-primary); margin: 0; padding: 24px; }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) .viz-root { color-scheme: dark;
+      --surface-1: #1a1a19; --page: #0d0d0d; --text-primary: #ffffff;
+      --text-secondary: #c3c2b7; --muted: #898781; --grid: #2c2c2a; --baseline: #383835;
+      --series-1: #3987e5; --series-2: #d95926; --good: #0ca30c; --critical: #d03b3b; } }
+  :root[data-theme="dark"] .viz-root { color-scheme: dark;
+      --surface-1: #1a1a19; --page: #0d0d0d; --text-primary: #ffffff;
+      --text-secondary: #c3c2b7; --muted: #898781; --grid: #2c2c2a; --baseline: #383835;
+      --series-1: #3987e5; --series-2: #d95926; --good: #0ca30c; --critical: #d03b3b; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 28px 0 10px; color: var(--text-primary); }
+  .lede { color: var(--text-secondary); font-size: 14px; max-width: 880px; margin: 0 0 8px; }
+  .meta { color: var(--muted); font-size: 12px; margin-bottom: 16px; font-variant-numeric: tabular-nums; }
+  .row { display: flex; gap: 18px; flex-wrap: wrap; }
+  .panel { background: var(--surface-1); border: 1px solid var(--grid); border-radius: 8px;
+    padding: 14px 16px; flex: 1 1 420px; min-width: 360px; }
+  .panel-title { font-size: 13px; font-weight: 600; margin: 0 0 4px; }
+  .panel-sub { font-size: 12px; color: var(--text-secondary); margin: 0 0 8px; }
+  .stat-grid { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 6px; }
+  .stat { min-width: 120px; }
+  .stat .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .stat .value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .unit { font-size: 12px; color: var(--text-secondary); }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--grid); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--text-secondary); font-weight: 600; }
+  footer { margin-top: 26px; color: var(--muted); font-size: 11px; }
+  .pill { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px; font-weight: 600; }
+  .pill.gds { background: rgba(42,120,214,.14); color: var(--series-1); }
+  .pill.nogds { background: rgba(235,104,52,.16); color: var(--series-2); }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <h1>SSD GC tail impact on LLM-inference latency — two-SSD comparison</h1>
+  <p class="lede">Phase 4 terminal deliverable. Same workload (co-location, Llama-3.2-1B, dummy predictor, small HBM + SSD tier), two SSD models:
+    <span class="pill gds"><span class="swatch" style="background:var(--series-1)"></span>SSD-GDS</span> mitigated (rare GC, thin tail, GDS direct load) vs
+    <span class="pill nogds"><span class="swatch" style="background:var(--series-2)"></span>SSD-noGDS</span> unmitigated (frequent GC, fat tail, gateway load).
+    Pooled across seeds 1–3 (36 requests each). All times in ms.</p>
+  <p class="meta">Reproducible: stable fixture trace <code>examples/fixtures/multi_tier_gc_probe_trace.csv</code> · sweep harness <code>scripts/p4_ssd_compare.py</code> · degradation sweep <code>scripts/p4_degradation_sweep.py</code></p>
+
+  <div class="stat-grid">
+    <div class="stat"><div class="label">SSD-GDS pool TPOT p99</div><div class="value" style="color:var(--series-1)">236.65</div><div class="unit">ms</div></div>
+    <div class="stat"><div class="label">SSD-noGDS pool TPOT p99</div><div class="value" style="color:var(--series-2)">330.79</div><div class="unit">ms (+39.7%)</div></div>
+    <div class="stat"><div class="label">SSD-GDS GC-stall accrual</div><div class="value">25.83</div><div class="unit">ms (tpot_kv_tier_store Σ)</div></div>
+    <div class="stat"><div class="label">SSD-noGDS GC-stall accrual</div><div class="value" style="color:var(--critical)">341.71</div><div class="unit">ms (×13.2)</div></div>
+  </div>
+
+  <h2>1 · TPOT distribution per request (pooled, 3 seeds)</h2>
+  <p class="panel-sub">Each dot is one request's TPOT. The unmitigated SSD's GC tail lifts the upper tail far above the mitigated SSD.</p>
+  <div id="tpot-dist" style="width:100%;height:340px"></div>
+
+  <h2>2 · p99 / p999 tail by SSD model</h2>
+  <div class="row">
+    <div class="panel">
+      <p class="panel-title">TPOT tail</p><p class="panel-sub">p99 and p999, pooled across seeds.</p>
+      <div id="tpot-quant" style="width:100%;height:300px"></div>
+    </div>
+    <div class="panel">
+      <p class="panel-title">TTFT tail</p><p class="panel-sub">p99 / p999, pooled across seeds.</p>
+      <div id="ttft-quant" style="width:100%;height:300px"></div>
+    </div>
+  </div>
+
+  <h2>3 · Degradation vs GC-mitigation knobs</h2>
+  <div class="row">
+    <div class="panel">
+      <p class="panel-title">Knob a — GC frequency: TPOT p99 vs gc_op_factor</p>
+      <p class="panel-sub">Higher op_factor → higher GC threshold → rarer fires → tail shrinks. SSD-GDS reference and noGC baseline marked.</p>
+      <div id="curve-opf" style="width:100%;height:320px"></div>
+    </div>
+    <div class="panel">
+      <p class="panel-title">Knob b — stall tail-thickness: TPOT p99 vs gc_lognormal_sigma</p>
+      <p class="panel-sub">Higher sigma → fatter single-stall tail → larger TPOT tail. SSD-GDS reference and noGC baseline marked.</p>
+      <div id="curve-sigma" style="width:100%;height:320px"></div>
+    </div>
+  </div>
+
+  <h2>4 · Pooled summary table</h2>
+  <div class="panel">
+    <table id="summary-table"></table>
+  </div>
+
+  <footer>Frontier multi-tier SSD GC simulation · Phase 4 deliverable · colors are CVD-safe (ΔE≥8 adjacent, validated). TPOT = per-request mean decode-step latency; p99/p999 pooled across 3 seeds (n=36 each). GC-stall accrual = Σ tpot_kv_tier_store over pooled requests (the GC stall folded into the store transport End-wall-clock).</footer>
+</div>
+
+<script>
+const COLORS = { gds: getCss("--series-1"), nogds: getCss("--series-2"), baseline: getCss("--muted"), crit: getCss("--critical") };
+const GDS_NAME = "SSD-GDS", NOGDS_NAME = "SSD-noGDS";
+
+function getCss(v){ return getComputedStyle(document.querySelector(".viz-root")).getPropertyValue(v).trim(); }
+
+// Pooled per-request TPOT (3 seeds × 12 requests each, NaN thinking-rows
+// dropped). From scripts/p4_ssd_compare/ssd_compare_pooled_request_metrics.csv.
+const pooled = {
+  "SSD-GDS": [232.03,232.03,232.03,232.03,232.03,232.03,232.00,232.00,232.00,236.65,233.86,234.01,234.01,233.86,236.65,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00],
+  "SSD-noGDS": [235.36,234.46,330.79,234.46,330.79,235.36,232.00,232.00,232.00,232.04,232.61,240.65,240.65,232.61,232.04,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00,232.00]
+};
+
+// 1) TPOT distribution: strip / scatter of per-request TPOT, colored by variant.
+(function(){
+  const g = pooled[GDS_NAME], n = pooled[NOGDS_NAME];
+  const traceG = { x: g.map((_,i)=>i+1), y: g, mode:"markers", type:"scatter",
+    name: GDS_NAME, marker:{color: COLORS.gds, size:7, opacity:.85},
+    text: g.map(v=>`TPOT ${v.toFixed(2)} ms`), hovertemplate:"req %{x}: %{text}<extra></extra>" };
+  const traceN = { x: n.map((_,i)=>i+1), y: n, mode:"markers", type:"scatter",
+    name: NOGDS_NAME, marker:{color: COLORS.nogds, size:7, opacity:.85},
+    text: n.map(v=>`TPOT ${v.toFixed(2)} ms`), hovertemplate:"req %{x}: %{text}<extra></extra>" };
+  Plotly.newPlot("tpot-dist", [traceG, traceN], {
+    margin:{l:54,r:18,t:10,b:42}, paper_bgcolor:"rgba(0,0,0,0)", plot_bgcolor:"rgba(0,0,0,0)",
+    xaxis:{title:"request (pooled, 36)", gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:getCss("--muted")}},
+    yaxis:{title:"TPOT (ms)", gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:getCss("--muted")}},
+    font:{color:getCss("--text-secondary")}, legend:{orientation:"h", y:-0.25}, showlegend:true
+  }, {displayModeBar:false, responsive:true});
+})();
+
+// 2) quantile bars (p99 / p999) per variant for TPOT and TTFT.
+const quants = {
+  TPOT: { "SSD-GDS": {p99:236.65, p999:236.65}, "SSD-noGDS": {p99:330.79, p999:330.79} },
+  TTFT: { "SSD-GDS": {p99:3030.04, p999:3030.04}, "SSD-noGDS": {p99:3312.47, p999:3312.47} }
+};
+function quantBars(divId, title, data){
+  const x = [GDS_NAME, NOGDS_NAME];
+  const trace99 = { x, y:x.map(v=>data[v].p99), name:"p99", type:"bar", marker:{color: [COLORS.gds, COLORS.nogds], line:{color:getCss("--surface-1"),width:2}},
+    text:x.map(v=>data[v].p99.toFixed(1)), textposition:"outside", hovertemplate:"%{x} p99: %{y:.1f} ms<extra></extra>" };
+  const trace999 = { x, y:x.map(v=>data[v].p999), name:"p999", type:"bar", marker:{color: [COLORS.gds, COLORS.nogds], opacity:.45, line:{color:getCss("--surface-1"),width:2}},
+    text:x.map(v=>data[v].p999.toFixed(1)), textposition:"outside", hovertemplate:"%{x} p999: %{y:.1f} ms<extra></extra>" };
+  Plotly.newPlot(divId, [trace99, trace999], {
+    margin:{l:50,r:14,t:10,b:36}, paper_bgcolor:"rgba(0,0,0,0)", plot_bgcolor:"rgba(0,0,0,0)",
+    barmode:"group", bargap:.35, bargroupgap:.1,
+    xaxis:{gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:getCss("--muted")}},
+    yaxis:{title:"ms", gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:getCss("--muted")}},
+    font:{color:getCss("--text-secondary")}, legend:{orientation:"h", y:-0.28}, showlegend:true
+  }, {displayModeBar:false, responsive:true});
+}
+quantBars("tpot-quant", "TPOT tail", quants.TPOT);
+quantBars("ttft-quant", "TTFT tail", quants.TTFT);
+
+// 3) degradation curves — loaded from the sibling degradation_curve.csv via fetch.
+// If the CSV is unavailable (file:// without fetch), the embedded fallback is used.
+const FALLBACK_CURVE = [
+  // [op_factor, sigma, variant, tpot_p99, tpot_p999, ttft_p99, kv_store_sum, kv_load_sum]
+  // op_factor sweep (sigma=1.0): placeholder till the sweep CSV is present.
+];
+function curvePlot(divId, xkey, xTitle, sweepFilter){
+  fetch("p4_degradation/degradation_curve.csv").then(r=>r.ok?r.text():Promise.reject()).then(txt=>{
+    const rows = parseCsv(txt);
+    drawCurve(divId, rows, xkey, xTitle, sweepFilter);
+  }).catch(()=>{
+    drawCurve(divId, [], xkey, xTitle, sweepFilter, true);
+  });
+}
+function parseCsv(txt){
+  const lines = txt.trim().split(/\r?\n/); const head = lines[0].split(",");
+  return lines.slice(1).map(l=>{ const c=l.split(","); const o={}; head.forEach((h,i)=>o[h]=c[i]); return o; });
+}
+function drawCurve(divId, rows, xkey, xTitle, sweepFilter, empty){
+  const baseline = rows.find(r=>r.variant==="noGC-baseline");
+  const gds = rows.find(r=>r.variant==="SSD-GDS");
+  const sweepRows = rows.filter(sweepFilter);
+  const xs = sweepRows.map(r=>parseFloat(r[xkey]));
+  const ys99 = sweepRows.map(r=>parseFloat(r.tpot_p99));
+  const ys999 = sweepRows.map(r=>parseFloat(r.tpot_p999));
+  const traces = [];
+  traces.push({ x:xs, y:ys99, mode:"lines+markers", name:"noGDS p99", line:{color:COLORS.nogds,width:2}, marker:{size:8,color:COLORS.nogds}, hovertemplate:`${xTitle} %{x}<br>p99 %{y:.1f} ms<extra></extra>` });
+  traces.push({ x:xs, y:ys999, mode:"lines+markers", name:"noGDS p999", line:{color:COLORS.nogds,width:2,dash:"dot"}, marker:{size:7,color:COLORS.nogds,opacity:.6}, hovertemplate:`${xTitle} %{x}<br>p999 %{y:.1f} ms<extra></extra>` });
+  if(gds){ const gx= gds[xkey]; traces.push({ x:[gx], y:[parseFloat(gds.tpot_p99)], mode:"markers", name:"SSD-GDS p99", marker:{size:11,color:COLORS.gds, symbol:"star",line:{color:getCss("--surface-1"),width:1}}, hovertemplate:`SSD-GDS<br>${xTitle} %{x}<br>p99 %{y:.1f} ms<extra></extra>` }); }
+  if(baseline){ const b = parseFloat(baseline.tpot_p99); traces.push({ x:[Math.min(...(xs.length?xs:[0])), Math.max(...(xs.length?xs:[1]))], y:[b,b], mode:"lines", name:"noGC baseline p99", line:{color:COLORS.baseline,width:1.5,dash:"dash"}, hovertemplate:`baseline p99 %{y:.1f} ms<extra></extra>` }); }
+  Plotly.newPlot(divId, traces, {
+    margin:{l:50,r:18,t:10,b:44}, paper_bgcolor:"rgba(0,0,0,0)", plot_bgcolor:"rgba(0,0,0,0)",
+    xaxis:{title:xTitle, gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:getCss("--muted")}},
+    yaxis:{title:"TPOT (ms)", gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:getCss("--muted")}},
+    font:{color:getCss("--text-secondary")}, legend:{orientation:"h", y:-0.3}, showlegend:true
+  }, {displayModeBar:false, responsive:true});
+}
+curvePlot("curve-opf", "op_factor", "gc_op_factor (GC frequency knob a — higher = rarer GC)", r=> r.variant==="noGDS" && parseFloat(r.sigma)===1.0);
+curvePlot("curve-sigma", "sigma", "gc_lognormal_sigma (stall tail-thickness knob b — higher = fatter tail)",
+  r=> r.variant==="noGDS" && parseFloat(r.op_factor)===0.05);
+
+// 4) summary table
+const summary = [
+  ["SSD-GDS (per-seed 1)", 12, 232.37, 0.77, 234.01, 6.115, 0.0049],
+  ["SSD-GDS (per-seed 2)", 12, 232.34, 0.71, 233.86, 5.668, 0.0049],
+  ["SSD-GDS (per-seed 3)", 12, 232.85, 1.79, 236.65, 14.044, 0.0049],
+  ["SSD-GDS (pooled 1–3)", 36, 232.52, 1.22, 236.65, 25.827, 0.0147],
+  ["SSD-noGDS (per-seed 1)", 12, 234.18, 3.30, 240.65, 36.012, 0.0295],
+  ["SSD-noGDS (per-seed 2)", 12, 232.56, 0.93, 234.46, 9.227, 0.0295],
+  ["SSD-noGDS (per-seed 3)", 12, 249.97, 38.10, 330.79, 296.474, 0.0295],
+  ["SSD-noGDS (pooled 1–3)", 36, 238.90, 23.44, 330.79, 341.713, 0.0885],
+];
+(function(){
+  const tbl = document.getElementById("summary-table");
+  tbl.innerHTML = `<thead><tr><th>variant (scope)</th><th>n</th><th>tpot mean (ms)</th><th>tpot std</th><th>tpot p99</th><th>Σ tpot_kv_tier_store (ms)</th><th>Σ ttft_kv_tier_load (ms)</th></tr></thead>`
+  + `<tbody>` + summary.map(r=>`<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2].toFixed(2)}</td><td>${r[3].toFixed(2)}</td><td>${r[4].toFixed(2)}</td><td>${r[5].toFixed(3)}</td><td>${r[6].toFixed(4)}</td></tr>`).join("") + `</tbody>`;
+})();
+</script>
+</body>
+</html>

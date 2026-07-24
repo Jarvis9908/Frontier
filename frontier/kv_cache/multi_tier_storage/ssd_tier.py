@@ -103,6 +103,17 @@ class SSDTier:
         # Cumulative write counter (B2): accrues both offload writes and LRU
         # eviction overwrites; never reset. Fires GC when it crosses threshold.
         self._gc_write_counter: int = 0
+        # Counter value recorded at the most recent fire (never reset; only
+        # updated on fire). The GCEnd consecutive-fire re-probe (B7) uses the
+        # *delta* ``_gc_write_counter - _gc_counter_at_last_fire`` rather than
+        # the raw counter vs threshold to decide a chained fire. This keeps a
+        # GC-consuming-threshold semantics (B7 fires on writes accrued *during*
+        # the just-finished GC pass) while avoiding an unbounded re-fire loop
+        # once cumulative writes permanently exceed the threshold — which the
+        # "never reset, raw threshold probe" rule otherwise produces as soon as
+        # the store path actually writes in E2E (phase 4). Initialized to the
+        # threshold floor so the first crossing (delta >= threshold) fires.
+        self._gc_counter_at_last_fire: int = 0
         # Single in-flight instance guard (B7).
         self._gc_busy: bool = False
         # Timestamp at which the current (or most recent) GC pass frees the SSD.
@@ -348,6 +359,14 @@ class SSDTier:
         SSD is never double-fired — the counter keeps accruing and is re-probed
         by :meth:`on_gc_end` after the current GC releases (B7 threshold slide).
 
+        The raw ``counter >= threshold`` probe is retained for unit-level fire
+        tests that manually set the counter past threshold and drive a single
+        :meth:`on_gc_end`. Convergence of the B7 consecutive-fire probe in E2E
+        (where cumulative writes permanently exceed the threshold and would
+        otherwise re-fire at every GCEnd) is handled in :meth:`on_gc_end`, which
+        gates its chained re-probe on writes that actually accrued during the
+        just-finished GC window (B7 fires on new work, not on stale state).
+
         Returns ``[GCStartEvent(now), GCEndEvent(now + stall)]`` on fire, else
         ``[]``. ``enable_gc=False`` always returns ``[]``.
         """
@@ -357,7 +376,10 @@ class SSDTier:
             return []
         if self._gc_write_counter < self.gc_threshold_bytes:
             return []
-        # Fire. Sample the stall now (synchronous, deterministic in fire order).
+        # Fire. Record the counter floor at fire so on_gc_end's chained re-probe
+        # measures writes accrued during (not before) this GC window (B7 fix).
+        self._gc_counter_at_last_fire = self._gc_write_counter
+        # Sample the stall now (synchronous, deterministic in fire order).
         stall_sec = self._sample_stall_sec()
         self._gc_busy = True
         self._gc_free_at = float(now) + stall_sec
@@ -390,9 +412,22 @@ class SSDTier:
         # Capture the free-at BEFORE flipping busy, so release_io_queue sees the
         # correct floor for end times. (release_io_queue itself reads _gc_free_at.)
         release_events = self.release_io_queue(gc_end_time)
-        # Now flip idle and probe for a chained GC (B7).
+        # Now flip idle and probe for a chained GC (B7). Gate the chained
+        # re-fire on writes that actually accrued DURING this GC window
+        # (delta >= threshold vs ``_gc_counter_at_last_fire``, the counter floor
+        # recorded at this GC's fire). The raw maybe_fire_gc probe is
+        # counter>=threshold, which — since the cumulative counter never resets
+        # (P3.2) — would unconditionally re-fire at every GCEnd once total
+        # writes exceed one threshold, looping forever in E2E (phase 4).
+        # Restricting B7's chained fire to fresh-work accumulation preserves the
+        # "consecutive GC while writes keep stacking" semantics the unit
+        # consecutive-fire test exercises, while converging on a steady counter.
         self._gc_busy = False
-        chained = self.maybe_fire_gc(gc_end_time)
+        chained: List[object] = []
+        if (
+            self._gc_write_counter - self._gc_counter_at_last_fire
+        ) >= self.gc_threshold_bytes:
+            chained = self.maybe_fire_gc(gc_end_time)
         return release_events + chained
 
     def release_io_queue(self, gc_end_time: float) -> List[object]:
