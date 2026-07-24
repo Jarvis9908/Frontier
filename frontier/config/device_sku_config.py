@@ -11,12 +11,18 @@ logger = init_logger(__name__)
 class BaseDeviceSKUConfig(BaseFixedConfig):
     fp16_tflops: int
     total_memory_gb: int
+    # GPU<->host(DRAM) DMA bandwidth (GB/s) for multi-tier KV cache transport
+    # (H1.1). Used by the HBM<->DRAM transport segment of store/load.
+    # TODO(calibration): defaults below are placeholders pending hardware data;
+    # calibrate each SKU before phase 2 transport-latency runs.
+    host_link_bandwidth_gbps: float
 
 
 @dataclass
 class A40DeviceSKUConfig(BaseDeviceSKUConfig):
     fp16_tflops: int = 150
     total_memory_gb: int = 45
+    host_link_bandwidth_gbps: float = 0.0  # TODO(calibration): PCIe host-link bw
 
     @staticmethod
     def get_type():
@@ -27,6 +33,7 @@ class A40DeviceSKUConfig(BaseDeviceSKUConfig):
 class A100DeviceSKUConfig(BaseDeviceSKUConfig):
     fp16_tflops: int = 312
     total_memory_gb: int = 80
+    host_link_bandwidth_gbps: float = 0.0  # TODO(calibration): PCIe host-link bw
 
     @staticmethod
     def get_type():
@@ -37,15 +44,17 @@ class A800DeviceSKUConfig(BaseDeviceSKUConfig):
     # A800的性能与A100相近，但有一些差异
     fp16_tflops: int = 320  # 可以根据实际情况调整
     total_memory_gb: int = 80
+    host_link_bandwidth_gbps: float = 0.0  # TODO(calibration): PCIe host-link bw
 
     @staticmethod
     def get_type():
         return DeviceSKUType.A800
-    
+
 @dataclass
 class H100DeviceSKUConfig(BaseDeviceSKUConfig):
     fp16_tflops: int = 1000
     total_memory_gb: int = 80
+    host_link_bandwidth_gbps: float = 0.0  # TODO(calibration): PCIe host-link bw
 
     @staticmethod
     def get_type():
@@ -56,6 +65,7 @@ class H100DeviceSKUConfig(BaseDeviceSKUConfig):
 class H800DeviceSKUConfig(BaseDeviceSKUConfig):
     fp16_tflops: int = 989
     total_memory_gb: int = 80
+    host_link_bandwidth_gbps: float = 0.0  # TODO(calibration): PCIe host-link bw
 
     @staticmethod
     def get_type():
@@ -66,6 +76,7 @@ class H800DeviceSKUConfig(BaseDeviceSKUConfig):
 class H200DeviceSKUConfig(BaseDeviceSKUConfig):
     fp16_tflops: int = 1979
     total_memory_gb: int = 141
+    host_link_bandwidth_gbps: float = 0.0  # TODO(calibration): NVLink host-link bw
 
     @staticmethod
     def get_type():
@@ -78,6 +89,7 @@ class H20DeviceSKUConfig(BaseDeviceSKUConfig):
     # MegaScale-Infer hardware table used by this repository's evaluation notes.
     fp16_tflops: int = 148
     total_memory_gb: int = 96
+    host_link_bandwidth_gbps: float = 0.0  # TODO(calibration): PCIe host-link bw
 
     @staticmethod
     def get_type():
@@ -90,6 +102,7 @@ class RtxPro6000DeviceSKUConfig(BaseDeviceSKUConfig):
     # 1 PFLOP FP16/BF16 Tensor Core throughput per NVIDIA's official specs.
     fp16_tflops: int = 1000
     total_memory_gb: int = 96
+    host_link_bandwidth_gbps: float = 0.0  # TODO(calibration): PCIe host-link bw
 
     @staticmethod
     def get_type():

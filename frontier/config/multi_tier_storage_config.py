@@ -1,0 +1,234 @@
+from dataclasses import dataclass, field
+from typing import Optional
+
+
+def _require_positive(value: float | int, field_name: str) -> None:
+    if value <= 0:
+        raise ValueError(f"{field_name} must be > 0, got {value}")
+
+
+def _require_non_negative(value: float | int, field_name: str) -> None:
+    if value < 0:
+        raise ValueError(f"{field_name} must be >= 0, got {value}")
+
+
+def _require_optional_non_negative(value: Optional[int], field_name: str) -> None:
+    if value is not None and value < 0:
+        raise ValueError(f"{field_name} must be >= 0 when set, got {value}")
+
+
+class MultiTierTopology:
+    """Multi-tier storage topology constants (string-enum, validated in __post_init__).
+
+    Mirrors the prefix_caching_hash_algo validation style (plain string field + post_init
+    check) rather than a BasePolyConfig polymorphism: topology only toggles which tier
+    capacity fields are in effect (data switch), not which implementation to dispatch to.
+    The true polymorphic dispatch point is gc_service_policy_type (B6), registered in phase 3.
+
+    HBM_DRAM_SSD: three tiers, DRAM acts as the strong gateway between GPU and SSD (C1).
+    HBM_SSD: two tiers direct, DRAM tier disabled (dram_capacity_gb must be 0).
+    """
+    HBM_DRAM_SSD = "hbm_dram_ssd"
+    HBM_SSD = "hbm_ssd"
+    ALL = (HBM_DRAM_SSD, HBM_SSD)
+
+    # GC service policy constants (B6). Full implementations registered in phase 3.
+    GC_SERVICE_FULL_BLOCK = "full_block"
+    GC_SERVICE_DEGRADED_BANDWIDTH = "degraded_bandwidth"
+    GC_SERVICE_ALL = (GC_SERVICE_FULL_BLOCK, GC_SERVICE_DEGRADED_BANDWIDTH)
+
+
+# TODO(phase3-calibration): gc_lognormal_mu/sigma defaults below are placeholders.
+# Calibrate against public SSD GC stall-latency measurement literature before phase 3
+# experiments, and record the source in the field help text. They are not consumed in
+# phase 0-2 (enable_gc=False), so placeholder values do not affect phase 0-2 outputs.
+# TODO(calibration): host_link_bandwidth_gbps / *_bandwidth_gbps / capacity values are
+# placeholders pending hardware data. Calibrate before phase 2 transport-latency runs.
+
+
+@dataclass
+class MultiTierStorageConfig:
+    """Configuration for multi-tier KV cache storage (HBM/DRAM/SSD) + SSD GC simulation.
+
+    Phase 0 models only the configuration schema; no runtime logic. When enable_gc=False
+    (the phase 0-2 default), simulation behavior is byte-level identical to the existing
+    single-tier GPU KV cache (the regression exit criterion for phase 0). GC / mitigation
+    fields are placeholders and are NOT consumed while enable_gc=False (see P0.2).
+
+    See docs/AGENTS.md and memory project-kv-offload-gc-sim-decisions for the full
+    decision tree each field maps to (cited inline as (C1)/(B3)/...).
+    """
+
+    # --- Tier structure & granularity (C1 / D1) ---
+    topology: str = field(
+        default=MultiTierTopology.HBM_DRAM_SSD,
+        metadata={"help": "Multi-tier topology: 'hbm_dram_ssd' (3-tier, DRAM as strong gateway, C1) "
+                          "or 'hbm_ssd' (2-tier direct, DRAM disabled)."},
+    )
+    blocks_per_chunk: int = field(
+        default=1,
+        metadata={"help": "Offload chunk size in GPU blocks (D1). A chunk = N gpu blocks; default 1 "
+                          "aligns with vLLM offload. Larger chunk reduces bookkeeping but coarsens "
+                          "lookup/GC write granularity."},
+    )
+
+    # --- Per-tier capacity (C2) ---
+    dram_capacity_gb: float = field(
+        default=0.0,
+        metadata={"help": "DRAM (host memory) tier capacity in GB. 0 disables the DRAM tier "
+                          "(forces hbm_ssd topology semantics). See C2."},
+    )
+    ssd_capacity_gb: float = field(
+        default=0.0,
+        metadata={"help": "SSD tier capacity in GB. 0 disables the SSD tier entirely (no offload). "
+                          "SSD GC requires ssd_capacity_gb > 0 and enable_gc=True. See C2."},
+    )
+
+    # --- Inter-tier bandwidth (H1.1: DRAM<->SSD segment; HBM<->DRAM segment lives on device SKU) ---
+    dram_to_ssd_write_bandwidth_gbps: float = field(
+        default=0.0,
+        metadata={"help": "DRAM->SSD write bandwidth (NVMe) in GB/s for the store path second "
+                          "segment (GPU->DRAM->SSD). Placeholder pending calibration. See H1.1."},
+    )
+    dram_to_ssd_read_bandwidth_gbps: float = field(
+        default=0.0,
+        metadata={"help": "SSD->DRAM read bandwidth (NVMe) in GB/s for the load path first segment "
+                          "under strong-gateway (C1). Placeholder pending calibration. See H1.1."},
+    )
+
+    # --- GDS direct path option (P5.4; consumed in phase 2, placeholder in phase 0) ---
+    gds_enabled: bool = field(
+        default=False,
+        metadata={"help": "GDS direct path: load goes SSD->GPU as a single segment (bypassing the "
+                          "DRAM gateway). SSD physical path spec, NOT a GC-mitigation knob (P5.4). "
+                          "Consumed in phase 2; phase 0: placeholder only."},
+    )
+    ssd_direct_bandwidth_gbps: float = field(
+        default=0.0,
+        metadata={"help": "GDS direct SSD<->GPU bandwidth in GB/s, used when gds_enabled=True "
+                          "(single-segment load). Placeholder pending calibration. See P5.4."},
+    )
+
+    # --- store/load semantics switches (E1 / L1) ---
+    offload_prompt_only: bool = field(
+        default=True,
+        metadata={"help": "Only store prefill KV (vLLM/LMCache default). False also stores decode "
+                          "KV so decode-step store can hit GC -> tail hits TPOT (L1). Experiment "
+                          "design requires True/False as a control-group dimension."},
+    )
+
+    # --- GC segment (B3 / B4 / G1; consumed in phase 3, placeholder in phase 0) ---
+    enable_gc: bool = field(
+        default=False,
+        metadata={"help": "Enable SSD GC tail-latency injection. Phase 0-2 keep False (deterministic "
+                          "baseline); phase 3 turns it on. See B1 / B6."},
+    )
+    gc_op_factor: float = field(
+        default=1.0,
+        metadata={"help": "Write-threshold factor: threshold = ssd_capacity_gb * gc_op_factor (B3). "
+                          "Mitigation knob (a) (P5.3): higher -> lower GC trigger frequency. Phase 0: "
+                          "placeholder (controlled via phase3 switches)."},
+    )
+    gc_lognormal_mu: float = field(
+        default=0.0,
+        metadata={"help": "Lognormal GC stall distribution mu (B4, log-space ms). Mitigation knob (b) "
+                          "(P5.3): lower -> shorter single stall. PLACEHOLDER: calibrate against "
+                          "public SSD measurement literature before phase 3. See TODO(phase3-calibration)."},
+    )
+    gc_lognormal_sigma: float = field(
+        default=1.0,
+        metadata={"help": "Lognormal GC stall distribution sigma (B4) = tail-thickness knob. Higher "
+                          "sigma -> fatter tail; sweep sigma to plot tail-vs-degradation. PLACEHOLDER: "
+                          "calibrate against public SSD measurement literature before phase 3."},
+    )
+    gc_random_seed: Optional[int] = field(
+        default=None,
+        metadata={"help": "RNG seed for GC stall sampling (G1). None -> simulator-default seed. Given "
+                          "a seed: bit-level reproducible; vary seed for distribution sampling. Phase 0: "
+                          "placeholder (controlled via phase3 switches)."},
+    )
+    gc_service_policy_type: str = field(
+        default=MultiTierTopology.GC_SERVICE_FULL_BLOCK,
+        metadata={"help": "GC service policy (B6): 'full_block' (phase-1 default, full blocking) or "
+                          "'degraded_bandwidth' (phase-2 upgrade, r = effective/nominal bw). Phase 0: "
+                          "placeholder; policy subclasses registered in phase 3."},
+    )
+    gc_degraded_bandwidth_ratio: float = field(
+        default=0.0,
+        metadata={"help": "Degraded-bandwidth ratio r for 'degraded_bandwidth' policy (B6 upgrade). "
+                          "GC-period effective bw = r * nominal; r=0 is equivalent to full_block. Derived "
+                          "from bandwidth data (sweep rate vs nominal). Phase 0: placeholder."},
+    )
+
+    # --- Mitigation switches (F1-b/c; consumed in phase 5, placeholder in phase 0) ---
+    enable_async_load: bool = field(
+        default=False,
+        metadata={"help": "Async cross-step KV load (F1-b mitigation). Phase 5. Phase 0: placeholder."},
+    )
+    enable_prefetch: bool = field(
+        default=False,
+        metadata={"help": "Prefetch SSD->DRAM before retrieve (LMCache-style, F1-b). Phase 5. "
+                          "Phase 0: placeholder."},
+    )
+    enable_store_deferred: bool = field(
+        default=False,
+        metadata={"help": "Defer store submit to next step (vLLM prepare_store_kv, F1.1 mitigation). "
+                          "Phase 5. Phase 0: placeholder."},
+    )
+    enable_layerwise_load: bool = field(
+        default=False,
+        metadata={"help": "Layer-wise load/compute overlap (LMCache retrieve_layer, F1-c). Requires "
+                          "per-layer KV separation (not present). Phase 5 optional. Phase 0: placeholder."},
+    )
+    disk_io_parallelism: int = field(
+        default=1,
+        metadata={"help": "Disk concurrent chunk read (LMCache disk_io_threads, P2.1 upgrade). N chunks "
+                          "read ~ ceil(N/parallelism) * per-chunk. Phase 5. Phase 0: placeholder."},
+    )
+
+    def __post_init__(self) -> None:
+        # Topology membership
+        if self.topology not in MultiTierTopology.ALL:
+            raise ValueError(
+                f"MultiTierStorageConfig.topology must be one of {MultiTierTopology.ALL}, "
+                f"got {self.topology!r}"
+            )
+        # GC service policy membership
+        if self.gc_service_policy_type not in MultiTierTopology.GC_SERVICE_ALL:
+            raise ValueError(
+                f"MultiTierStorageConfig.gc_service_policy_type must be one of "
+                f"{MultiTierTopology.GC_SERVICE_ALL}, got {self.gc_service_policy_type!r}"
+            )
+        # Non-negative checks
+        _require_non_negative(self.blocks_per_chunk, "blocks_per_chunk")  # 0 = no offload
+        _require_non_negative(self.dram_capacity_gb, "dram_capacity_gb")
+        _require_non_negative(self.ssd_capacity_gb, "ssd_capacity_gb")
+        _require_non_negative(self.dram_to_ssd_write_bandwidth_gbps, "dram_to_ssd_write_bandwidth_gbps")
+        _require_non_negative(self.dram_to_ssd_read_bandwidth_gbps, "dram_to_ssd_read_bandwidth_gbps")
+        _require_non_negative(self.ssd_direct_bandwidth_gbps, "ssd_direct_bandwidth_gbps")
+        _require_non_negative(self.gc_op_factor, "gc_op_factor")
+        _require_non_negative(self.gc_lognormal_sigma, "gc_lognormal_sigma")
+        _require_non_negative(self.gc_degraded_bandwidth_ratio, "gc_degraded_bandwidth_ratio")
+        _require_optional_non_negative(self.gc_random_seed, "gc_random_seed")
+        if self.disk_io_parallelism < 1:
+            raise ValueError(
+                f"MultiTierStorageConfig.disk_io_parallelism must be >= 1, got {self.disk_io_parallelism}"
+            )
+        # Topology <-> capacity consistency (enforceable in phase 0, deterministic)
+        if self.topology == MultiTierTopology.HBM_SSD and self.dram_capacity_gb > 0:
+            raise ValueError(
+                "MultiTierStorageConfig: hbm_ssd topology requires dram_capacity_gb == 0 "
+                "(DRAM tier disabled)"
+            )
+        # Degraded-bandwidth ratio range
+        if self.gc_degraded_bandwidth_ratio > 1.0:
+            raise ValueError(
+                "MultiTierStorageConfig.gc_degraded_bandwidth_ratio must be in [0, 1], "
+                f"got {self.gc_degraded_bandwidth_ratio}"
+            )
+        # enable_gc prerequisites (phase 0 placeholder guard; phase 3 turns on)
+        if self.enable_gc and self.ssd_capacity_gb <= 0:
+            raise ValueError(
+                "MultiTierStorageConfig.enable_gc=True requires ssd_capacity_gb > 0 "
+                "(GC is driven by SSD writes)"
+            )

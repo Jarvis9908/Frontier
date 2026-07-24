@@ -9,6 +9,7 @@ from typing import List, Optional, Dict, Tuple, TYPE_CHECKING
 
 from frontier.config.base_poly_config import BasePolyConfig
 from frontier.config.device_sku_config import BaseDeviceSKUConfig
+from frontier.config.multi_tier_storage_config import MultiTierStorageConfig
 from frontier.config.flat_dataclass import create_flat_dataclass
 from frontier.config.kv_cache_transfer_config import (
     BaseKVCacheTransferConfig,
@@ -571,6 +572,14 @@ class VllmV1SchedulerConfig(BaseReplicaSchedulerConfig):
         default=0,
         metadata={
             "help": "Number of tokens worth of KV cache blocks to preallocate for each request."
+        },
+    )
+    multi_tier_storage_config: MultiTierStorageConfig = field(
+        default_factory=MultiTierStorageConfig,
+        metadata={
+            "help": "Multi-tier KV cache storage (HBM/DRAM/SSD) + SSD GC simulation config. "
+                    "Defaults keep single-tier GPU KV cache behavior (byte-level regression when enable_gc=False). "
+                    "GC/mitigation fields are placeholders until phase 3/5."
         },
     )
     long_prefill_token_threshold: int = field(
