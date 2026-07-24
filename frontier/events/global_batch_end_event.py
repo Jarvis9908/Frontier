@@ -266,9 +266,11 @@ class GlobalBatchEndEvent(BaseEvent):
                     getattr(r, "is_prefill_complete", False)
                     for r in batch_requests
                 )
-                store_latency, _store_bytes, touched = (
+                store_latency, _store_bytes, touched, gc_events = (
                     kv_cache_manager.plan_store_for_batch(
-                        batch_requests, is_decode_batch=is_decode_batch
+                        batch_requests,
+                        is_decode_batch=is_decode_batch,
+                        now=self.time,
                     )
                 )
                 if store_latency > 0.0 and touched:
@@ -286,9 +288,31 @@ class GlobalBatchEndEvent(BaseEvent):
                             self._replica_id,
                             self._dp_id,
                             self._cluster_type,
+                            ssd_tier=kv_cache_manager.ssd_tier,
                         )
                     ]
-                    return next_events + thinking_requeue_events
+                    # Phase 3: GCStart/GCEnd pairs (if any fired from this
+                    # batch's write) ride alongside the store Start into the
+                    # DES heap. GCStart@now / GCEnd@now+stall were built
+                    # synchronously in SSDTier.maybe_fire_gc (deterministic
+                    # ordering), so appending here is bit-stable. When the store
+                    # Start is queued behind an already-in-flight GC (its
+                    # handle_event returns []), the GCStart/GCEnd pair already
+                    # on the heap (from the prior write) will release it via
+                    # release_io_queue, so no separate schedule-next is needed.
+                    return next_events + gc_events + thinking_requeue_events
+                elif gc_events:
+                    # store_latency == 0 (no transport to block) BUT a GC fired
+                    # (e.g. bandwidths 0 yet writes crossed threshold). The store
+                    # is instant so the usual ReplicaScheduleEvent fires for the
+                    # next batch; the GC pair still enters the heap so future
+                    # loads queue behind it. Determinism: GCStart@now precedes
+                    # the ReplicaScheduleEvent@now by event-type priority; the
+                    # GCEnd@now+stall drives the release.
+                    next_events = [
+                        ReplicaScheduleEvent(self.time, self._replica_id, self._cluster_type, self._dp_id)
+                    ]
+                    return gc_events + next_events + thinking_requeue_events
 
         # Schedule next batch for this DP replica
         # Note: Idle batch mechanism now handles MoE synchronization when num_requests < dp_size

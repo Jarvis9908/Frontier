@@ -274,10 +274,12 @@ def test_store_blocks_batch_to_next() -> None:
     # happens at the batch boundary via plan_store_for_batch.
     mgr.allocate_slots(req, num_tokens=48, new_computed_blocks=[])
     t_batch_end = 0.123
-    store_latency, total_bytes, touched = mgr.plan_store_for_batch(
-        [req], is_decode_batch=False
+    store_latency, total_bytes, touched, gc_events = mgr.plan_store_for_batch(
+        [req], is_decode_batch=False, now=t_batch_end
     )
     assert store_latency > 0.0, "prefill-completing batch must store (positive latency)"
+    # Phase 3: enable_gc defaults False on the SSDTier helper, so no GC fires.
+    assert gc_events == [], "enable_gc=False must not fire any GC events"
     assert total_bytes == 3 * B
     assert touched == [req]
     # SSD physically written at batch_end (instant store), before the event pair.
@@ -330,7 +332,8 @@ def test_incremental_store_d2_cursor() -> None:
     req = _req(301, num_prefill_tokens=48, block_hash_ids=[801, 802, 803])
     # Chunked prefill step A: 16 tokens -> 1 full block.
     mgr.allocate_slots(req, num_tokens=16, new_computed_blocks=[])
-    lat_a, bytes_a, touched_a = mgr.plan_store_for_batch([req], is_decode_batch=False)
+    lat_a, bytes_a, touched_a, gc_a = mgr.plan_store_for_batch([req], is_decode_batch=False)
+    assert gc_a == [], "enable_gc=False -> no GC events"
     assert bytes_a == 1 * B
     assert mgr.ssd_tier.contains(801)
     assert not mgr.ssd_tier.contains(802)
@@ -339,14 +342,16 @@ def test_incremental_store_d2_cursor() -> None:
     # Step B: next 16 tokens -> 2 full blocks total; cursor advances A -> A+1.
     req.num_processed_tokens = 16
     mgr.allocate_slots(req, num_tokens=16, new_computed_blocks=[])
-    lat_b, bytes_b, touched_b = mgr.plan_store_for_batch([req], is_decode_batch=False)
+    lat_b, bytes_b, touched_b, gc_b = mgr.plan_store_for_batch([req], is_decode_batch=False)
+    assert gc_b == [], "enable_gc=False -> no GC events"
     assert bytes_b == 1 * B, "only the newly-completed block (802) is stored; 801 deduped"
     assert mgr.ssd_tier.contains(802)
     cursor_b = mgr._next_stored_chunk_idx[req.id]
     assert cursor_b > cursor_a, "cursor must advance monotonically (D2)"
 
     # Re-calling plan_store_for_batch with no new full blocks -> 0 bytes (no re-store).
-    lat_c, bytes_c, touched_c = mgr.plan_store_for_batch([req], is_decode_batch=False)
+    lat_c, bytes_c, touched_c, gc_c = mgr.plan_store_for_batch([req], is_decode_batch=False)
+    assert gc_c == [], "enable_gc=False -> no GC events"
     assert bytes_c == 0 and touched_c == [], (
         "no newly-completed blocks -> no store (cursor guards re-store)"
     )
@@ -368,7 +373,7 @@ def test_offload_prompt_only_true_skips_decode_store() -> None:
                      bytes_per_block=B, host_link_gbps=10.0, ssd_write_gbps=4.0,
                      offload_prompt_only=True)
     mgr_t.allocate_slots(req, num_tokens=bs, new_computed_blocks=[])
-    lat_t, bytes_t, _ = mgr_t.plan_store_for_batch([req], is_decode_batch=True)
+    lat_t, bytes_t, _, _ = mgr_t.plan_store_for_batch([req], is_decode_batch=True)
     assert lat_t == 0.0 and bytes_t == 0, (
         "offload_prompt_only=True must skip decode-step store (latency 0)"
     )
@@ -378,7 +383,7 @@ def test_offload_prompt_only_true_skips_decode_store() -> None:
                      bytes_per_block=B, host_link_gbps=10.0, ssd_write_gbps=4.0,
                      offload_prompt_only=False)
     mgr_f.allocate_slots(req, num_tokens=bs, new_computed_blocks=[])
-    lat_f, bytes_f, touched_f = mgr_f.plan_store_for_batch(
+    lat_f, bytes_f, touched_f, _ = mgr_f.plan_store_for_batch(
         [req], is_decode_batch=True
     )
     assert lat_f > 0.0 and bytes_f > 0 and touched_f, (
@@ -403,8 +408,9 @@ def test_byte_level_regression_cap0() -> None:
     assert (lat, nbytes, hashes) == (0.0, 0, [])
     # allocate_slots follows the base (single-tier) path; store is inert.
     mgr.allocate_slots(req, num_tokens=48, new_computed_blocks=[])
-    slat, sbytes, stouched = mgr.plan_store_for_batch([req], is_decode_batch=False)
+    slat, sbytes, stouched, sgc = mgr.plan_store_for_batch([req], is_decode_batch=False)
     assert (slat, sbytes, stouched) == (0.0, 0, [])
+    assert sgc == [], "cap=0 (no SSD) -> no GC events"
     # on_load_complete is a no-op (no SSD tier).
     mgr.on_load_complete(req, [1, 2])  # must not raise
 

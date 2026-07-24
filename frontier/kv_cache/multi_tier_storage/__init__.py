@@ -16,7 +16,18 @@ design (§2): in phase 1 the SSD tier is the sole below tier, allowing the
 admission / store / LRU machinery to be validated in isolation.
 """
 
+from frontier.kv_cache.multi_tier_storage.gc_service_policy import (
+    DegradedBandwidthPolicy,
+    FullBlockPolicy,
+    GcServicePolicy,
+)
 from frontier.kv_cache.multi_tier_storage.ssd_tier import SSDTier
 from frontier.kv_cache.multi_tier_storage.tier_latency import TierLatencyCalculator
 
-__all__ = ["SSDTier", "TierLatencyCalculator"]
+__all__ = [
+    "SSDTier",
+    "TierLatencyCalculator",
+    "GcServicePolicy",
+    "FullBlockPolicy",
+    "DegradedBandwidthPolicy",
+]

@@ -328,44 +328,71 @@ class ReplicaKVCacheManager(KVCacheManager):
         requests: "list[Request]",
         *,
         is_decode_batch: bool = False,
-    ) -> "tuple[float, int, list[Request]]":
+        now: float = 0.0,
+    ) -> "tuple[float, int, list[Request], list]":
         """Plan the GPU->SSD store for a completed batch boundary (F1.1).
 
         Performs the incremental SSD write for each request via
-        :meth:`_store_completed_chunks_instant` (dedup + cursor advance), sums
-        the bytes newly stored across the batch, and returns
-        ``(store_latency_sec, total_bytes, touched_requests)``.
+        :meth:`_store_completed_chunks_instant` (dedup + cursor advance),
+        accrues the just-written bytes onto the SSD GC write counter (B2),
+        fires GC if the counter crosses the threshold (P3.1), and returns
+        ``(store_latency_sec, total_bytes, touched_requests, gc_events)``.
+
+        Per decision point 1 the physical write is synchronous (already done
+        by ``store_blocks`` inside ``_store_completed_chunks_instant``); GC fire
+        happens AFTER the write completes and only stalls transport (the store
+        End event time), never the write itself.
 
         - ``offload_prompt_only=True`` (default): only prefill-completing
           batches store (decode-step batches are skipped -> ``latency=0``).
         - ``offload_prompt_only=False``: decode batches also store (decode-step
           KV offload, design L1), modeled per-step.
+        - ``now`` is the batch-end wall clock used as the GC fire time (the
+          store Start event is emitted ``@now`` by GlobalBatchEndEvent).
         """
         if self._ssd_tier is None:
-            return 0.0, 0, []
+            return 0.0, 0, [], []
         if is_decode_batch and self._offload_prompt_only:
-            return 0.0, 0, []
+            return 0.0, 0, [], []
         touched: list[Request] = []
         total_bytes = 0
+        write_bytes_for_gc = 0
         for request in requests:
-            newly_bytes = self._store_completed_chunks_instant(request)
+            newly_bytes, gc_write_bytes = self._store_completed_chunks_instant(
+                request
+            )
             if newly_bytes > 0:
                 total_bytes += newly_bytes
                 touched.append(request)
+            write_bytes_for_gc += gc_write_bytes
+        # Phase 3: accrue completed-write bytes and fire GC if the threshold is
+        # crossed (B2 / P3.1). record_write is a no-op when enable_gc=False.
+        gc_events: list = []
+        if write_bytes_for_gc > 0:
+            gc_events = self._ssd_tier.record_write(now, write_bytes_for_gc)
         latency = self._tier_latency.store_latency(total_bytes)
-        return latency, total_bytes, touched
+        return latency, total_bytes, touched, gc_events
 
     # ------------------------------------------------------------------
     # Incremental SSD store (修订点3) — now batch-boundary driven
     # ------------------------------------------------------------------
-    def _store_completed_chunks_instant(self, request: Request) -> int:
+    def _store_completed_chunks_instant(
+        self, request: Request
+    ) -> "tuple[int, int]":
         """Fan out newly-completed full HBM blocks to SSD, return bytes stored.
 
         Phase 2 rename of the phase-1 ``_store_completed_chunks``: the physical
         SSD write now happens at the batch boundary
         (:meth:`plan_store_for_batch`) rather than inside ``allocate_slots``.
-        Returns the **newly-inserted** bytes (deduped by ``SSDTier.contains``),
-        which :meth:`plan_store_for_batch` sums for the store latency.
+        Returns ``(newly_inserted_bytes, gc_write_bytes)``:
+        - ``newly_inserted_bytes``: bytes charged to the store latency (D2
+          dedup: only newly-inserted hashes count; a re-store of an existing
+          hash is a no-op write).
+        - ``gc_write_bytes``: bytes accrued to the SSD GC write counter (B2).
+          This is the sum of newly-inserted bytes PLUS LRU-eviction overwrite
+          bytes, because both are real completed physical writes on the SSD.
+          When ``enable_gc=False`` this is 0 (record_write short-circuits and
+          never reads the counter), so phase-0/1/2 behavior is unaffected.
 
         ``next_stored_chunk_idx`` is the first full-block index not yet stored;
         it advances monotonically, so a re-call for the same request (e.g. next
@@ -373,15 +400,15 @@ class ReplicaKVCacheManager(KVCacheManager):
         """
         assert self._ssd_tier is not None
         if not self.enable_caching:
-            return 0
+            return 0, 0
         block_hashes = self._get_request_block_hashes(request)
         if not block_hashes:
-            return 0
+            return 0, 0
         # num_full_blocks is the number of fully-completed (cacheable) prefix
         # blocks the HBM layer has stamped for this request so far.
         num_full_blocks = int(self.num_cached_blocks.get(request.id, 0))
         if num_full_blocks <= 0:
-            return 0
+            return 0, 0
         prev_stored = self._stored_full_blocks.get(request.id, 0)
         cursor = self._next_stored_chunk_idx.get(request.id, prev_stored)
         # Only advance forward; never re-store older blocks.
@@ -389,19 +416,23 @@ class ReplicaKVCacheManager(KVCacheManager):
         upper = min(num_full_blocks, len(block_hashes))
         if start >= upper:
             self._stored_full_blocks[request.id] = num_full_blocks
-            return 0
+            return 0, 0
         to_store = [block_hashes[idx] for idx in range(start, upper)]
         bytes_per_block = int(self._ssd_tier.bytes_per_block)
         # store_blocks dedupes against already-present hashes (refreshes LRU)
-        # and returns only the newly-inserted hashes; we charge latency only
-        # for the newly-inserted bytes (D2 dedup: a re-store of an existing
-        # hash is a no-op write).
-        newly_inserted = self._ssd_tier.store_blocks(to_store) if to_store else []
+        # and returns (newly_inserted, evicted). Only newly-inserted hashes
+        # carry a transport latency charge (D2); BOTH newly-inserted and
+        # evicted are real physical writes that accrue to the GC counter (B2).
+        if to_store:
+            newly_inserted, evicted = self._ssd_tier.store_blocks(to_store)
+        else:
+            newly_inserted, evicted = [], []
         newly_bytes = len(newly_inserted) * bytes_per_block
+        gc_write_bytes = (len(newly_inserted) + len(evicted)) * bytes_per_block
         # Advance the cursor monotonically (never goes backward).
         self._next_stored_chunk_idx[request.id] = max(cursor, upper)
         self._stored_full_blocks[request.id] = num_full_blocks
-        return newly_bytes
+        return newly_bytes, gc_write_bytes
 
     def _store_completed_chunks(
         self,

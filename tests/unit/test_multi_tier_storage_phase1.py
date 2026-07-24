@@ -199,13 +199,15 @@ def test_lru_eviction_real_bytes() -> None:
     tier = SSDTier(capacity_blocks=3, bytes_per_block=65536)
     assert tier.capacity_bytes == 3 * 65536
     # Store 3 distinct hashes -> all fit, all newly inserted.
-    new = tuple(tier.store_blocks([1010, 2020, 3030]))
-    assert new == (1010, 2020, 3030)
+    new, evicted = tier.store_blocks([1010, 2020, 3030])
+    assert tuple(new) == (1010, 2020, 3030)
+    assert evicted == []
     assert tier.num_stored_blocks == 3
     assert tier.contains(1010) and tier.contains(2020) and tier.contains(3030)
     # Store a 4th -> LRU (1010) evicted; 4th newly inserted.
-    new4 = tuple(tier.store_blocks([4040]))
-    assert new4 == (4040,)
+    new4, evicted4 = tier.store_blocks([4040])
+    assert tuple(new4) == (4040,)
+    assert tuple(evicted4) == (1010,), "LRU h0 should have been evicted"
     assert not tier.contains(1010), "LRU h0 should have been evicted"
     assert tier.contains(2020) and tier.contains(3030) and tier.contains(4040)
     assert tier.num_stored_blocks == 3
@@ -221,6 +223,11 @@ def test_ssd_tier_contains_is_read_only_probe() -> None:
     tier.store_blocks([3])  # evict LRU
     assert not tier.contains(1), "probing via contains() must not promote LRU"
     assert tier.contains(2) and tier.contains(3)
+    # Phase 3: store_blocks now returns (newly_inserted, evicted); verify the
+    # eviction was reported so the GC write-counter can accrue it (B2).
+    new3, evicted3 = tier.store_blocks([1])  # 1 was evicted; re-storing evicts 2
+    assert tuple(new3) == (1,)
+    assert tuple(evicted3) == (2,)
 
 
 def test_store_chunk_increment() -> None:
@@ -244,9 +251,12 @@ def test_store_chunk_increment() -> None:
     # Cursor advanced past all 3 full blocks.
     assert mgr._next_stored_chunk_idx[req.id] == 3
     # Snapshot store_blocks fan-out via the SSD store directly: re-storing the
-    # same hashes must report zero newly-inserted (dedup).
-    newly = mgr.ssd_tier.store_blocks([11, 22, 33])
+    # same hashes must report zero newly-inserted (dedup). Phase 3: store_blocks
+    # now returns (newly_inserted, evicted); both are empty for a re-store of
+    # existing hashes (no growth, no eviction).
+    newly, evicted = mgr.ssd_tier.store_blocks([11, 22, 33])
     assert newly == [], f"re-store should be deduped, got {newly}"
+    assert evicted == []
     assert mgr.ssd_tier.num_stored_blocks == 3  # no growth
 
     # Multi-step incremental prefill: each step completes one more full block;

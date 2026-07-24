@@ -1261,6 +1261,13 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         byte-level regression). When positive, derives the real
         ``bytes_per_gpu_block`` via :meth:`_resolve_multi_tier_bytes_per_gpu_block`
         so SSD capacity in GPU blocks is sized correctly (design §9.2).
+
+        Phase 3: threads the GC config (enable_gc / gc_op_factor /
+        gc_lognormal_mu / gc_lognormal_sigma / gc_random_seed /
+        gc_service_policy_type / gc_degraded_bandwidth_ratio) into the SSDTier
+        constructor so the GC state machine is wired whenever the SSD tier
+        exists. enable_gc=False (the phase 0-2 default) short-circuits every GC
+        path inside SSDTier, keeping phase 0-2 byte-identical.
         """
         if mts_cfg is None:
             return None
@@ -1287,6 +1294,17 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         return SSDTier(
             capacity_blocks=capacity_blocks,
             bytes_per_block=bytes_per_gpu_block,
+            enable_gc=bool(getattr(mts_cfg, "enable_gc", False)),
+            gc_op_factor=float(getattr(mts_cfg, "gc_op_factor", 1.0)),
+            gc_lognormal_mu=float(getattr(mts_cfg, "gc_lognormal_mu", 0.0)),
+            gc_lognormal_sigma=float(getattr(mts_cfg, "gc_lognormal_sigma", 1.0)),
+            gc_random_seed=getattr(mts_cfg, "gc_random_seed", None),
+            gc_service_policy_type=str(
+                getattr(mts_cfg, "gc_service_policy_type", "full_block")
+            ),
+            gc_degraded_bandwidth_ratio=float(
+                getattr(mts_cfg, "gc_degraded_bandwidth_ratio", 0.0)
+            ),
         )
 
     def _build_tier_latency(self, mts_cfg, ssd_active: bool):
@@ -3432,6 +3450,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                             self._replica_id,
                             self._dp_id,
                             ClusterType.MONOLITHIC,
+                            ssd_tier=self._kv_cache_manager.ssd_tier,
                         )
                     )
                     continue

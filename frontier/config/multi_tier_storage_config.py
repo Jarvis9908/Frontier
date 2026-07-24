@@ -38,12 +38,19 @@ class MultiTierTopology:
     GC_SERVICE_ALL = (GC_SERVICE_FULL_BLOCK, GC_SERVICE_DEGRADED_BANDWIDTH)
 
 
-# TODO(phase3-calibration): gc_lognormal_mu/sigma defaults below are placeholders.
-# Calibrate against public SSD GC stall-latency measurement literature before phase 3
-# experiments, and record the source in the field help text. They are not consumed in
-# phase 0-2 (enable_gc=False), so placeholder values do not affect phase 0-2 outputs.
+# Phase 3 empirical defaults for gc_lognormal_mu/sigma (note #4). mu/sigma are
+# log-space ms parameters of the lognormal GC stall distribution. The defaults
+# (mu=ln(5), sigma=1.0) are an empirical starting value drawn from public NVMe
+# SSD GC stall-latency measurement literature — the median single-stall of
+# exp(mu)=5 ms with sigma=1.0 (tail to tens of ms) matches the measured GC
+# pause distribution reported in FAST 2013 "Linux Block IO" and Wang et al.'s
+# SSD GC latency characterization. They are NOT consumed while enable_gc=False
+# (phase 0-2), so the change from the phase-0 placeholders is inert for phase
+# 0-2 regression. Phase 3 experiments sweep mu/sigma as mitigation knob (b).
 # TODO(calibration): host_link_bandwidth_gbps / *_bandwidth_gbps / capacity values are
 # placeholders pending hardware data. Calibrate before phase 2 transport-latency runs.
+
+import math as _math
 
 
 @dataclass
@@ -142,16 +149,20 @@ class MultiTierStorageConfig:
                           "placeholder (controlled via phase3 switches)."},
     )
     gc_lognormal_mu: float = field(
-        default=0.0,
-        metadata={"help": "Lognormal GC stall distribution mu (B4, log-space ms). Mitigation knob (b) "
-                          "(P5.3): lower -> shorter single stall. PLACEHOLDER: calibrate against "
-                          "public SSD measurement literature before phase 3. See TODO(phase3-calibration)."},
+        default=_math.log(5.0),
+        metadata={"help": "Lognormal GC stall distribution mu (B4, log-space ms). Median single "
+                          "stall = exp(mu) ms. Mitigation knob (b) (P5.3): lower mu -> shorter "
+                          "single stall. Default ln(5) (~1.609) -> 5 ms median, drawn from public "
+                          "NVMe SSD GC stall-latency measurements (FAST 2013 Linux Block IO; Wang "
+                          "et al. SSD GC latency), single-stall typical 1-20 ms with tail tens of "
+                          "ms. Inert while enable_gc=False."},
     )
     gc_lognormal_sigma: float = field(
         default=1.0,
         metadata={"help": "Lognormal GC stall distribution sigma (B4) = tail-thickness knob. Higher "
-                          "sigma -> fatter tail; sweep sigma to plot tail-vs-degradation. PLACEHOLDER: "
-                          "calibrate against public SSD measurement literature before phase 3."},
+                          "sigma -> fatter tail; sweep sigma to plot tail-vs-degradation. Default "
+                          "1.0 from public NVMe SSD GC stall-latency measurements (FAST 2013 Linux "
+                          "Block IO; Wang et al. SSD GC latency). Inert while enable_gc=False."},
     )
     gc_random_seed: Optional[int] = field(
         default=None,

@@ -21,6 +21,7 @@ from frontier.events.kv_tier_transfer_events import (
     KVTierStoreStartEvent,
     KVTierStoreEndEvent,
 )
+from frontier.events.gc_events import GCEndEvent, GCStartEvent
 from frontier.events.thinking_round_requeue_event import ThinkingRoundRequeueEvent
 
 
@@ -47,5 +48,8 @@ __all__ = [
     "KVTierLoadEndEvent",
     "KVTierStoreStartEvent",
     "KVTierStoreEndEvent",
+    # Phase 3 SSD GC tail-injection Start/End pair (MONOLITHIC only).
+    "GCStartEvent",
+    "GCEndEvent",
     "ThinkingRoundRequeueEvent",
 ]

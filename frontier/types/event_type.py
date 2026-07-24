@@ -35,3 +35,11 @@ class EventType(BaseIntEnum):
     KV_TIER_LOAD_END = 27
     KV_TIER_STORE_START = 28
     KV_TIER_STORE_END = 29
+    # Phase 3 (SSD GC random tail injection): a GCStart/GCEnd pair marks a single
+    # in-flight GC pass. The pair is emitted atomically by SSDTier.maybe_fire_gc
+    # at fire time (the End time = now + sampled lognormal stall). GCEnd flips
+    # the SSD idle, releases the FIFO IO queue (one deferred KV-tier transport
+    # End per queued IO), and probes the consecutive-fire (B7). GCStart only
+    # carries the interval; GCEnd drives the state machine. MONOLITHIC only (J2).
+    GC_START = 30
+    GC_END = 31

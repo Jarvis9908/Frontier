@@ -1,7 +1,13 @@
 from __future__ import annotations
 
-from collections import OrderedDict
-from typing import Hashable, Iterable, List
+import math
+from collections import OrderedDict, deque
+from typing import Callable, Deque, Hashable, Iterable, List, Optional, Tuple
+
+from frontier.kv_cache.multi_tier_storage.gc_service_policy import (
+    GcServicePolicy,
+    _make_gc_policy,
+)
 
 
 class SSDTier:
@@ -20,9 +26,56 @@ class SSDTier:
     The store never raises on capacity overflow: it evicts the least-recently
     used entries until the new entry fits. ``capacity_blocks == 0`` disables the
     tier (the owning manager gates on that instead of constructing this class).
+
+    Phase 3 SSD GC state machine (design K1 / B1 / B2 / B4 / B5 / B6 / B7):
+    - A write counter ``_gc_write_counter`` (cumulative, never reset) accrues the
+      bytes of every *completed physical write*: the offload write performed by
+      ``store_blocks`` (the increment for ``newly_inserted``) plus every LRU
+      eviction overwrite that ``store_blocks`` performs internally (B2 two
+      sources). The physical write stays synchronous (decision point 1); GC
+      stall only acts on transport (the End event time), never on the write.
+    - When the counter crosses ``capacity_bytes * gc_op_factor`` (threshold B3
+      / mitigation knob a) AND the SSD is idle, ``maybe_fire_gc`` fires a single
+      GC pass: it samples a lognormal stall (B4), marks the SSD busy, and returns
+      ``[GCStartEvent(now), GCEndEvent(now + stall)]``. A single ``_gc_busy``
+      boolean guarantees at most one in-flight GC instance (B7). Writes during
+      the busy period keep accruing the counter (not reset), which powers the
+      threshold-slide consecutive-fire semantics: at GC end, the policy releases
+      the IO queue FIFO (each IO End scheduled at ``max(emit_at, gc_end) +
+      bw_latency``) and then re-enters ``maybe_fire_gc``; if the counter still
+      crosses, a second GC fires immediately (B7).
+    - ``plan_io`` is the round-trip plan call every transport Start event makes.
+      When the SSD is busy the IO is appended to a FIFO ``_io_queue`` (the call
+      deposits an ``emit_at``/``bw_latency``/``build_end_event`` triple) and the
+      caller emits NO End event — it waits for GCEnd to release it. When idle,
+      ``plan_io`` returns the phase-2 end time directly (``emit_at +
+      bw_latency``). ``_gc_free_at`` is ``-inf`` when no GC has ever run, so the
+      idle path is bit-identical to phase 2 (C2-a regression).
+    - ``enable_gc=False`` (the phase-0/1/2 default) short-circuits every GC
+      method: ``plan_io`` always returns the phase-2 end time, ``record_write``
+      returns no events, ``maybe_fire_gc`` returns none — byte-level identity
+      with the pre-phase-3 simulator (the hard regression gate).
+    - Reproducibility (G1): ``rng = numpy.default_rng(seed or 42)`` is seeded at
+      construction; ``maybe_fire_gc`` samples the stall synchronously at fire
+      time, so the RNG consumption order equals the (deterministic) DES write
+      ordering equals the fire ordering. A different ``gc_random_seed`` only
+      shifts the sampled stall sequence; the fire COUNT and TIMING are
+      seed-independent.
     """
 
-    def __init__(self, capacity_blocks: int, bytes_per_block: int) -> None:
+    def __init__(
+        self,
+        capacity_blocks: int,
+        bytes_per_block: int,
+        *,
+        enable_gc: bool = False,
+        gc_op_factor: float = 1.0,
+        gc_lognormal_mu: float = math.log(5.0),
+        gc_lognormal_sigma: float = 1.0,
+        gc_random_seed: Optional[int] = None,
+        gc_service_policy_type: str = "full_block",
+        gc_degraded_bandwidth_ratio: float = 0.0,
+    ) -> None:
         if capacity_blocks <= 0:
             raise ValueError(
                 f"SSDTier capacity_blocks must be > 0, got {capacity_blocks}"
@@ -37,6 +90,47 @@ class SSDTier:
         # The value is unused; only ordering and membership matter.
         self._store: "OrderedDict[Hashable, None]" = OrderedDict()
 
+        # --- Phase 3 GC state machine (K1 / B1 / B2 / B4 / B5 / B6 / B7) ---
+        self._enable_gc: bool = bool(enable_gc)
+        self._gc_op_factor: float = float(gc_op_factor)
+        self._gc_lognormal_mu: float = float(gc_lognormal_mu)
+        self._gc_lognormal_sigma: float = float(gc_lognormal_sigma)
+        # gc_random_seed=None -> fixed default 42 so runs are reproducible even
+        # when the caller leaves the seed unset (G1). A supplied seed varies the
+        # sampled stall sequence but never the fire count/timing (deterministic
+        # DES write ordering drives the fire ordering).
+        self._gc_seed: int = int(gc_random_seed) if gc_random_seed is not None else 42
+        # Cumulative write counter (B2): accrues both offload writes and LRU
+        # eviction overwrites; never reset. Fires GC when it crosses threshold.
+        self._gc_write_counter: int = 0
+        # Single in-flight instance guard (B7).
+        self._gc_busy: bool = False
+        # Timestamp at which the current (or most recent) GC pass frees the SSD.
+        # -inf before any GC, so idle plan_io is bit-identical to phase 2.
+        self._gc_free_at: float = float("-inf")
+        # FIFO IO queue of transports blocked during a GC pass (B6). Each entry
+        # is (emit_at, bw_latency, build_end_event) where build_end_event is a
+        # callable(end_time) -> BaseEvent capturing the transport's payload.
+        self._io_queue: "Deque[Tuple[float, float, Callable[[float], object]]]" = deque()
+        # GC service policy (B6). FullBlockPolicy is the phase-3 default and the
+        # only implementation; DegradedBandwidthPolicy is a NotImplementedError
+        # stub (phase 5 optional). r=0 degraded == full_block.
+        self._gc_policy: GcServicePolicy = _make_gc_policy(
+            policy_type=str(gc_service_policy_type),
+            degraded_bandwidth_ratio=float(gc_degraded_bandwidth_ratio),
+        )
+        # numpy RNG, seeded at construction. Lognormal is sampled in seconds from
+        # the ms-parameterized distribution (mu/sigma are log-space ms, so scale
+        # by 1e-3 after drawing). Seeding once at construction makes the full
+        # fire sequence reproducible regardless of when fires occur.
+        import numpy as np
+
+        self._np = np
+        self._rng = np.random.default_rng(self._gc_seed)
+
+    # ------------------------------------------------------------------
+    # Basic properties
+    # ------------------------------------------------------------------
     @property
     def capacity_blocks(self) -> int:
         return self._capacity_blocks
@@ -53,6 +147,20 @@ class SSDTier:
     def num_stored_blocks(self) -> int:
         return len(self._store)
 
+    @property
+    def enable_gc(self) -> bool:
+        return self._enable_gc
+
+    @property
+    def gc_write_counter(self) -> int:
+        """Cumulative bytes-written counter (B2); never reset. Test/diagnostic."""
+        return self._gc_write_counter
+
+    @property
+    def gc_threshold_bytes(self) -> int:
+        """Write threshold = capacity_bytes * gc_op_factor (B3)."""
+        return int(self.capacity_bytes * self._gc_op_factor)
+
     def contains(self, block_hash: Hashable) -> bool:
         """Membership check **without** touching LRU order (read-only probe).
 
@@ -62,24 +170,34 @@ class SSDTier:
         """
         return block_hash in self._store
 
-    def store_blocks(self, block_hashes: Iterable[Hashable]) -> List[Hashable]:
+    def store_blocks(
+        self, block_hashes: Iterable[Hashable]
+    ) -> Tuple[List[Hashable], List[Hashable]]:
         """Insert hashes, evicting LRU entries as needed.
 
-        Returns the list of hashes that were **newly inserted** on this call
-        (hashes already present are refreshed but not reported). Used by the
-        manager to count store fan-out for chunk-increment bookkeeping.
+        Returns ``(newly_inserted, evicted)``:
+        - ``newly_inserted``: hashes that were added on this call (already-
+          present hashes are LRU-refreshed, not reported here).
+        - ``evicted``: hashes that were LRU-evicted to make room (phase 3
+          addition; ``enable_gc=False`` callers ignore this — the eviction list
+          is only consumed by :meth:`record_write`'s counter).
+
+        Phase-2 callers that ignore ``evicted`` see behavior identical to the
+        previous ``List[Hashable]`` return: they read ``newly_inserted`` only.
         """
         newly_inserted: List[Hashable] = []
+        evicted: List[Hashable] = []
         for h in block_hashes:
             if h in self._store:
                 # Refresh LRU position; not a new insertion.
                 self._store.move_to_end(h)
                 continue
             while len(self._store) >= self._capacity_blocks:
-                self._store.popitem(last=False)  # evict LRU (front)
+                k, _ = self._store.popitem(last=False)  # evict LRU (front)
+                evicted.append(k)
             self._store[h] = None
             newly_inserted.append(h)
-        return newly_inserted
+        return newly_inserted, evicted
 
     def load_blocks(self, block_hashes: Iterable[Hashable]) -> List[Hashable]:
         """Lookup hashes, **refreshing** LRU order for hits.
@@ -97,36 +215,203 @@ class SSDTier:
 
     def reset(self) -> None:
         self._store.clear()
+        # GC state is intentionally NOT reset here: it is owned by the DES event
+        # stream, not by the store membership. Tests that want a pristine GC
+        # machine construct a fresh SSDTier.
 
     # ------------------------------------------------------------------
-    # GC stall skeleton (K1, phase 3 wiring). Phase 2 keeps enable_gc=False;
-    # these accessors are zero/empty so TierLatencyCalculator computes latency
-    # directly from bandwidths with no stochastic component. Phase 3 will make
-    # query_stall sample the lognormal tail and is_busy/io_queue reflect GC
-    # contention; phase 2 never calls them.
+    # Phase 3 GC state machine (K1 / B1 / B2 / B4 / B5 / B6 / B7)
     # ------------------------------------------------------------------
+    # Type alias for the deferred-end-event factory deposited with an IO.
+    # Callable(end_time_seconds: float) -> BaseEvent; closes over the transport
+    # payload (request hashes, replica/dp ids, cluster type, raw latency, ...).
+    EndEventFactory = Callable[[float], object]
+
     def query_stall(self, size_bytes: int) -> float:
         """GC-induced stall for a transfer of ``size_bytes`` (seconds).
 
-        Phase 2 skeleton: always 0 (``enable_gc=False``). Phase 3 will inject the
-        lognormal tail (B4); until then latency is purely bandwidth-bound.
+        Phase 2 skeleton returned 0 (``enable_gc=False``). Phase 3 does NOT call
+        this from TierLatencyCalculator; the lognormal stall is injected via
+        :meth:`maybe_fire_gc` at GC initiation and folds into End event times
+        through :meth:`plan_io` / :meth:`release_io_queue`. Kept for back-compat
+        / diagnostic surface; always returns 0 — it MUST NOT consume the fire
+        RNG (that would desync the deterministic fire order, breaking G1). Call
+        :meth:`maybe_fire_gc` to drive a real fire + sample.
         """
         return 0.0
 
     def is_busy(self) -> bool:
-        """Whether the SSD is currently servicing a GC pass (phase 3).
-
-        Phase 2: always False (no GC). Phase 3 will return True during an
-        in-flight GC pass so :meth:`query_stall` can degrade effective bandwidth.
-        """
-        return False
+        """Whether the SSD is currently servicing a GC pass (phase 3)."""
+        return self._gc_busy
 
     @property
     def io_queue_depth(self) -> int:
-        """Outstanding IO queue depth (phase 3 contention model).
+        """Outstanding IO queue depth (phase 3 contention model)."""
+        return len(self._io_queue)
 
-        Phase 2: always 0 (no queueing modeled; transport is synchronous-blocking
-        per request/batch). Phase 3 may populate this for the degraded-bandwidth
-        GC service policy (B6).
+    def _sample_stall_sec(self) -> float:
+        """Draw one lognormal GC stall (seconds).
+
+        ``mu`` / ``sigma`` are log-space **ms** parameters (B4). Drawing in the
+        ms space then scaling by 1e-3 keeps the distribution's median at
+        ``exp(mu)`` ms. Sampling happens at fire time (not arrival), so the RNG
+        consumption order is the deterministic fire order (G1 reproducibility).
         """
-        return 0
+        # default_rng.lognormal(mean, sigma) draws X = exp(N(mean, sigma**2)).
+        # mean/sigma are in the SAME log-space units as the variate, so passing
+        # the ms mu/sigma yields a variate in ms; scale to seconds.
+        stall_ms = float(self._rng.lognormal(self._gc_lognormal_mu, self._gc_lognormal_sigma))
+        return stall_ms * 1e-3
+
+    def plan_io(
+        self,
+        emit_at: float,
+        bw_latency: float,
+        build_end_event: "SSDTier.EndEventFactory",
+    ) -> Tuple[bool, Optional[float], List[object]]:
+        """Plan a transport IO's End event time against the GC state (B5 / B6).
+
+        Called by every KV tier transport Start event (load and store). Returns
+        ``(enqueued, end_time, gc_events)``:
+
+        - **idle path** (``enable_gc=False`` OR not ``_gc_busy``): ``enqueued``
+          is ``False``, ``end_time = max(emit_at, _gc_free_at) + bw_latency``
+          (with ``_gc_free_at == -inf`` while idle or GC-disabled this collapses
+          to ``emit_at + bw_latency`` — the phase-2 contract), ``gc_events`` is
+          ``[]``. The caller emits the End event itself.
+        - **busy path**: the transport is appended to ``_io_queue`` behind its
+          ``(emit_at, bw_latency, build_end_event)`` triple; ``enqueued`` is
+          ``True``, ``end_time`` is ``None`` (caller emits NO End event — the
+          deferred End is built & scheduled by :meth:`release_io_queue` at GC
+          end), ``gc_events`` is ``[]``.
+
+        ``build_end_event`` is only consumed on the busy path; the idle path
+        never invokes it. A noop ``lambda t: None`` is acceptable on the idle
+        path so callers that always know the end time may pass a cheap stub.
+        """
+        if not self._enable_gc or not self._gc_busy:
+            # Idle (or GC disabled): direct phase-2 end time. _gc_free_at is
+            # -inf unless a prior GC freed the SSD in the same instant, in which
+            # case the release path already drained the queue.
+            end_time = float(emit_at) + float(bw_latency)
+            return False, end_time, []
+        # Busy: delegate to the service policy (B6). full_block policy enqueues
+        # (on_io_arrive_during_gc -> True); degraded_bandwidth (phase 5) stub
+        # would admit with reduced bw — not released.
+        if self._gc_policy.on_io_arrive_during_gc():
+            self._io_queue.append(
+                (float(emit_at), float(bw_latency), build_end_event)
+            )
+            return True, None, []
+        # (No policy currently returns False; kept for the phase-5 degraded path
+        # which may admit under reduced bandwidth instead of queueing.)
+        eff_bw = self._gc_policy.io_effective_latency(float(bw_latency))
+        end_time = max(float(emit_at), self._gc_free_at) + eff_bw
+        return False, end_time, []
+
+    def record_write(
+        self, now: float, write_bytes: int
+    ) -> List[object]:
+        """Accrue completed-write bytes and fire GC if the threshold is crossed.
+
+        Per decision point 1: the physical write is synchronous and HAS already
+        happened (``store_blocks`` ran before this call). This method only (a)
+        accrues the write bytes to the cumulative counter (B2) and (b) runs the
+        fire check (P3.1). A fire that originates from THIS write must not stall
+        the write itself: the fire check therefore skips when ``_gc_busy``
+        (another GC is already handling a prior threshold crossing) so the
+        in-progress write completes unimpeded; its bytes still accrue and will
+        be re-checked at the next GC-end consecutive-fire probe (B7).
+
+        Returns ``[GCStartEvent(now), GCEndEvent(now + stall)]`` when a GC
+        fires, else ``[]``. ``enable_gc=False`` always returns ``[]`` and does
+        NOT accrue the counter (phase-0/1/2 short-circuit; the counter stays 0
+        so any future enable_gc flip starts from a clean baseline).
+        """
+        if not self._enable_gc:
+            return []
+        if write_bytes <= 0 and not self._gc_busy:
+            # No bytes to accrue and no pending busy-phase re-check: nothing.
+            return []
+        if write_bytes > 0:
+            self._gc_write_counter += int(write_bytes)
+        # P3.1 fire condition: threshold crossed AND idle. A write that crosses
+        # while busy is left for the GCEnd consecutive-fire probe.
+        return self.maybe_fire_gc(now)
+
+    def maybe_fire_gc(self, now: float) -> List[object]:
+        """Fire a single GC pass if the write counter crosses the threshold and
+        the SSD is idle (B1 / B7 single-instance + consecutive-fire).
+
+        Sampling is synchronous (G1): the lognormal stall is drawn here, so the
+        RNG consumption order is exactly the (deterministic) call order. A busy
+        SSD is never double-fired — the counter keeps accruing and is re-probed
+        by :meth:`on_gc_end` after the current GC releases (B7 threshold slide).
+
+        Returns ``[GCStartEvent(now), GCEndEvent(now + stall)]`` on fire, else
+        ``[]``. ``enable_gc=False`` always returns ``[]``.
+        """
+        if not self._enable_gc:
+            return []
+        if self._gc_busy:
+            return []
+        if self._gc_write_counter < self.gc_threshold_bytes:
+            return []
+        # Fire. Sample the stall now (synchronous, deterministic in fire order).
+        stall_sec = self._sample_stall_sec()
+        self._gc_busy = True
+        self._gc_free_at = float(now) + stall_sec
+        # Import locally to avoid a circular import at module load time
+        # (gc_events imports from frontier.types only, but keeping the lazy
+        # import mirrors the existing event-emit pattern in the codebase).
+        from frontier.events.gc_events import GCStartEvent, GCEndEvent
+
+        return [
+            GCStartEvent(float(now), self._gc_free_at, ssd_tier=self),
+            GCEndEvent(self._gc_free_at, ssd_tier=self),
+        ]
+
+    def on_gc_end(self, gc_end_time: float) -> List[object]:
+        """Release the FIFO IO queue, flip idle, probe consecutive fire.
+
+        Called by :class:`GCEndEvent.handle_event`. Order matters for
+        determinism (B7): (1) release the IO queue FIFO — each queued
+        transport's End is built at ``max(emit_at, gc_end_time) + bw_latency``
+        and added to the returned list (the SSD is still busy during release so
+        any IO that happens to arrive concurrently would queue on the NEXT busy
+        window, not this one), (2) flip ``_gc_busy`` False, (3) re-enter
+        ``maybe_fire_gc(gc_end_time)`` so a counter still past the threshold
+        (writes that accrued during the just-finished GC) fires a second
+        consecutive GC pair immediately. The consecutive-fire RNG draw is
+        therefore the next in the sequence after the first GC's — bit-stable.
+        """
+        if not self._enable_gc:
+            return []
+        # Capture the free-at BEFORE flipping busy, so release_io_queue sees the
+        # correct floor for end times. (release_io_queue itself reads _gc_free_at.)
+        release_events = self.release_io_queue(gc_end_time)
+        # Now flip idle and probe for a chained GC (B7).
+        self._gc_busy = False
+        chained = self.maybe_fire_gc(gc_end_time)
+        return release_events + chained
+
+    def release_io_queue(self, gc_end_time: float) -> List[object]:
+        """Drain ``_io_queue`` FIFO, building each deferred End at its GC-aware
+        end time (B6-a / C2-a).
+
+        Each queued IO's end time is ``max(emit_at, gc_end_time) + bw_latency``:
+        a transport that arrived before GC ends waits until GC ends (plus its
+        own bandwidth latency); a transport that arrived after would not have
+        been queued (plan_io's idle path handled it). The IO queue is drained in
+        arrival order (FIFO) to preserve determinism.
+        """
+        if not self._io_queue:
+            return []
+        released: List[object] = []
+        floor = float(gc_end_time)
+        while self._io_queue:
+            emit_at, bw_latency, build_end_event = self._io_queue.popleft()
+            eff_bw = self._gc_policy.io_effective_latency(bw_latency)
+            end_time = max(float(emit_at), floor) + eff_bw
+            released.append(build_end_event(end_time))
+        return released

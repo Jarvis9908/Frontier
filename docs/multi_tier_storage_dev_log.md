@@ -52,7 +52,50 @@ see memory `project-kv-offload-gc-sim-decisions`. Phases: see memory
   files were carried into the worktree; confirmed main vs worktree identical for
   config.py/device_sku_config.py/multi_tier_storage_config.py before merge.
 
-## Next: Phase 2 — deterministic KV transport latency
+## Phase 2 — deterministic KV transport latency (commit 3d60fbf, 2026-07-24)
+- Load/store sync blocking. Load only blocks admitting request (P2.2, pending-tier-load
+  re-admit via KVTierLoadEndEvent); store blocks batch->next (F1.1, global_batch_end_event
+  drives plan_store_for_batch). Store migrated from allocate_slots to batch-end boundary
+  (修订点3 controlled migration). New event pair KVTierLoad/Store{Start,End};
+  TierLatencyCalculator (GDS on=1-seg, off=2-seg serial; store always 2-seg).
+  Request gains _kv_tier_load_time (TTFT_KV_TIER_LOAD) / _kv_tier_store_time
+  (TPOT_KV_TIER_STORE); latency NOT into ExecutionTime (J2). Gate MONOLITHIC.
+- **scheduler-orchestrator fix (host_link)**: added
+  host_link_bandwidth_gbps_override CLI flag — the device-SKU host_link is a
+  placeholder (0.0) pending calibration and NOT CLI-exposed, so without it the store
+  path and non-GDS load path short-circuit to 0 latency (is_active=False), deadening
+  phase-3/4 store-driven GC->TPOT experiments. Override >0 takes precedence over SKU.
+- Verified: phase2 11/11, phase0+phase1+config+phase2 47/47, existing prefix-cache/
+  kv-transfer/pdd/release 35/35. End-to-end: host_link override + small HBM produces
+  non-zero tpot_kv_tier_store, confirming store latency reaches TPOT.
+
+## Phase 3 — SSD GC random tail injection (core research layer, commit pending)
+- SSDTier GC state machine (K1/B5/B6/B7): busy/idle + write_counter (never reset,
+  P3.2) + threshold (capacity*op_factor, B3) + FIFO IO queue + seeded numpy RNG +
+  FullBlockPolicy. enable_gc=False short-circuits all (byte-level regression gate).
+- fire on write-completion check (P3.1): triggering write not stalled by itself;
+  single instance + threshold-slide consecutive fire (B7). Lognormal stall (B4) drawn
+  synchronously at fire (P3.3/G1): GCStartEvent@now / GCEndEvent@now+stall are
+  deterministic DES events; RNG consumption order = fire order = deterministic event
+  order -> bit-level reproducible; vary seed only shifts the sample sequence, fire
+  count/timing unchanged.
+- GC stall作用于 IO via queue (B5/B6-a): GC-period IOs enqueue (plan_io,
+  enqueued=True, no EndEvent); GCEnd FIFO-releases each -> EndEvent@(gc_end+bw_lat).
+  EndEvent time = max(emit_at, gc_free_at) + bw_latency; GC off -> gc_free_at=-inf ->
+  degenerates to phase-2 (regression safe). Physical write stays synchronous at
+  plan_store_for_batch (orchestrator decision: don't defer); GC stall only on transport.
+- Mitigation knobs a/b (P5.3=c): gc_op_factor (a, frequency) & gc_lognormal_mu/sigma
+  (b, amplitude); run a alone / b alone / combined. GcServicePolicy ABC + FullBlockPolicy
+  (impl) + DegradedBandwidthPolicy (stub, phase 5); factory dispatch, no BasePolyConfig.
+- mu/sigma defaults calibrated to empirical ln(5)ms / 1.0 (median 5ms, tail tens of ms)
+  per FAST'13 Linux Block IO + Wang et al. SSD GC latency; help text cites source;
+  inert while enable_gc=False.
+- Verified: phase3 7/7 (KS-test lognormal distribution multi-seed / causal
+  stall->TTFT-via-load / stall->TPOT-via-store / consecutive-fire B7 / fire-count-
+  seed-independent / bit-level reproducible / enable_gc=False byte-level), phase0-3
+  54/54, existing regression 35/35. No stall cap (lognormal unbounded, σ is the knob).
+
+## Next: Phase 4 — two-SSD comparison experiment matrix (terminal deliverable)
 - load/store sync blocking, incremental store (D2), offload_prompt_only switch
   (L1), GDS on=1-seg / off=2-seg serial (P2.1), load blocks only the requesting
   admission (P2.2), store blocks batch->next (F1.1), local transfer event pair
