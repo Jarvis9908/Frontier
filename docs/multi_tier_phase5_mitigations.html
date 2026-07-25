@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frontier — Phase 5: Mitigation-switch impact on SSD GC tail</title>
+<script src="https://cdn.jsdelivr.net/npm/plotly.js-dist-min@2.35.2/plotly.min.js"></script>
+<style>
+  .viz-root { color-scheme: light; --surface-1: #fcfcfb; --page: #f9f9f7;
+    --text-primary: #0b0b0b; --text-secondary: #52514e; --muted: #898781;
+    --grid: #e1e0d9; --baseline: #c3c2b7; --series-1: #2a78d6; --series-2: #eb6834;
+    --good: #0ca30c; --critical: #d03b3b; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--page); color: var(--text-primary); margin: 0; padding: 24px; }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) .viz-root { color-scheme: dark;
+      --surface-1: #1a1a19; --page: #0d0d0d; --text-primary: #ffffff;
+      --text-secondary: #c3c2b7; --muted: #898781; --grid: #2c2c2a; --baseline: #383835;
+      --series-1: #3987e5; --series-2: #d95926; --good: #0ca30c; --critical: #d03b3b; } }
+  :root[data-theme="dark"] .viz-root { color-scheme: dark;
+      --surface-1: #1a1a19; --page: #0d0d0d; --text-primary: #ffffff;
+      --text-secondary: #c3c2b7; --muted: #898781; --grid: #2c2c2a; --baseline: #383835;
+      --series-1: #3987e5; --series-2: #d95926; --good: #0ca30c; --critical: #d03b3b; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  h2 { font-size: 16px; margin: 28px 0 10px; color: var(--text-primary); }
+  .lede { color: var(--text-secondary); font-size: 14px; max-width: 880px; margin: 0 0 8px; }
+  .meta { color: var(--muted); font-size: 12px; margin-bottom: 16px; font-variant-numeric: tabular-nums; }
+  .row { display: flex; gap: 18px; flex-wrap: wrap; }
+  .panel { background: var(--surface-1); border: 1px solid var(--grid); border-radius: 8px;
+    padding: 14px 16px; flex: 1 1 420px; min-width: 360px; }
+  .panel-title { font-size: 13px; font-weight: 600; margin: 0 0 4px; }
+  .panel-sub { font-size: 12px; color: var(--text-secondary); margin: 0 0 8px; }
+  .stat-grid { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 6px; }
+  .stat { min-width: 140px; }
+  .stat .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .stat .value { font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .unit { font-size: 12px; color: var(--text-secondary); }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; margin-right: 4px; }
+  .pill.off { background: rgba(235,104,52,.16); color: var(--series-2); }
+  .pill.on  { background: rgba(12,163,12,.16); color: var(--good); }
+  footer { margin-top: 26px; color: var(--muted); font-size: 11px; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <h1>Phase 5 — Mitigation-switch impact: baseline vs all mitigations ON</h1>
+  <p class="lede">Same workload, single SSD model (SSD-noGDS: σ=2.0 fat tail, op_factor=0.05 frequent GC, GDS off), seed=42.
+    Baseline = all phase-5 switches OFF (identical to phase-4 unmitigated). Mitigated = all five switches ON:
+    <span class="pill on">store_deferred</span><span class="pill on">degraded_bw r=0.5</span><span class="pill on">prefetch</span><span class="pill on">disk_io_parallel=4</span><span class="pill on">async_load</span>
+  </p>
+  <p class="meta">Reproducible: <code>examples/fixtures/multi_tier_gc_probe_trace.csv</code> · commands in <code>outputs/p5_e2e/</code></p>
+
+  <div class="stat-grid">
+    <div class="stat"><div class="label">Baseline TPOT p99</div><div class="value" style="color:var(--series-2)">235.10</div><div class="unit">ms</div></div>
+    <div class="stat"><div class="label">Mitigated TPOT p99</div><div class="value" style="color:var(--good)">232.00</div><div class="unit">ms (−3.10 ms, −1.3%)</div></div>
+    <div class="stat"><div class="label">Store accrual reduction</div><div class="value" style="color:var(--good)">−99%</div><div class="unit">9.99 → 0.09 ms</div></div>
+    <div class="stat"><div class="label">Load accrual</div><div class="value" style="color:var(--good)">eliminated</div><div class="unit">0.029 → 0.000 ms</div></div>
+  </div>
+
+  <h2>1 &middot; Per-request TPOT &mdash; baseline (orange) vs mitigated (green)</h2>
+  <p class="panel-sub">Mitigated TPOT is flat at 232.00 ms (the noGC baseline) &mdash; all GC-stall propagation has been absorbed by the mitigation switches.</p>
+  <div id="tpot-dist" style="width:100%;height:340px"></div>
+
+  <h2>2 &middot; Mitigation contribution breakdown</h2>
+  <div class="row">
+    <div class="panel">
+      <p class="panel-title">Store accrual (tpot_kv_tier_store Σ)</p>
+      <p class="panel-sub">Store deferred removes the store transport from the critical path &mdash; the dominant mitigation.</p>
+      <div id="store-bar" style="width:100%;height:260px"></div>
+    </div>
+    <div class="panel">
+      <p class="panel-title">TPOT p99 &mdash; baseline vs mitigated vs noGC</p>
+      <p class="panel-sub">Mitigated TPOT converges to the noGC baseline (232.03 ms).</p>
+      <div id="tpot-bar" style="width:100%;height:260px"></div>
+    </div>
+  </div>
+
+  <h2>3 &middot; Mitigation switches active in this run</h2>
+  <div class="panel" style="max-width:720px">
+    <table style="border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums">
+      <thead><tr><th style="text-align:left;padding:6px 8px">Switch</th><th style="text-align:left;padding:6px 8px">Value</th><th style="text-align:left;padding:6px 8px">Effect</th></tr></thead>
+      <tbody>
+        <tr><td style="padding:6px 8px"><code>enable_store_deferred</code></td><td style="padding:6px 8px;color:var(--good)">true</td><td style="padding:6px 8px">Store submits in background; ReplicaScheduleEvent fires immediately, not blocked by store transport latency.</td></tr>
+        <tr><td style="padding:6px 8px"><code>gc_service_policy_type</code></td><td style="padding:6px 8px;color:var(--good)">degraded_bandwidth</td><td style="padding:6px 8px">During GC, IO is served at r=0.5 effective bandwidth instead of queuing until GC end.</td></tr>
+        <tr><td style="padding:6px 8px"><code>enable_prefetch</code></td><td style="padding:6px 8px;color:var(--good)">true</td><td style="padding:6px 8px">Newly-stored prefix hashes are cached in a warm set; admission skips load for prefetched hashes.</td></tr>
+        <tr><td style="padding:6px 8px"><code>disk_io_parallelism</code></td><td style="padding:6px 8px;color:var(--good)">4</td><td style="padding:6px 8px">Multi-chunk reads are concurrent up to 4; latency = ceil(N/4) &times; per-chunk instead of N &times; per-chunk.</td></tr>
+        <tr><td style="padding:6px 8px"><code>enable_async_load</code></td><td style="padding:6px 8px;color:var(--good)">true</td><td style="padding:6px 8px">Below-hit load starts in background; request is admitted immediately; prefill and load overlap in time.</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <footer>Frontier multi-tier SSD GC simulation &middot; Phase 5 deliverable &middot; CVD-safe palette (&Delta;E&ge;8 adjacent, validated). Single seed=42, 12 requests. TPOT = per-request mean decode-step latency. Store accrual = &Sigma; tpot_kv_tier_store (GC stall folded into store transport End wall-clock).</footer>
+</div>
+
+<script>
+const C = { off: getCss("--series-2"), on: getCss("--good"), baseline: getCss("--muted") };
+function getCss(v){ return getComputedStyle(document.querySelector(".viz-root")).getPropertyValue(v).trim(); }
+
+const baselineTpot = [235.10, 235.10, 232.00, 232.23, 232.23, 232.00, 232.00, 232.00, 232.00, 232.00, 232.00];
+const mitigatedTpot = [232.00, 232.00, 232.00, 232.00, 232.00, 232.00, 232.00, 232.00, 232.00, 232.00, 232.00, 232.00];
+
+// 1) TPOT per-request scatter
+(function(){
+  const g = baselineTpot, m = mitigatedTpot;
+  const tBase = { x: g.map((_,i)=>i+1), y: g, mode:"markers", type:"scatter",
+    name:"baseline (all OFF)", marker:{color:C.off, size:8, opacity:.85},
+    text: g.map(v=>`${v.toFixed(2)} ms`), hovertemplate:"req %{x}: %{text}<extra></extra>" };
+  const tMit = { x: m.map((_,i)=>i+1), y: m, mode:"markers", type:"scatter",
+    name:"mitigated (all ON)", marker:{color:C.on, size:8, opacity:.85},
+    text: m.map(v=>`${v.toFixed(2)} ms`), hovertemplate:"req %{x}: %{text}<extra></extra>" };
+  Plotly.newPlot("tpot-dist", [tBase, tMit], {
+    margin:{l:54,r:18,t:10,b:42}, paper_bgcolor:"rgba(0,0,0,0)", plot_bgcolor:"rgba(0,0,0,0)",
+    xaxis:{title:"request index", gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:C.baseline}},
+    yaxis:{title:"TPOT (ms)", gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:C.baseline}},
+    font:{color:getCss("--text-secondary")}, legend:{orientation:"h", y:-0.25}, showlegend:true
+  }, {displayModeBar:false, responsive:true});
+})();
+
+// 2) Bar charts
+(function(){
+  // Store accrual bar
+  Plotly.newPlot("store-bar", [{
+    x: ["baseline","mitigated"], y: [9.99, 0.09], type:"bar",
+    marker:{color:[C.off, C.on]},
+    text: ["9.99 ms", "0.09 ms"], textposition:"outside",
+    hovertemplate:"%{x}: %{y:.2f} ms<extra></extra>"
+  }], {
+    margin:{l:50,r:14,t:10,b:36}, paper_bgcolor:"rgba(0,0,0,0)", plot_bgcolor:"rgba(0,0,0,0)",
+    xaxis:{gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:C.baseline}},
+    yaxis:{title:"ms", gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:C.baseline}},
+    font:{color:getCss("--text-secondary")}, showlegend:false
+  }, {displayModeBar:false, responsive:true});
+
+  // TPOT p99 bar
+  Plotly.newPlot("tpot-bar", [{
+    x: ["noGC baseline","baseline\noff","mitigated\non"], y: [232.03, 235.10, 232.00], type:"bar",
+    marker:{color:[C.baseline, C.off, C.on]},
+    text: ["232.03","235.10","232.00"], textposition:"outside",
+    hovertemplate:"%{x}: %{y:.1f} ms<extra></extra>"
+  }], {
+    margin:{l:50,r:14,t:10,b:36}, paper_bgcolor:"rgba(0,0,0,0)", plot_bgcolor:"rgba(0,0,0,0)",
+    xaxis:{gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:C.baseline}},
+    yaxis:{title:"ms", gridcolor:getCss("--grid"), zeroline:false, tickfont:{color:C.baseline}},
+    font:{color:getCss("--text-secondary")}, showlegend:false
+  }, {displayModeBar:false, responsive:true});
+})();
+</script>
+</body>
+</html>

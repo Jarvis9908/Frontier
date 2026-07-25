@@ -10,9 +10,9 @@ and the pytest comparison assertion.
 Reproducible: fixed seeds, stable workload fixture. CPU-only (dummy predictor).
 
 SSD variants (the experiment matrix's two SSD models):
-- SSD-GDS  : gc_lognormal_sigma=0.5 (short stalls), gc_op_factor=1.0 (rare GC),
+- SSD-GDS  : gc_lognormal_sigma=0.5 (short stalls), gc_op_factor=0.5 (rare GC),
              gds_enabled=True (single-seg direct load, lower load latency).
-- SSD-noGDS: gc_lognormal_sigma=2.0 (fat tails), gc_op_factor=0.1 (frequent GC),
+- SSD-noGDS: gc_lognormal_sigma=2.0 (fat tails), gc_op_factor=0.05 (frequent GC),
              gds_enabled=False (two-seg gateway load, higher load latency).
 
 Both share: enable_gc=True, mu=ln(5) (median 5ms stall), offload_prompt_only=True,

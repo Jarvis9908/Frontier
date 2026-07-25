@@ -153,16 +153,15 @@ quantBars("ttft-quant", "TTFT tail", quants.TTFT);
 
 // 3) degradation curves — loaded from the sibling degradation_curve.csv via fetch.
 // If the CSV is unavailable (file:// without fetch), the embedded fallback is used.
-const FALLBACK_CURVE = [
-  // [op_factor, sigma, variant, tpot_p99, tpot_p999, ttft_p99, kv_store_sum, kv_load_sum]
-  // op_factor sweep (sigma=1.0): placeholder till the sweep CSV is present.
-];
+// Inline CSV identical to docs/p4_degradation/degradation_curve.csv, used when fetch is
+// blocked on file://. 13 data rows covering the degredation sweep (knob a + knob b) + baseline.
+const FALLBACK_CSV_TEXT = "variant,op_factor,sigma,tpot_p99,tpot_p999,ttft_p99,kv_store_sum,kv_load_sum,n\nnoGC-baseline,0.0,0.0,232.03058346666668,232.03058346666668,3016.172032000001,0.516096000000215,0.0884736000001935,36\nnoGDS,0.02,1.0,244.8600518861775,244.8600518861775,3055.0486401659164,66.83263450712133,0.0884736000001935,36\nnoGDS,0.05,1.0,244.8600518861775,244.8600518861775,3055.0486401659164,66.83263450712133,0.0884736000001935,36\nnoGDS,0.1,1.0,244.8600518861775,244.8600518861775,3055.0486401659164,66.83263450712133,0.0884736000001935,36\nnoGDS,0.2,1.0,244.8600518861775,244.8600518861775,3055.0486401659164,66.83263450712133,0.0884736000001935,36\nnoGDS,0.5,1.0,244.8562289528442,244.8562289528442,3054.6604372585334,52.109103636334446,0.0884736000001935,36\nnoGDS,0.05,0.3,235.10495764154783,235.10495764154783,3028.1158356814494,33.57178729736984,0.0884736000001935,36\nnoGDS,0.05,0.5,236.65469931359908,236.65469931359908,3031.4375825184425,38.61058442397012,0.0884736000001935,36\nnoGDS,0.05,1.0,244.8600518861775,244.8600518861775,3055.0486401659164,66.83263450712133,0.0884736000001935,36\nnoGDS,0.05,1.5,267.625552402494,267.625552402494,3123.065107896782,141.87536025337437,0.0884736000001935,36\nnoGDS,0.05,2.0,330.7877394230023,330.7877394230023,3312.473640168468,341.7125158547795,0.08847359999952749,36\nnoGDS,0.05,2.5,506.0293013800666,506.0293013800666,3838.176584051193,882.7546784398767,0.08847359999952749,36\nSSD-GDS,0.5,0.5,236.6508763802657,236.6508763802657,3030.044379540798,25.82723084344515,0.0147455999990325,36";
 function curvePlot(divId, xkey, xTitle, sweepFilter){
   fetch("p4_degradation/degradation_curve.csv").then(r=>r.ok?r.text():Promise.reject()).then(txt=>{
     const rows = parseCsv(txt);
     drawCurve(divId, rows, xkey, xTitle, sweepFilter);
   }).catch(()=>{
-    drawCurve(divId, [], xkey, xTitle, sweepFilter, true);
+    drawCurve(divId, parseCsv(FALLBACK_CSV_TEXT), xkey, xTitle, sweepFilter, true);
   });
 }
 function parseCsv(txt){

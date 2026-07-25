@@ -314,10 +314,17 @@ class SSDTier:
                 (float(emit_at), float(bw_latency), build_end_event)
             )
             return True, None, []
-        # (No policy currently returns False; kept for the phase-5 degraded path
-        # which may admit under reduced bandwidth instead of queueing.)
-        eff_bw = self._gc_policy.io_effective_latency(float(bw_latency))
-        end_time = max(float(emit_at), self._gc_free_at) + eff_bw
+        # Phase 5 degraded-bandwidth path: IO is NOT queued. It is served
+        # immediately at reduced effective bandwidth, possibly straddling
+        # the GC end boundary. If the IO fits before GC frees the SSD, it
+        # finishes at emit_at + eff_latency. Otherwise it pushes past the
+        # GC end and finishes at gc_free_at + eff_latency.
+        eff_latency = self._gc_policy.io_effective_latency(float(bw_latency))
+        gc_remaining = max(0.0, self._gc_free_at - float(emit_at))
+        if eff_latency <= gc_remaining:
+            end_time = float(emit_at) + eff_latency
+        else:
+            end_time = self._gc_free_at + eff_latency
         return False, end_time, []
 
     def record_write(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Optional
 
 from frontier.entities.request import Request
@@ -59,7 +60,17 @@ class ReplicaKVCacheManager(KVCacheManager):
         blocks_per_chunk: int = 1,
         enable_gc: bool = False,
         tier_latency: Optional[TierLatencyCalculator] = None,
+        enable_store_deferred: bool = False,
+        enable_prefetch: bool = False,
+        enable_async_load: bool = False,
+        enable_layerwise_load: bool = False,
     ) -> None:
+        if enable_layerwise_load:
+            raise NotImplementedError(
+                "Layer-wise load/compute overlap requires per-layer KV "
+                "separation in the block pool, replica-stage scheduler, and "
+                "transport-event pipeline. This is a phase-5 placeholder."
+            )
         super().__init__(
             block_size=block_size,
             num_gpu_blocks=num_gpu_blocks,
@@ -72,6 +83,14 @@ class ReplicaKVCacheManager(KVCacheManager):
         self._blocks_per_chunk = max(1, int(blocks_per_chunk))
         # Phase 1 keeps GC disabled; gate is recorded for the phase-3 wiring.
         self._enable_gc = bool(enable_gc)
+        # Phase 5 mitigation: store deferred (metrics-only store, no batch block).
+        self._enable_store_deferred = bool(enable_store_deferred)
+        # Phase 5 mitigation: prefetch (LRU cache of already-loaded SSD hashes).
+        self._enable_prefetch = bool(enable_prefetch)
+        self._prefetched_hashes: "OrderedDict[int, None]" = OrderedDict()
+        self._prefetch_max_size: int = 0  # lazily initialised after SSD tier
+        # Phase 5 mitigation: async (background) KV tier load.
+        self._enable_async_load = bool(enable_async_load)
         if self._enable_gc and self._ssd_tier is None:
             raise ValueError(
                 "ReplicaKVCacheManager: enable_gc=True requires an SSD tier "
@@ -301,12 +320,27 @@ class ReplicaKVCacheManager(KVCacheManager):
         it. Returns ``(latency_sec, total_bytes, hashes)``. ``latency_sec`` is 0
         when the calculator is inactive (byte-level regression) or when the
         request has no below-hit block (non below-hit admit -> no load).
+
+        Phase 5 prefetch: when ``_enable_prefetch`` is True and the prefetch
+        cache is non-empty, any hashes already in the prefetch cache are
+        excluded from ``total_bytes`` (their load is cache-hit, zero latency)
+        but are still returned in ``hashes`` so the downstream admit knows the
+        full carried-block set.
         """
         hashes = list(self._pending_below_hit.get(request.id, []))
         if not hashes or self._ssd_tier is None:
             return 0.0, 0, []
         bytes_per_block = self._ssd_tier.bytes_per_block
-        total_bytes = len(hashes) * int(bytes_per_block)
+        # Phase 5 prefetch: filter out hashes already in the in-memory
+        # prefetch cache. These hashes carry zero load latency but are still
+        # reported so the caller knows the full carried-block list.
+        if self._enable_prefetch and self._prefetched_hashes:
+            uncached_hashes = [h for h in hashes if h not in self._prefetched_hashes]
+            num_uncached = len(uncached_hashes)
+        else:
+            uncached_hashes = hashes
+            num_uncached = len(hashes)
+        total_bytes = num_uncached * int(bytes_per_block)
         latency = self._tier_latency.load_latency(total_bytes)
         return latency, total_bytes, hashes
 
@@ -370,7 +404,29 @@ class ReplicaKVCacheManager(KVCacheManager):
         gc_events: list = []
         if write_bytes_for_gc > 0:
             gc_events = self._ssd_tier.record_write(now, write_bytes_for_gc)
-        latency = self._tier_latency.store_latency(total_bytes)
+        # Phase 5: num_chunks for parallel disk IO modelling.
+        bytes_per_block = int(self._ssd_tier.bytes_per_block)
+        num_chunks = max(1, total_bytes // bytes_per_block) if total_bytes > 0 else 1
+        latency = self._tier_latency.store_latency(total_bytes, num_chunks=num_chunks)
+        # Phase 5 prefetch: cache newly-stored hashes in the in-memory prefetch
+        # LRU. Evict oldest entries if the cache exceeds capacity.
+        if self._enable_prefetch and touched:
+            if self._prefetch_max_size <= 0 and self._ssd_tier is not None:
+                self._prefetch_max_size = max(
+                    1, int(self._ssd_tier.capacity_blocks)
+                )
+            for request in touched:
+                stored_hashes = self._get_request_block_hashes(request)
+                cursor = self._next_stored_chunk_idx.get(request.id, 0)
+                for h in stored_hashes[:cursor]:
+                    if h not in self._prefetched_hashes:
+                        while (
+                            len(self._prefetched_hashes) >= self._prefetch_max_size
+                        ):
+                            self._prefetched_hashes.popitem(last=False)
+                        self._prefetched_hashes[int(h)] = None
+                    else:
+                        self._prefetched_hashes.move_to_end(int(h))
         return latency, total_bytes, touched, gc_events
 
     # ------------------------------------------------------------------

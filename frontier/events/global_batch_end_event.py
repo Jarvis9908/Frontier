@@ -277,20 +277,51 @@ class GlobalBatchEndEvent(BaseEvent):
                     from frontier.events.kv_tier_transfer_events import (
                         KVTierStoreStartEvent,
                     )
-                    # Replace the immediate schedule-next with a store pair whose
-                    # End emits the deferred schedule-next at +latency.
-                    next_events = [
-                        KVTierStoreStartEvent(
-                            self.time,
-                            store_latency,
-                            touched,
-                            _store_bytes,
-                            self._replica_id,
-                            self._dp_id,
-                            self._cluster_type,
-                            ssd_tier=kv_cache_manager.ssd_tier,
-                        )
-                    ]
+                    # Phase 5 mitigation: enable_store_deferred makes the store
+                    # asynchronous (non-blocking): the store Start/End pair still
+                    # emits for metrics but does NOT block the next batch. The
+                    # ReplicaScheduleEvent fires immediately alongside the store
+                    # Start, and the End is metrics-only.
+                    store_deferred = getattr(
+                        kv_cache_manager, "_enable_store_deferred", False
+                    )
+                    if store_deferred:
+                        # Non-blocking: emit ReplicaScheduleEvent now + store
+                        # Start as async (deferred=True). The End will be
+                        # metrics-only (no ReplicaScheduleEvent).
+                        next_events = [
+                            ReplicaScheduleEvent(
+                                self.time, self._replica_id,
+                                self._cluster_type, self._dp_id,
+                            ),
+                            KVTierStoreStartEvent(
+                                self.time,
+                                store_latency,
+                                touched,
+                                _store_bytes,
+                                self._replica_id,
+                                self._dp_id,
+                                self._cluster_type,
+                                ssd_tier=kv_cache_manager.ssd_tier,
+                                deferred=True,
+                            ),
+                        ]
+                    else:
+                        # Replace the immediate schedule-next with a store pair whose
+                        # End emits the deferred schedule-next at +latency.
+                        next_events = [
+                            KVTierStoreStartEvent(
+                                self.time,
+                                store_latency,
+                                touched,
+                                _store_bytes,
+                                self._replica_id,
+                                self._dp_id,
+                                self._cluster_type,
+                                ssd_tier=kv_cache_manager.ssd_tier,
+                                deferred=False,
+                            )
+                        ]
                     # Phase 3: GCStart/GCEnd pairs (if any fired from this
                     # batch's write) ride alongside the store Start into the
                     # DES heap. GCStart@now / GCEnd@now+stall were built
@@ -313,6 +344,25 @@ class GlobalBatchEndEvent(BaseEvent):
                         ReplicaScheduleEvent(self.time, self._replica_id, self._cluster_type, self._dp_id)
                     ]
                     return gc_events + next_events + thinking_requeue_events
+
+        # Phase 5 async load: if any request in this batch has a background
+        # SSD->GPU load still in flight (_tier_load_ready_at > self.time),
+        # defer the next ReplicaScheduleEvent to that ready time so the scheduler
+        # does not schedule a decode step before the KV is available. Metrics
+        # were already recorded above; only the schedule-next is gated.
+        async_load_ready_at = 0.0
+        for _, request in pre_batch_request_entries:
+            rdy = getattr(request, "_tier_load_ready_at", 0.0)
+            if rdy > 0.0 and rdy > self.time:
+                async_load_ready_at = max(async_load_ready_at, rdy)
+        if async_load_ready_at > 0.0:
+            next_events = [
+                ReplicaScheduleEvent(
+                    async_load_ready_at, self._replica_id,
+                    self._cluster_type, self._dp_id,
+                )
+            ]
+            return next_events + thinking_requeue_events
 
         # Schedule next batch for this DP replica
         # Note: Idle batch mechanism now handles MoE synchronization when num_requests < dp_size

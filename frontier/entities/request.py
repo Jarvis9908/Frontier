@@ -163,6 +163,10 @@ class Request(BaseEntity):
         self._kv_tier_store_time: float = 0.0
         self._kv_tier_store_start_time: Optional[float] = None
         self._kv_tier_store_end_time: Optional[float] = None
+        # Phase 5: background (async) tier load ready timestamp. When set (>0),
+        # indicates a background SSD->GPU load has completed and the request may
+        # now make progress beyond its current state (checked by GlobalBatchEnd).
+        self._tier_load_ready_at: float = 0.0
 
         # First decode token tracking for TTFT metric
         self._first_decode_token_completed_at: float = 0.0
@@ -1947,6 +1951,7 @@ class Request(BaseEntity):
         self._kv_tier_store_time = 0.0
         self._kv_tier_store_start_time = None
         self._kv_tier_store_end_time = None
+        self._tier_load_ready_at = 0.0
         self._num_prefill_tokens_cached = 0
 
         self._scheduled = False
@@ -2064,6 +2069,7 @@ class Request(BaseEntity):
         self._kv_tier_store_time = 0.0
         self._kv_tier_store_start_time = None
         self._kv_tier_store_end_time = None
+        self._tier_load_ready_at = 0.0
         self._first_decode_token_completed_at = 0.0
         self._decode_first_token_completed_at = 0.0
         self._decode_ffn_enter_time = None

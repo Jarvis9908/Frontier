@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 
@@ -41,6 +42,7 @@ class TierLatencyCalculator:
         ssd_direct_bandwidth_gbps: float,
         gds_enabled: bool,
         ssd_active: bool,
+        disk_io_parallelism: int = 1,
     ) -> None:
         self._host_link_bps = float(host_link_bandwidth_gbps) * self._BPS_SCALE
         self._ssd_read_bps = float(dram_to_ssd_read_bandwidth_gbps) * self._BPS_SCALE
@@ -48,6 +50,7 @@ class TierLatencyCalculator:
         self._ssd_direct_bps = float(ssd_direct_bandwidth_gbps) * self._BPS_SCALE
         self._gds_enabled = bool(gds_enabled)
         self._ssd_active = bool(ssd_active)
+        self._disk_io_parallelism = max(1, int(disk_io_parallelism))
 
     # ------------------------------------------------------------------
     # Active gate (phase 0/1 byte-level regression short-circuit)
@@ -76,23 +79,47 @@ class TierLatencyCalculator:
     # ------------------------------------------------------------------
     # Latency formulas (seconds). Bandwidth == 0 -> latency 0 (not inf).
     # ------------------------------------------------------------------
-    def load_latency(self, size_bytes: int) -> float:
-        """Below-hit load latency for ``size_bytes`` of KV (SSD -> GPU)."""
+    def load_latency(self, size_bytes: int, num_chunks: int = 1) -> float:
+        """Below-hit load latency for ``size_bytes`` of KV (SSD -> GPU).
+
+        When ``num_chunks > 1``, the total size is partitioned into ``num_chunks``
+        equal chunks; each chunk's per-chunk latency is computed from the serial
+        formula, and the total is ``ceil(num_chunks / disk_io_parallelism) *
+        per_chunk_latency``, modelling concurrent SSD I/O.
+        """
         if size_bytes <= 0 or not self.is_active():
             return 0.0
+        _nc = max(1, int(num_chunks))
+        if _nc == 1:
+            if self._gds_enabled:
+                return size_bytes / self._ssd_direct_bps
+            return (size_bytes / self._ssd_read_bps) + (size_bytes / self._host_link_bps)
+        chunk_bytes = size_bytes / _nc
         if self._gds_enabled:
-            return size_bytes / self._ssd_direct_bps
-        return (size_bytes / self._ssd_read_bps) + (size_bytes / self._host_link_bps)
+            per_chunk = chunk_bytes / self._ssd_direct_bps
+        else:
+            per_chunk = (chunk_bytes / self._ssd_read_bps) + (chunk_bytes / self._host_link_bps)
+        waves = math.ceil(_nc / max(1, self._disk_io_parallelism))
+        return waves * per_chunk
 
-    def store_latency(self, size_bytes: int) -> float:
+    def store_latency(self, size_bytes: int, num_chunks: int = 1) -> float:
         """Batch-end store latency for ``size_bytes`` of KV (GPU -> SSD).
 
         Store is always two segments (host-link + SSD write) regardless of GDS:
         GDS is a load-only direct path (P5.4).
+
+        When ``num_chunks > 1``, the same concurrent-chunk formula as
+        :meth:`load_latency` applies.
         """
         if size_bytes <= 0 or not self.is_store_active():
             return 0.0
-        return (size_bytes / self._host_link_bps) + (size_bytes / self._ssd_write_bps)
+        _nc = max(1, int(num_chunks))
+        if _nc == 1:
+            return (size_bytes / self._host_link_bps) + (size_bytes / self._ssd_write_bps)
+        chunk_bytes = size_bytes / _nc
+        per_chunk = (chunk_bytes / self._host_link_bps) + (chunk_bytes / self._ssd_write_bps)
+        waves = math.ceil(_nc / max(1, self._disk_io_parallelism))
+        return waves * per_chunk
 
     @classmethod
     def from_configs(
@@ -101,6 +128,7 @@ class TierLatencyCalculator:
         host_link_bandwidth_gbps: float,
         mts_cfg,
         ssd_active: bool,
+        disk_io_parallelism: int = 1,
     ) -> "TierLatencyCalculator":
         """Build from a :class:`MultiTierStorageConfig` + device host-link bw."""
         return cls(
@@ -116,4 +144,5 @@ class TierLatencyCalculator:
             ),
             gds_enabled=bool(getattr(mts_cfg, "gds_enabled", False)),
             ssd_active=bool(ssd_active),
+            disk_io_parallelism=max(1, int(disk_io_parallelism)),
         )

@@ -57,6 +57,7 @@ class KVTierLoadStartEvent(BaseEvent):
         dp_id: int,
         cluster_type: ClusterType = ClusterType.MONOLITHIC,
         ssd_tier=None,
+        background: bool = False,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_LOAD_START)
         self._request = request
@@ -66,6 +67,7 @@ class KVTierLoadStartEvent(BaseEvent):
         self._dp_id = dp_id
         self._cluster_type = cluster_type
         self._ssd_tier = ssd_tier
+        self._background = bool(background)
 
     def handle_event(
         self,
@@ -87,6 +89,7 @@ class KVTierLoadStartEvent(BaseEvent):
                 self._dp_id,
                 self._cluster_type,
                 start_time=self.time,
+                background=self._background,
             )
 
         # Phase 3 GC: ask the SSD whether this IO queues behind a GC pass.
@@ -132,6 +135,7 @@ class KVTierLoadEndEvent(BaseEvent):
         dp_id: int,
         cluster_type: ClusterType = ClusterType.MONOLITHIC,
         start_time: float = 0.0,
+        background: bool = False,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_LOAD_END)
         self._request = request
@@ -141,18 +145,28 @@ class KVTierLoadEndEvent(BaseEvent):
         self._dp_id = dp_id
         self._cluster_type = cluster_type
         self._start_time = float(start_time)
+        self._background = bool(background)
 
     def handle_event(
         self,
         scheduler: "BaseGlobalScheduler",
         metrics_store: "MetricsStore",
     ) -> List[BaseEvent]:
-        from frontier.events.replica_schedule_event import ReplicaScheduleEvent
-
         # Accrue the load window on the request (feeds TTFT_KV_TIER_LOAD). Use
         # the wall-clock interval so GC queueing wait is folded in (note #3).
         duration = max(0.0, self.time - self._start_time)
         self._request.on_kv_tier_load_complete(self.time, duration)
+
+        # Phase 5 async load (background=True): the request was already admitted
+        # to running; the load finishes in the background. Record the ready
+        # timestamp so GlobalBatchEndEvent can gate decode progress, then return
+        # no events (no _complete_tier_load, no ReplicaScheduleEvent).
+        if self._background:
+            if not self._request.is_prefill_complete:
+                self._request._tier_load_ready_at = self.time
+            return []
+
+        from frontier.events.replica_schedule_event import ReplicaScheduleEvent
 
         cluster_scheduler = scheduler.get_cluster_scheduler(self._cluster_type)
         replica_scheduler = cluster_scheduler.get_dp_replica_scheduler(
@@ -202,6 +216,7 @@ class KVTierStoreStartEvent(BaseEvent):
         dp_id: int,
         cluster_type: ClusterType = ClusterType.MONOLITHIC,
         ssd_tier=None,
+        deferred: bool = False,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_STORE_START)
         self._store_latency_sec = float(store_latency_sec)
@@ -211,6 +226,7 @@ class KVTierStoreStartEvent(BaseEvent):
         self._dp_id = dp_id
         self._cluster_type = cluster_type
         self._ssd_tier = ssd_tier
+        self._deferred = bool(deferred)
 
     def handle_event(
         self,
@@ -233,6 +249,7 @@ class KVTierStoreStartEvent(BaseEvent):
                 self._dp_id,
                 self._cluster_type,
                 start_time=self.time,
+                deferred=self._deferred,
             )
 
         # Phase 3 GC: ask the SSD whether this IO queues behind a GC pass.
@@ -274,6 +291,7 @@ class KVTierStoreEndEvent(BaseEvent):
         dp_id: int,
         cluster_type: ClusterType = ClusterType.MONOLITHIC,
         start_time: float = 0.0,
+        deferred: bool = False,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_STORE_END)
         self._store_latency_sec = float(store_latency_sec)
@@ -283,17 +301,25 @@ class KVTierStoreEndEvent(BaseEvent):
         self._dp_id = dp_id
         self._cluster_type = cluster_type
         self._start_time = float(start_time)
+        self._deferred = bool(deferred)
 
     def handle_event(
         self,
         scheduler: "BaseGlobalScheduler",
         metrics_store: "MetricsStore",
     ) -> List[BaseEvent]:
-        from frontier.events.replica_schedule_event import ReplicaScheduleEvent
-
         duration = max(0.0, self.time - self._start_time)
         for req in self._requests:
             req.on_kv_tier_store_complete(self.time, duration)
+
+        # Phase 5: deferred store records metrics only (no ReplicaScheduleEvent).
+        # The next-batch schedule was NOT blocked by this store; the caller
+        # (GlobalBatchEndEvent) already emitted the ReplicaScheduleEvent
+        # alongside the store Start.
+        if self._deferred:
+            return []
+
+        from frontier.events.replica_schedule_event import ReplicaScheduleEvent
 
         # Emit the deferred next-batch schedule event.
         return [

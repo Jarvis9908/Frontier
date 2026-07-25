@@ -87,18 +87,16 @@ class DegradedBandwidthPolicy(GcServicePolicy):
         self._r = float(degraded_bandwidth_ratio)
 
     def on_io_arrive_during_gc(self) -> bool:
-        raise NotImplementedError(
-            "DegradedBandwidthPolicy is a phase-5 stub; "
-            "use gc_service_policy_type='full_block' for phase 3. "
-            "(r=0 is equivalent to full_block.)"
-        )
+        # Phase 5: degraded-bandwidth IOs are NOT queued — they are served at
+        # reduced effective bandwidth during a GC pass (r < 1). Full-block
+        # (r=0) IOs are queued.
+        return False
 
     def io_effective_latency(self, bw_latency_sec: float) -> float:
-        raise NotImplementedError(
-            "DegradedBandwidthPolicy is a phase-5 stub; "
-            "use gc_service_policy_type='full_block' for phase 3. "
-            "(r=0 is equivalent to full_block.)"
-        )
+        # Phase 5: degraded-bandwidth latency = bw_latency / r, where r is the
+        # effective-to-nominal bandwidth ratio (0 < r <= 1). Guard against
+        # divide-by-zero with a small epsilon floor.
+        return float(bw_latency_sec) / max(self._r, 1e-10)
 
 
 def _make_gc_policy(

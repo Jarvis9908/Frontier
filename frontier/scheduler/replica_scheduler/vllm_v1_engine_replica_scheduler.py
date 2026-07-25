@@ -118,6 +118,11 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         # zero-latency (non-deferred) admit on retry. Prevents re-deferring a
         # request that already paid its load latency.
         self._tier_load_admitted: set[int] = set()
+        # Phase 5 async load: requests admitted with a background SSD->GPU load
+        # in flight (KVTierLoadStartEvent emitted with background=True). The
+        # request is already in _running_requests; these are tracked so the
+        # admission loop can skip the defer path on re-encounter.
+        self._async_load_requests: set[int] = set()
         # Phase 2 deferred events emitted by _schedule_waiting_requests that
         # must be returned to the DES heap. ``on_schedule`` returns List[Batch];
         # these events are drained by ReplicaScheduleEvent.handle_event via
@@ -295,6 +300,15 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 blocks_per_chunk=int(getattr(mts_cfg, "blocks_per_chunk", 1)),
                 enable_gc=bool(getattr(mts_cfg, "enable_gc", False)),
                 tier_latency=tier_latency,
+                enable_store_deferred=bool(
+                    getattr(mts_cfg, "enable_store_deferred", False)
+                ),
+                enable_prefetch=bool(
+                    getattr(mts_cfg, "enable_prefetch", False)
+                ),
+                enable_async_load=bool(
+                    getattr(mts_cfg, "enable_async_load", False)
+                ),
             )
 
     def _create_batch(self, requests: List[Request], num_tokens: List[int]) -> Batch:
@@ -1333,16 +1347,19 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 host_link_gbps = float(
                     getattr(device_config, "host_link_bandwidth_gbps", 0.0)
                 )
+        disk_io_parallelism = int(getattr(mts_cfg, "disk_io_parallelism", 1)) if mts_cfg is not None else 1
         if mts_cfg is None:
             return TierLatencyCalculator.from_configs(
                 host_link_bandwidth_gbps=host_link_gbps,
                 mts_cfg=type("_BlankCfg", (), {})(),
                 ssd_active=False,
+                disk_io_parallelism=disk_io_parallelism,
             )
         return TierLatencyCalculator.from_configs(
             host_link_bandwidth_gbps=host_link_gbps,
             mts_cfg=mts_cfg,
             ssd_active=ssd_active,
+            disk_io_parallelism=disk_io_parallelism,
         )
 
     # ------------------------------------------------------------------
@@ -3406,54 +3423,58 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 # Cannot allocate - stop scheduling new requests
                 break
 
-            # --- Phase 2 multi-tier KV transport: below-hit admit-defer (P2.2) ---
+            # --- Phase 2/5 multi-tier KV transport: below-hit load (P2.2 / async) ---
             # A below-hit request (prefix on SSD, not HBM) must pay an SSD->GPU
-            # load latency BEFORE it can join running. When the load latency is
-            # positive, defer the request: emit a KVTierLoadStartEvent (its End
-            # will re-admit via _complete_tier_load + ReplicaScheduleEvent) and
-            # skip the allocate/running-append. Gate MONOLITHIC only: PDD-PREFILL
-            # (:4055) and DECODE_ATTN (:4216) paths must not trigger below_hit
-            # load (J2 first version). A request already in _tier_load_admitted
-            # already paid its load latency and traverses the original path.
-            if (
+            # load latency BEFORE it can join running. Two modes:
+            # - Sync (default): defer — emit KVTierLoadStartEvent, hold in
+            #   _pending_tier_load_requests until End fires _complete_tier_load.
+            # - Async (phase 5): admit immediately to running, emit a background
+            #   KVTierLoadStartEvent. The load finishes in the background and
+            #   sets _tier_load_ready_at; GlobalBatchEndEvent gates progress.
+            # Gate MONOLITHIC only (J2 first version).
+            load_latency = 0.0
+            load_hashes = []
+            is_below_hit_load = (
                 self._cluster_type == ClusterType.MONOLITHIC
                 and request.id not in self._tier_load_admitted
                 and request.id not in self._pending_tier_load_requests
                 and self._kv_cache_manager is not None
-            ):
+            )
+            if is_below_hit_load:
                 load_latency, _load_bytes, load_hashes = (
                     self._kv_cache_manager.plan_load_for_admission(request)
                 )
                 if load_latency > 0.0:
-                    from frontier.events.kv_tier_transfer_events import (
-                        KVTierLoadStartEvent,
+                    async_load = getattr(
+                        self._kv_cache_manager, "_enable_async_load", False
                     )
-
-                    # Defer: extract from the waiting queue (not running), emit
-                    # the load Start. The request is held in
-                    # _pending_tier_load_requests until KVTierLoadEndEvent fires
-                    # _complete_tier_load, which re-enqueues it for a zero-
-                    # latency re-admit.
-                    waiting_queue.popleft()
-                    if request in self._request_queue:
-                        self._request_queue.remove(request)
-                    request.on_leave_waiting_queue(
-                        self._current_schedule_time, self._cluster_type
-                    )
-                    self._pending_tier_load_requests.add(request.id)
-                    self._pending_emitted_events.append(
-                        KVTierLoadStartEvent(
-                            self._current_schedule_time,
-                            request,
-                            load_latency,
-                            load_hashes,
-                            self._replica_id,
-                            self._dp_id,
-                            ClusterType.MONOLITHIC,
-                            ssd_tier=self._kv_cache_manager.ssd_tier,
+                    if not async_load:
+                        from frontier.events.kv_tier_transfer_events import (
+                            KVTierLoadStartEvent,
                         )
-                    )
-                    continue
+
+                        # Sync defer: extract from waiting, emit load Start.
+                        waiting_queue.popleft()
+                        if request in self._request_queue:
+                            self._request_queue.remove(request)
+                        request.on_leave_waiting_queue(
+                            self._current_schedule_time, self._cluster_type
+                        )
+                        self._pending_tier_load_requests.add(request.id)
+                        self._pending_emitted_events.append(
+                            KVTierLoadStartEvent(
+                                self._current_schedule_time,
+                                request,
+                                load_latency,
+                                load_hashes,
+                                self._replica_id,
+                                self._dp_id,
+                                ClusterType.MONOLITHIC,
+                                ssd_tier=self._kv_cache_manager.ssd_tier,
+                            )
+                        )
+                        continue
+                    # Async: do NOT defer. Fall through to normal admit.
 
             # Remove from waiting queues and allocate
             waiting_queue.popleft()
@@ -3485,6 +3506,28 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
 
             # Clear preempted flag if set
             request._preempted = False
+
+            # Phase 5 async load: if below-hit load was deferred to background,
+            # emit the background KVTierLoadStartEvent now (request already in
+            # running). The End event will set _tier_load_ready_at for gating.
+            if load_latency > 0.0:
+                from frontier.events.kv_tier_transfer_events import (
+                    KVTierLoadStartEvent,
+                )
+                self._async_load_requests.add(request.id)
+                self._pending_emitted_events.append(
+                    KVTierLoadStartEvent(
+                        self._current_schedule_time,
+                        request,
+                        load_latency,
+                        load_hashes,
+                        self._replica_id,
+                        self._dp_id,
+                        ClusterType.MONOLITHIC,
+                        ssd_tier=self._kv_cache_manager.ssd_tier,
+                        background=True,
+                    )
+                )
 
             # Phase 2 multi-tier: this request successfully admitted to running.
             # Clear the load-already-paid flag so a future re-admit (preempt/
