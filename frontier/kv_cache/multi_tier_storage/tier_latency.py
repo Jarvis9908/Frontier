@@ -121,6 +121,41 @@ class TierLatencyCalculator:
         waves = math.ceil(_nc / max(1, self._disk_io_parallelism))
         return waves * per_chunk
 
+    # ------------------------------------------------------------------
+    # Phase 5 layerwise overlap (F1-c)
+    # ------------------------------------------------------------------
+    def layerwise_effective_load_latency(
+        self,
+        size_bytes: int,
+        num_layers: int,
+        per_layer_compute_sec: float,
+    ) -> float:
+        """Analytical pipeline overlap: reduce effective load latency via
+        per-layer load/compute interleaving (F1-c).
+
+        The pipeline formula:
+          per_layer_load = total_load / num_layers
+          effective = max(per_layer_load,
+                          total_load - (L-1) * min(per_layer_load, per_layer_compute))
+
+        Clamped to ``load_latency(size_bytes)`` (never worse than no-overlap).
+
+        When ``per_layer_compute_sec <= 0`` or ``num_layers <= 1``, returns the
+        raw ``load_latency`` (no benefit).
+        """
+        if per_layer_compute_sec <= 0.0 or num_layers <= 1:
+            return self.load_latency(size_bytes)
+        total_load = self.load_latency(size_bytes)
+        if total_load <= 0.0:
+            return 0.0
+        # Per-layer load: total / num_layers. Float division is safe here
+        # because load_latency is linear in size for the basic bandwidth
+        # path; disk_io_parallelism effects are captured in total_load.
+        per_layer_load = total_load / float(num_layers)
+        overlapped_savings = (num_layers - 1) * min(per_layer_load, per_layer_compute_sec)
+        effective = max(per_layer_load, total_load - overlapped_savings)
+        return min(effective, total_load)
+
     @classmethod
     def from_configs(
         cls,

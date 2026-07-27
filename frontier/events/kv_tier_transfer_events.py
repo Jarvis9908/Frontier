@@ -108,6 +108,23 @@ class KVTierLoadStartEvent(BaseEvent):
     def get_target_cluster(self) -> ClusterType:
         return self._cluster_type
 
+    def to_chrome_trace(self) -> dict:
+        """Chrome trace 'B' (begin) event for KV load span."""
+        return {
+            "name": f"KV_Load_req{self._request.id}",
+            "ph": "B",
+            "ts": self.time * 1e6,
+            "pid": 3,
+            "tid": self._request.id,
+            "cat": "kv_load",
+            "args": {
+                "request_id": self._request.id,
+                "num_hashes": len(self._load_hashes),
+                "bw_latency_us": round(self._load_latency_sec * 1e6, 3),
+                "background": getattr(self, "_background", False),
+            },
+        }
+
 
 class KVTierLoadEndEvent(BaseEvent):
     """Emitted when a below-hit request's SSD->GPU load completes.
@@ -187,6 +204,23 @@ class KVTierLoadEndEvent(BaseEvent):
 
     def get_target_cluster(self) -> ClusterType:
         return self._cluster_type
+
+    def to_chrome_trace(self) -> dict:
+        """Chrome trace 'E' (end) event for KV load span."""
+        duration_us = round(max(0.0, self.time - self._start_time) * 1e6, 3)
+        return {
+            "name": f"KV_Load_req{self._request.id}",
+            "ph": "E",
+            "ts": self.time * 1e6,
+            "pid": 3,
+            "tid": self._request.id,
+            "cat": "kv_load",
+            "args": {
+                "request_id": self._request.id,
+                "duration_us": duration_us,
+                "background": getattr(self, "_background", False),
+            },
+        }
 
 
 class KVTierStoreStartEvent(BaseEvent):
@@ -268,6 +302,23 @@ class KVTierStoreStartEvent(BaseEvent):
     def get_target_cluster(self) -> ClusterType:
         return self._cluster_type
 
+    def to_chrome_trace(self) -> dict:
+        """Chrome trace 'B' (begin) event for KV store span."""
+        return {
+            "name": "KV_Store",
+            "ph": "B",
+            "ts": self.time * 1e6,
+            "pid": 2,
+            "tid": self._replica_id,
+            "cat": "kv_store",
+            "args": {
+                "request_ids": [r.id for r in self._requests],
+                "total_bytes": self._total_bytes,
+                "bw_latency_us": round(self._store_latency_sec * 1e6, 3),
+                "deferred": getattr(self, "_deferred", False),
+            },
+        }
+
 
 class KVTierStoreEndEvent(BaseEvent):
     """Emitted when a batch's GPU->SSD store completes.
@@ -330,3 +381,21 @@ class KVTierStoreEndEvent(BaseEvent):
 
     def get_target_cluster(self) -> ClusterType:
         return self._cluster_type
+
+    def to_chrome_trace(self) -> dict:
+        """Chrome trace 'E' (end) event for KV store span."""
+        duration_us = round(max(0.0, self.time - self._start_time) * 1e6, 3)
+        return {
+            "name": "KV_Store",
+            "ph": "E",
+            "ts": self.time * 1e6,
+            "pid": 2,
+            "tid": self._replica_id,
+            "cat": "kv_store",
+            "args": {
+                "request_ids": [r.id for r in self._requests],
+                "total_bytes": self._total_bytes,
+                "duration_us": duration_us,
+                "deferred": getattr(self, "_deferred", False),
+            },
+        }

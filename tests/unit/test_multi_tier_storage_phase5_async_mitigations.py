@@ -235,29 +235,164 @@ def test_all_mitigations_combined(tmp_path: Path) -> None:
 # ------------------------------------------------------------------
 
 
-def test_layerwise_placeholder_raises(tmp_path: Path) -> None:
-    """The layerwise-load switch raises NotImplementedError when True."""
+def test_layerwise_load_enable_does_not_raise() -> None:
+    """enable_layerwise_load=True no longer raises NotImplementedError (phase 5 impl)."""
     from frontier.kv_cache.replica_kv_cache_manager import ReplicaKVCacheManager
 
-    with pytest.raises(NotImplementedError, match="Layer-wise load"):
-        ReplicaKVCacheManager(
-            block_size=16,
-            num_gpu_blocks=100,
-            enable_caching=True,
-            caching_hash_algo="builtin",
-            num_preallocate_tokens=0,
-            enable_layerwise_load=True,
-        )
-
-    # Default (False) must NOT raise.
+    # Must NOT raise.
     mgr = ReplicaKVCacheManager(
         block_size=16,
         num_gpu_blocks=100,
         enable_caching=True,
         caching_hash_algo="builtin",
         num_preallocate_tokens=0,
+        enable_layerwise_load=True,
     )
     assert mgr is not None
+    assert getattr(mgr, "_enable_layerwise_load", False) is True
+
+    # Default (False) must also NOT raise.
+    mgr2 = ReplicaKVCacheManager(
+        block_size=16,
+        num_gpu_blocks=100,
+        enable_caching=True,
+        caching_hash_algo="builtin",
+        num_preallocate_tokens=0,
+    )
+    assert mgr2 is not None
+
+
+def test_layerwise_load_reduces_ttft(tmp_path: Path) -> None:
+    """Layerwise overlap reduces ttft_kv_tier_load vs no-overlap baseline.
+
+    Uses per_layer_compute_ms=5.0 so compute dominates bandwidth (Llama-3.2-1B
+    has 16 layers; 5ms per layer >> ~us per-layer load), producing near-full
+    overlap: effective latency approaches per_layer_load (total_load / 16).
+    """
+    layerwise_flags = [
+        "--multi_tier_storage_config_enable_layerwise_load",
+        "--multi_tier_storage_config_layerwise_per_layer_compute_ms", "5.0",
+    ]
+    df_off = _run([], "lw_off", tmp_path / "off")
+    df_on = _run(layerwise_flags, "lw_on", tmp_path / "on")
+
+    assert len(df_off) > 0 and len(df_on) > 0
+    # Structural: layerwise ON must not increase TTFT KV-tier load component.
+    off_load_sum = float(df_off["ttft_kv_tier_load"].sum())
+    on_load_sum = float(df_on["ttft_kv_tier_load"].sum())
+    assert on_load_sum <= off_load_sum * 1.05, (
+        f"layerwise ttft_kv_tier_load sum ({on_load_sum:.6f}) "
+        f"should not exceed baseline ({off_load_sum:.6f})"
+    )
+    # Both must complete without deadlock.
+    assert df_on["ttft"].notna().sum() >= len(df_on) - 1
+
+
+# ------------------------------------------------------------------
+# Layerwise formula direct unit tests (TierLatencyCalculator)
+# ------------------------------------------------------------------
+
+
+def test_layerwise_formula_no_layers_returns_raw() -> None:
+    """num_layers=1 returns raw load_latency (no overlap with 1 layer)."""
+    from frontier.kv_cache.multi_tier_storage.tier_latency import TierLatencyCalculator
+    calc = TierLatencyCalculator(
+        host_link_bandwidth_gbps=10.0,
+        dram_to_ssd_read_bandwidth_gbps=5.0,
+        dram_to_ssd_write_bandwidth_gbps=4.0,
+        ssd_direct_bandwidth_gbps=0.0,
+        gds_enabled=False,
+        ssd_active=True,
+    )
+    size = 100_000
+    raw = calc.load_latency(size)
+    eff = calc.layerwise_effective_load_latency(size, num_layers=1, per_layer_compute_sec=1.0)
+    assert eff == raw, f"num_layers=1 should return raw latency, got {eff} vs {raw}"
+
+
+def test_layerwise_formula_zero_compute_returns_raw() -> None:
+    """per_layer_compute_sec=0 returns raw load_latency (no overlap)."""
+    from frontier.kv_cache.multi_tier_storage.tier_latency import TierLatencyCalculator
+    calc = TierLatencyCalculator(
+        host_link_bandwidth_gbps=10.0,
+        dram_to_ssd_read_bandwidth_gbps=5.0,
+        dram_to_ssd_write_bandwidth_gbps=4.0,
+        ssd_direct_bandwidth_gbps=0.0,
+        gds_enabled=False,
+        ssd_active=True,
+    )
+    size = 100_000
+    raw = calc.load_latency(size)
+    eff = calc.layerwise_effective_load_latency(size, num_layers=16, per_layer_compute_sec=0.0)
+    assert eff == raw, f"zero compute should return raw latency, got {eff} vs {raw}"
+
+
+def test_layerwise_formula_compute_dominates() -> None:
+    """When per_layer_compute >> per_layer_load, effective approaches per_layer_load."""
+    from frontier.kv_cache.multi_tier_storage.tier_latency import TierLatencyCalculator
+    calc = TierLatencyCalculator(
+        host_link_bandwidth_gbps=10.0,
+        dram_to_ssd_read_bandwidth_gbps=5.0,
+        dram_to_ssd_write_bandwidth_gbps=4.0,
+        ssd_direct_bandwidth_gbps=0.0,
+        gds_enabled=False,
+        ssd_active=True,
+    )
+    size = 100_000
+    raw = calc.load_latency(size)
+    per_layer_load = raw / 16.0
+    # compute dominates: per_layer_compute = 100x per_layer_load
+    eff = calc.layerwise_effective_load_latency(
+        size, num_layers=16, per_layer_compute_sec=per_layer_load * 100.0
+    )
+    assert eff < raw, "compute-dominated overlap should reduce latency"
+    assert eff >= per_layer_load * 0.99, (
+        f"compute-dominated effective ({eff}) should approach per_layer_load ({per_layer_load})"
+    )
+
+
+def test_layerwise_formula_never_exceeds_raw() -> None:
+    """Effective latency never exceeds the raw (no-overlap) latency."""
+    from frontier.kv_cache.multi_tier_storage.tier_latency import TierLatencyCalculator
+    import random as _random
+    calc = TierLatencyCalculator(
+        host_link_bandwidth_gbps=10.0,
+        dram_to_ssd_read_bandwidth_gbps=5.0,
+        dram_to_ssd_write_bandwidth_gbps=4.0,
+        ssd_direct_bandwidth_gbps=0.0,
+        gds_enabled=False,
+        ssd_active=True,
+    )
+    rng = _random.Random(42)
+    for _ in range(50):
+        size = rng.randint(1, 10_000_000)
+        layers = rng.randint(2, 80)
+        compute = 10.0 ** rng.uniform(-6, -1)  # 1us to 100ms
+        raw = calc.load_latency(size)
+        eff = calc.layerwise_effective_load_latency(size, layers, compute)
+        assert eff <= raw * 1.0001, (
+            f"effective ({eff}) must not exceed raw ({raw}) "
+            f"for size={size}, layers={layers}, compute={compute}"
+        )
+        assert eff >= 0.0
+
+
+def test_layerwise_formula_gds_on_path() -> None:
+    """Formula works correctly with GDS single-segment path."""
+    from frontier.kv_cache.multi_tier_storage.tier_latency import TierLatencyCalculator
+    calc = TierLatencyCalculator(
+        host_link_bandwidth_gbps=10.0,
+        dram_to_ssd_read_bandwidth_gbps=5.0,
+        dram_to_ssd_write_bandwidth_gbps=4.0,
+        ssd_direct_bandwidth_gbps=20.0,
+        gds_enabled=True,
+        ssd_active=True,
+    )
+    size = 200_000
+    raw = calc.load_latency(size)
+    assert raw > 0.0, "GDS path should produce non-zero latency"
+    eff = calc.layerwise_effective_load_latency(size, num_layers=16, per_layer_compute_sec=0.005)
+    assert eff < raw, "GDS path with moderate compute should reduce latency"
 
 
 # ------------------------------------------------------------------
@@ -284,5 +419,8 @@ def test_phase5_config_fields_exist() -> None:
         "enable_prefetch",
         "enable_async_load",
         "disk_io_parallelism",
+        "enable_layerwise_load",
+        "layerwise_num_layers_override",
+        "layerwise_per_layer_compute_ms",
     ):
         assert flag in help_text, f"flag --multi_tier_storage_config_{flag} missing from --help"

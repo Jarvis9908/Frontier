@@ -309,6 +309,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 enable_async_load=bool(
                     getattr(mts_cfg, "enable_async_load", False)
                 ),
+                enable_layerwise_load=bool(
+                    getattr(mts_cfg, "enable_layerwise_load", False)
+                ),
             )
 
     def _create_batch(self, requests: List[Request], num_tokens: List[int]) -> Batch:
@@ -3441,8 +3444,30 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 and self._kv_cache_manager is not None
             )
             if is_below_hit_load:
+                # Phase 5 layerwise overlap (F1-c): compute per-layer parameters
+                # for the analytical pipeline formula.
+                _layerwise_compute_sec = 0.0
+                _layerwise_num_layers = 0
+                _lw_cfg = getattr(self._config, "multi_tier_storage_config", None)
+                if _lw_cfg is not None and bool(getattr(_lw_cfg, "enable_layerwise_load", False)):
+                    _lw_per_layer_ms = float(getattr(_lw_cfg, "layerwise_per_layer_compute_ms", 0.0))
+                    if _lw_per_layer_ms > 0.0:
+                        _layerwise_compute_sec = _lw_per_layer_ms / 1000.0
+                        _lw_override = int(getattr(_lw_cfg, "layerwise_num_layers_override", 0))
+                        if _lw_override > 0:
+                            _layerwise_num_layers = _lw_override
+                        else:
+                            model_cfg = self._replica_config.model_config
+                            pp = int(getattr(self._replica_config, "num_pipeline_stages", 1))
+                            _layerwise_num_layers = max(
+                                1, int(getattr(model_cfg, "num_layers", 1)) // pp
+                            )
                 load_latency, _load_bytes, load_hashes = (
-                    self._kv_cache_manager.plan_load_for_admission(request)
+                    self._kv_cache_manager.plan_load_for_admission(
+                        request,
+                        per_layer_compute_sec=_layerwise_compute_sec,
+                        layerwise_num_layers=_layerwise_num_layers,
+                    )
                 )
                 if load_latency > 0.0:
                     async_load = getattr(
@@ -3497,7 +3522,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 num_new_tokens,
                 new_computed_blocks=computed_blocks,
             )
-            if prefix_cached_tokens > 0:
+            if prefix_cached_tokens > 0 and not request.scheduled:
                 request.on_cache_hit(prefix_cached_tokens)
             self._advance_scheduler_num_computed_tokens(request, num_new_tokens)
 

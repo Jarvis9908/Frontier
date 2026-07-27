@@ -200,8 +200,30 @@ class MultiTierStorageConfig:
     )
     enable_layerwise_load: bool = field(
         default=False,
-        metadata={"help": "Layer-wise load/compute overlap (LMCache retrieve_layer, F1-c). Requires "
-                          "per-layer KV separation (not present). Phase 5 optional. Phase 0: placeholder."},
+        metadata={"help": "Layer-wise load/compute overlap (LMCache retrieve_layer, F1-c). "
+                          "Reduces effective KV load latency via analytical pipeline model. "
+                          "Set layerwise_per_layer_compute_ms > 0 to enable the benefit. "
+                          "Phase 5 optional."},
+    )
+    layerwise_num_layers_override: int = field(
+        default=0,
+        metadata={"help": "Override layer count for the layerwise overlap formula (F1-c). "
+                          "0 = use model_config.num_layers // num_pipeline_stages "
+                          "(per-stage layer count, NOT total model layers). "
+                          "Set to a positive value for sensitivity experiments or "
+                          "to model full-model overlap. "
+                          "Phase 5 optional."},
+    )
+    layerwise_per_layer_compute_ms: float = field(
+        default=0.0,
+        metadata={"help": "Per-layer compute time in ms for the layerwise overlap pipeline "
+                          "(F1-c). Set to the model's single-layer prefill compute latency "
+                          "(e.g., total_prefill_ms / num_layers). Typical values: 1-10 ms "
+                          "per layer for small models with dummy predictor. "
+                          "0 = no overlap benefit (falls back to raw bandwidth latency). "
+                          "Sweep this parameter for sensitivity analysis against the "
+                          "execution-time predictor's stage duration. "
+                          "Phase 5 optional."},
     )
     disk_io_parallelism: int = field(
         default=1,
@@ -238,6 +260,8 @@ class MultiTierStorageConfig:
             raise ValueError(
                 f"MultiTierStorageConfig.disk_io_parallelism must be >= 1, got {self.disk_io_parallelism}"
             )
+        _require_non_negative(self.layerwise_num_layers_override, "layerwise_num_layers_override")
+        _require_non_negative(self.layerwise_per_layer_compute_ms, "layerwise_per_layer_compute_ms")
         # Topology <-> capacity consistency (enforceable in phase 0, deterministic)
         if self.topology == MultiTierTopology.HBM_SSD and self.dram_capacity_gb > 0:
             raise ValueError(

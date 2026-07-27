@@ -65,12 +65,6 @@ class ReplicaKVCacheManager(KVCacheManager):
         enable_async_load: bool = False,
         enable_layerwise_load: bool = False,
     ) -> None:
-        if enable_layerwise_load:
-            raise NotImplementedError(
-                "Layer-wise load/compute overlap requires per-layer KV "
-                "separation in the block pool, replica-stage scheduler, and "
-                "transport-event pipeline. This is a phase-5 placeholder."
-            )
         super().__init__(
             block_size=block_size,
             num_gpu_blocks=num_gpu_blocks,
@@ -91,6 +85,8 @@ class ReplicaKVCacheManager(KVCacheManager):
         self._prefetch_max_size: int = 0  # lazily initialised after SSD tier
         # Phase 5 mitigation: async (background) KV tier load.
         self._enable_async_load = bool(enable_async_load)
+        # Phase 5 layerwise overlap (F1-c): analytical pipeline model.
+        self._enable_layerwise_load = bool(enable_layerwise_load)
         if self._enable_gc and self._ssd_tier is None:
             raise ValueError(
                 "ReplicaKVCacheManager: enable_gc=True requires an SSD tier "
@@ -311,7 +307,9 @@ class ReplicaKVCacheManager(KVCacheManager):
         return self._tier_latency
 
     def plan_load_for_admission(
-        self, request: Request
+        self, request: Request,
+        per_layer_compute_sec: float = 0.0,
+        layerwise_num_layers: int = 0,
     ) -> "tuple[float, int, list[int]]":
         """Plan the SSD->GPU load for a below-hit admit-defer (P2.2).
 
@@ -326,6 +324,11 @@ class ReplicaKVCacheManager(KVCacheManager):
         excluded from ``total_bytes`` (their load is cache-hit, zero latency)
         but are still returned in ``hashes`` so the downstream admit knows the
         full carried-block set.
+
+        Phase 5 layerwise (F1-c): when ``_enable_layerwise_load`` is True and
+        both ``per_layer_compute_sec > 0`` and ``layerwise_num_layers > 1``,
+        the effective load latency is computed via the analytical pipeline
+        overlap formula instead of the raw bandwidth latency.
         """
         hashes = list(self._pending_below_hit.get(request.id, []))
         if not hashes or self._ssd_tier is None:
@@ -341,7 +344,12 @@ class ReplicaKVCacheManager(KVCacheManager):
             uncached_hashes = hashes
             num_uncached = len(hashes)
         total_bytes = num_uncached * int(bytes_per_block)
-        latency = self._tier_latency.load_latency(total_bytes)
+        if self._enable_layerwise_load and per_layer_compute_sec > 0.0 and layerwise_num_layers > 1:
+            latency = self._tier_latency.layerwise_effective_load_latency(
+                total_bytes, layerwise_num_layers, per_layer_compute_sec,
+            )
+        else:
+            latency = self._tier_latency.load_latency(total_bytes)
         return latency, total_bytes, hashes
 
     def on_load_complete(self, request: Request, load_hashes: list[int]) -> None:

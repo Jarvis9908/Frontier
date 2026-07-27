@@ -94,6 +94,23 @@ class GCStartEvent(BaseEvent):
     def get_target_cluster(self) -> ClusterType:
         return self._cluster_type
 
+    def to_chrome_trace(self) -> dict:
+        """Chrome trace 'B' (begin) event marking GC window open."""
+        return {
+            "name": "SSD_GC",
+            "ph": "B",
+            "ts": self.time * 1e6,
+            "pid": 1,
+            "tid": 0,
+            "cat": "gc",
+            "args": {
+                "stall_ms": round((self._gc_end_time - self.time) * 1000, 3),
+                "gc_free_at_ms": round(self._gc_end_time * 1000, 3),
+                "io_queue_depth": self._ssd_tier.io_queue_depth,
+                "write_counter": self._ssd_tier.gc_write_counter,
+            },
+        }
+
 
 class GCEndEvent(BaseEvent):
     """Release a GC pass: flip idle, drain the IO queue FIFO, probe chained fire.
@@ -147,3 +164,17 @@ class GCEndEvent(BaseEvent):
 
     def get_target_cluster(self) -> ClusterType:
         return self._cluster_type
+
+    def to_chrome_trace(self) -> dict:
+        """Chrome trace 'E' (end) event marking GC window close."""
+        return {
+            "name": "SSD_GC",
+            "ph": "E",
+            "ts": self.time * 1e6,
+            "pid": 1,
+            "tid": 0,
+            "cat": "gc",
+            "args": {
+                "write_counter": self._ssd_tier.gc_write_counter,
+            },
+        }

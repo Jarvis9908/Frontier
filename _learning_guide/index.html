@@ -1,0 +1,837 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Frontier · 互动实验室</title>
+<style>
+  :root {
+    --bg: #f8f9fb;
+    --surface: #ffffff;
+    --surface2: #f1f4f9;
+    --border: #e2e8f0;
+    --border2: #cbd5e1;
+    --primary: #2563eb;
+    --primary-l: #3b82f6;
+    --primary-bg: #eff6ff;
+    --green: #059669;
+    --green-bg: #ecfdf5;
+    --amber: #d97706;
+    --amber-bg: #fffbeb;
+    --red: #dc2626;
+    --red-bg: #fef2f2;
+    --purple: #7c3aed;
+    --purple-bg: #f5f3ff;
+    --text: #0f172a;
+    --text2: #475569;
+    --text3: #94a3b8;
+    --shadow-sm: 0 1px 3px rgba(0,0,0,.04), 0 1px 2px rgba(0,0,0,.06);
+    --shadow: 0 4px 24px rgba(0,0,0,.06);
+    --shadow-lg: 0 12px 48px rgba(0,0,0,.08);
+    --radius: 14px;
+    --radius-sm: 10px;
+    --radius-lg: 20px;
+  }
+
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html { scroll-behavior:smooth; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ═══ Top Nav ═══ */
+  .topbar {
+    position: sticky; top: 0; z-index: 100;
+    background: rgba(255,255,255,.82); backdrop-filter: blur(20px);
+    border-bottom: 1px solid var(--border); padding: 0 24px;
+    display: flex; align-items: center; gap: 16px; height: 56px;
+  }
+  .topbar .logo { font-weight: 800; font-size: 1.1rem; letter-spacing: -0.3px; color: var(--text); }
+  .topbar .logo span { color: var(--primary); }
+  .topbar nav { display: flex; gap: 4px; margin-left: 24px; overflow-x: auto; }
+  .topbar nav::-webkit-scrollbar { display: none; }
+  .topbar nav a {
+    text-decoration: none; padding: 6px 14px; border-radius: 8px;
+    font-size: .88rem; font-weight: 500; color: var(--text2); transition: .2s; white-space: nowrap;
+  }
+  .topbar nav a:hover { background: var(--surface2); color: var(--text); }
+  .topbar nav a.active { background: var(--primary-bg); color: var(--primary); font-weight: 600; }
+
+  /* ═══ Hero ═══ */
+  .hero {
+    padding: 80px 24px 60px; text-align: center;
+    background: linear-gradient(180deg, #f0f5ff 0%, var(--bg) 100%);
+  }
+  .hero .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 6px 16px;
+    border-radius: 100px; background: var(--surface); border: 1px solid var(--border);
+    font-size: .85rem; color: var(--text2); margin-bottom: 20px; box-shadow: var(--shadow-sm);
+  }
+  .hero h1 { font-size: 3rem; font-weight: 800; letter-spacing: -0.8px; line-height: 1.15; margin-bottom: 16px; }
+  .hero h1 .hl { background: linear-gradient(135deg, #2563eb 0%, #7c3aed 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; background-clip: text; }
+  .hero p { font-size: 1.2rem; color: var(--text2); max-width: 620px; margin: 0 auto 28px; line-height: 1.6; }
+  .hero .flags { display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; }
+  .hero .flag { display: flex; align-items: center; gap: 8px; padding: 8px 18px; border-radius: 100px; background: var(--surface); border: 1px solid var(--border); font-size: .9rem; color: var(--text2); font-weight: 500; box-shadow: var(--shadow-sm); }
+
+  /* ═══ Main Layout ═══ */
+  .container { max-width: 960px; margin: 0 auto; padding: 0 24px 80px; }
+
+  /* ═══ Section ═══ */
+  .sec { padding: 48px 0; border-bottom: 1px solid var(--border); }
+  .sec:last-child { border-bottom: none; }
+  .sec-title { font-size: 1.7rem; font-weight: 700; letter-spacing: -0.3px; margin-bottom: 6px; display: flex; align-items: center; gap: 10px; }
+  .sec-desc { font-size: 1.05rem; color: var(--text2); margin-bottom: 28px; }
+
+  /* ═══ Card ═══ */
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 24px; box-shadow: var(--shadow-sm); transition: .2s; }
+  .card:hover { box-shadow: var(--shadow); }
+  .card-ttl { font-weight: 700; font-size: 1rem; margin-bottom: 6px; }
+  .card-body { font-size: .95rem; color: var(--text2); line-height: 1.65; }
+
+  /* ═══ Columns ═══ */
+  .cols-2, .cols-3 { display: grid; gap: 18px; }
+  .cols-2 { grid-template-columns: 1fr 1fr; }
+  .cols-3 { grid-template-columns: 1fr 1fr 1fr; }
+  @media (max-width: 800px) { .cols-3 { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 600px) { .cols-2, .cols-3 { grid-template-columns: 1fr; } }
+
+  /* ═══ Color accent bars ═══ */
+  .accent-blue { border-left: 4px solid var(--primary); }
+  .accent-green { border-left: 4px solid var(--green); }
+  .accent-red { border-left: 4px solid var(--red); }
+  .accent-amber { border-left: 4px solid var(--amber); }
+  .accent-purple { border-left: 4px solid var(--purple); }
+
+  /* ═══ Tag / Badge ═══ */
+  .tag {
+    display: inline-flex; align-items: center; padding: 4px 12px;
+    border-radius: 8px; font-size: .82rem; font-weight: 600;
+  }
+  .t-blue { background: var(--primary-bg); color: var(--primary); }
+  .t-green { background: var(--green-bg); color: var(--green); }
+  .t-red { background: var(--red-bg); color: var(--red); }
+  .t-amber { background: var(--amber-bg); color: var(--amber); }
+  .t-purple { background: var(--purple-bg); color: var(--purple); }
+  .t-gray { background: var(--surface2); color: var(--text2); }
+
+  /* ═══ Inline code ═══ */
+  code {
+    background: var(--surface2); padding: 2px 8px; border-radius: 5px;
+    font-family: 'JetBrains Mono', 'Cascadia Code', monospace; font-size: .85em; color: var(--primary);
+    border: 1px solid var(--border);
+  }
+  pre {
+    background: #1e293b; color: #e2e8f0; border-radius: var(--radius-sm);
+    padding: 18px 22px; overflow-x: auto; font-size: .85rem; line-height: 1.55;
+    border: 1px solid #334155;
+  }
+  pre .kw { color: #f87171; } pre .cm { color: #94a3b8; } pre .fn { color: #c4b5fd; } pre .num { color: #67e8f9; }
+
+  /* ═══ Info box ═══ */
+  .info {
+    padding: 16px 20px; border-radius: var(--radius-sm); margin: 16px 0;
+    font-size: .92rem; line-height: 1.6;
+  }
+  .info-blue { background: var(--primary-bg); border: 1px solid #bfdbfe; color: #1e40af; }
+  .info-green { background: var(--green-bg); border: 1px solid #a7f3d0; color: #064e3b; }
+  .info-red { background: var(--red-bg); border: 1px solid #fecaca; color: #7f1d1d; }
+  .info-amber { background: var(--amber-bg); border: 1px solid #fde68a; color: #78350f; }
+  .info b { display: block; margin-bottom: 4px; }
+
+  /* ═══ Buttons ═══ */
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px; padding: 10px 22px;
+    border-radius: 10px; border: none; font-size: .9rem; font-weight: 600;
+    cursor: pointer; transition: .2s; white-space: nowrap;
+  }
+  .btn:active { transform: scale(.97); }
+  .btn-p { background: var(--primary); color: #fff; box-shadow: 0 2px 8px rgba(37,99,235,.25); }
+  .btn-p:hover { background: var(--primary-l); box-shadow: 0 4px 16px rgba(37,99,235,.35); }
+  .btn-g { background: var(--green); color: #fff; }
+  .btn-g:hover { opacity: .9; }
+  .btn-o { background: var(--surface); color: var(--text2); border: 1px solid var(--border2); }
+  .btn-o:hover { background: var(--surface2); color: var(--text); }
+  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+
+  /* ═══ Controls ═══ */
+  .ctrl-row { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin: 8px 0; }
+  .ctrl-row label { font-size: .9rem; font-weight: 500; color: var(--text2); min-width: 80px; }
+  .ctrl-row input[type=range] { flex: 1; min-width: 80px; height: 6px; accent-color: var(--primary); }
+  .ctrl-row .v { font-family: 'JetBrains Mono', monospace; font-size: .9rem; font-weight: 700; color: var(--primary); min-width: 36px; text-align: right; }
+
+  /* ═══ Log ═══ */
+  .log {
+    background: #1e293b; color: #e2e8f0; border-radius: var(--radius-sm);
+    padding: 16px 20px; max-height: 200px; overflow-y: auto;
+    font-family: 'JetBrains Mono', monospace; font-size: .82rem; line-height: 1.7;
+    border: 1px solid #334155; margin: 10px 0;
+  }
+  .log::-webkit-scrollbar { width: 4px; }
+  .log::-webkit-scrollbar-thumb { background: #475569; border-radius: 2px; }
+  .log .tm { color: #94a3b8; }
+  .log .ev { color: #a78bfa; font-weight: 600; }
+  .log .kv { color: #34d399; font-weight: 600; }
+  .log .gc { color: #f87171; font-weight: 600; }
+  .log .sk { color: #fbbf24; font-weight: 600; }
+
+  /* ═══ Flow viz ═══ */
+  .flow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; padding: 8px 0; }
+  .flow-box {
+    padding: 8px 18px; border-radius: 10px; border: 1.5px solid; font-weight: 600;
+    font-size: .88rem; background: var(--surface); transition: .2s;
+  }
+  .flow-box:hover { transform: translateY(-2px); box-shadow: var(--shadow); }
+  .flow-arr { font-size: 1.1rem; color: var(--text3); }
+  .flow-info { font-size: .78rem; color: var(--text3); text-align: center; }
+
+  /* ═══ Event demo ═══ */
+  .ev-demo { display: flex; gap: 18px; align-items: stretch; flex-wrap: wrap; justify-content: center; padding: 12px 0; }
+  .ev-heap { background: #f1f5f9; border: 1px solid var(--border2); border-radius: var(--radius-sm); padding: 14px 16px; min-width: 150px; }
+  .ev-heap-lbl { font-size: .72rem; font-weight: 600; color: var(--text3); text-transform: uppercase; letter-spacing: .6px; margin-bottom: 8px; text-align: center; }
+  .ev-it { padding: 5px 8px; border-radius: 5px; margin: 4px 0; font-size: .75rem; border: 1px solid; }
+  .ev-proc {
+    background: var(--surface); border: 2px solid var(--primary); border-radius: var(--radius); padding: 20px 24px;
+    min-width: 180px; text-align: center; transition: border-color .3s, box-shadow .3s;
+  }
+  .ev-proc .t1 { font-weight: 700; font-size: .92rem; color: var(--primary); margin-bottom: 2px; }
+  .ev-proc .t2 { font-size: .8rem; color: var(--text3); margin-bottom: 8px; }
+  .ev-proc .time { font-family: 'JetBrains Mono', monospace; font-size: 1.2rem; color: var(--text); margin: 4px 0; font-weight: 600; }
+  .ev-proc .evt { font-size: .85rem; font-weight: 600; }
+  .ev-out { background: #f0fdf4; border: 1px dashed var(--green); border-radius: var(--radius-sm); padding: 14px 16px; min-width: 120px; display: flex; align-items: center; justify-content: center; }
+  .ev-out span { color: var(--green); font-size: .82rem; font-weight: 500; text-align: center; }
+
+  /* ═══ Step indicator ═══ */
+  .step-badge { display: inline-flex; align-items: center; gap: 6px; padding: 4px 12px; border-radius: 100px; font-size: .78rem; font-weight: 500; }
+  .step-idle { background: var(--surface2); color: var(--text3); }
+  .step-running { background: var(--green-bg); color: var(--green); }
+  .step-running::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--green); animation: pulse 1.2s infinite; }
+  @keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:.4;transform:scale(.8)} }
+
+  /* ═══ Highlight animation ═══ */
+  @keyframes hiPulse { 0%,100%{box-shadow:0 0 0 0 rgba(37,99,235,.3)} 50%{box-shadow:0 0 0 8px rgba(37,99,235,0)} }
+  @keyframes slideUp { from{opacity:0;transform:translateY(10px)} to{opacity:1;transform:translateY(0)} }
+
+  /* ═══ Timeline ═══ */
+  .tl { padding-left: 20px; border-left: 2px solid var(--border2); margin: 12px 0; display: flex; flex-direction: column; gap: 16px; }
+  .tl-i { position: relative; }
+  .tl-i::before { content: ''; position: absolute; left: -26px; top: 6px; width: 10px; height: 10px; border-radius: 50%; background: var(--primary); border: 2px solid var(--bg); }
+  .tl-i:nth-child(2)::before { background: var(--green); }
+  .tl-i:nth-child(3)::before { background: var(--amber); }
+  .tl-i:nth-child(4)::before { background: var(--red); }
+  .tl-i .tl-h { font-weight: 600; font-size: .95rem; }
+  .tl-i .tl-b { color: var(--text2); font-size: .88rem; margin-top: 2px; }
+
+  /* ═══ Table ═══ */
+  table { width: 100%; border-collapse: collapse; font-size: .9rem; margin: 6px 0; }
+  td, th { padding: 8px 14px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { background: var(--surface2); color: var(--text3); font-weight: 600; font-size: .78rem; text-transform: uppercase; letter-spacing: .4px; }
+
+  /* ═══ Sequence ═══ */
+  .seq { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 4px 0; font-size: .83rem; }
+  .seq-i { padding: 4px 10px; border-radius: 20px; border: 1px solid; font-weight: 500; white-space: nowrap; background: var(--surface); }
+  .seq-a { color: var(--text3); }
+
+  /* ═══ Mobile ═══ */
+  @media (max-width: 680px) {
+    .topbar nav { margin-left: 8px; gap: 0; }
+    .topbar nav a { font-size: .78rem; padding: 5px 10px; }
+    .hero h1 { font-size: 2rem; }
+    .sec-title { font-size: 1.4rem; }
+    .container { padding: 0 12px 60px; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ═══ TOPBAR ═══ -->
+<div class="topbar">
+  <div class="logo"><span>⬢</span> Frontier</div>
+  <nav id="nav">
+    <a href="#intro">总览</a>
+    <a href="#event">事件循环</a>
+    <a href="#request">请求构造</a>
+    <a href="#sched">调度</a>
+    <a href="#gpu">GPU</a>
+    <a href="#tier">分级存储</a>
+    <a href="#gc">GC 机制</a>
+    <a href="#e2e">端到端</a>
+    <a href="#config">配置</a>
+    <a href="#metrics">度量</a>
+  </nav>
+</div>
+
+<!-- ═══ HERO ═══ -->
+<header class="hero">
+  <div class="pill">⬢ 离散事件仿真器 · LLM 推理服务</div>
+  <h1>理解 <span class="hl">KV Cache 卸载</span><br>与 <span class="hl">SSD GC 长尾</span></h1>
+  <p>一个面向 LLM 推理的离散事件仿真器。模拟请求从到达、调度、GPU 执行、
+  KV Cache 分级存储到 SSD 垃圾回收的完整链路。</p>
+  <div class="flags">
+    <div class="flag">⚡ 事件驱动</div>
+    <div class="flag">🧠 GPU 建模</div>
+    <div class="flag">💾 三级存储</div>
+    <div class="flag">🔥 GC 仿真</div>
+    <div class="flag">📊 端到端度量</div>
+  </div>
+</header>
+
+<div class="container">
+
+  <!-- ═══ INTRO ═══ -->
+  <section class="sec" id="intro">
+    <div class="sec-title">🏁 总览</div>
+    <div class="sec-desc">Frontier 是什么？它如何工作？核心架构是怎样的？</div>
+
+    <div class="cols-3" style="margin-bottom:20px;">
+      <div class="card accent-blue">
+        <div class="card-ttl">📨 请求生成器</div>
+        <div class="card-body">支持合成生成（uniform / zipf 分布）和 CSV trace 回放（精确重现真实 workload）。</div>
+      </div>
+      <div class="card accent-amber">
+        <div class="card-ttl">🔀 四层调度器</div>
+        <div class="card-body">Global → Cluster → Replica → Stage。vLLM、SGLang、Orca 多种引擎策略可选。</div>
+      </div>
+      <div class="card accent-green">
+        <div class="card-ttl">💾 KV 分级存储</div>
+        <div class="card-body">GPU HBM → SSD 两级缓存。带宽模型传输 + GC 长尾注入，精确建模真实延迟。</div>
+      </div>
+    </div>
+
+    <div class="info info-blue">
+      <b>🧩 核心原理：事件驱动的「时间机器」</b>
+      整个仿真器是一个<strong>按时间排序的优先队列（heap）</strong>。主循环不断弹出最早的事件，
+      执行它的 <code>handle_event()</code> 方法，将新事件压回堆。仿真时间从当前事件的时间直接跳到下一个。
+    </div>
+
+<pre><span class="kw">while not</span> self._terminate:
+    _, event = heapq.heappop(self._event_queue)       <span class="cm">// 弹出最早事件</span>
+    self._set_time(event.time)                         <span class="cm">// 时间跳跃！</span>
+    new_events = event.handle_event(scheduler, metrics) <span class="cm">// 执行业务逻辑</span>
+    self._add_events(new_events)                       <span class="cm">// 新事件回堆</span></pre>
+
+    <p style="color:var(--text2);font-size:.92rem;margin-top:8px;">源码位置: <code>frontier/simulator.py</code> — <code>Simulator._run_sequential()</code></p>
+  </section>
+
+  <!-- ═══ EVENT ═══ -->
+  <section class="sec" id="event">
+    <div class="sec-title">⚡ 事件循环</div>
+    <div class="sec-desc">可视化事件堆的入队 / 出队全过程。这是整个仿真器的「心脏」。</div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <div style="font-size:.78rem;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:.6px;margin-bottom:14px;">🎮 事件处理动画</div>
+      <div class="ev-demo">
+        <div class="ev-heap">
+          <div class="ev-heap-lbl">事件堆 (heap)</div>
+          <div class="ev-it" style="background:var(--purple-bg);border-color:#c4b5fd;color:var(--purple);">RequestArrival</div>
+          <div class="ev-it" style="background:var(--amber-bg);border-color:#fde68a;color:var(--amber);">ReplicaSchedule</div>
+          <div class="ev-it" style="background:var(--purple-bg);border-color:#c4b5fd;color:var(--purple);">BatchStageEnd</div>
+          <div class="ev-it" style="background:var(--green-bg);border-color:#a7f3d0;color:var(--green);">KVStoreStart</div>
+          <div class="ev-it" style="background:var(--red-bg);border-color:#fecaca;color:var(--red);">GCEnd</div>
+        </div>
+        <div style="display:flex;align-items:center;font-size:1.4rem;color:var(--primary);">→</div>
+        <div class="ev-proc" id="proc-box">
+          <div class="t1">⚙️ 处理中</div>
+          <div class="t2">pop → handle_event()</div>
+          <div class="time" id="proc-time">t = 0.000s</div>
+          <div class="evt" id="proc-type" style="color:var(--purple);">—</div>
+        </div>
+        <div style="display:flex;align-items:center;font-size:1.4rem;color:var(--green);">→</div>
+        <div class="ev-out"><span>新事件回堆<br>按时间重排序</span></div>
+      </div>
+      <div class="btn-row" style="justify-content:center;">
+        <button class="btn btn-p" onclick="playAnim()">▶ 播放动画</button>
+        <button class="btn btn-o" onclick="resetAnim()">↺ 重置</button>
+        <span class="step-badge step-idle" id="anim-st">就绪</span>
+      </div>
+    </div>
+
+    <div class="cols-2">
+      <div class="card">
+        <div class="card-ttl">⏱️ 时间跳跃 vs 实时</div>
+        <div class="card-body">DES 不像游戏引擎每帧都跑——它直接跳到下一个事件的时间点。模拟 10 秒推理服务，可能几毫秒完成。</div>
+      </div>
+      <div class="card">
+        <div class="card-ttl">📦 核心事件类型</div>
+        <table>
+          <tr><td><span class="tag t-blue">RequestArrival</span></td><td>请求到达集群</td></tr>
+          <tr><td><span class="tag t-amber">ReplicaSchedule</span></td><td>触发调度器工作</td></tr>
+          <tr><td><span class="tag t-purple">BatchStageEnd</span></td><td>一层 Transformer 完成</td></tr>
+          <tr><td><span class="tag t-green">KVTierLoad/Store</span></td><td>SSD ↔ GPU 传输</td></tr>
+          <tr><td><span class="tag t-red">GCStart/GCEnd</span></td><td>SSD 垃圾回收周期</td></tr>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══ REQUEST ═══ -->
+  <section class="sec" id="request">
+    <div class="sec-title">📨 请求构造</div>
+    <div class="sec-desc">一个 LLM 推理请求由哪些字段组成？如何批量生成？</div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <div style="font-size:.78rem;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:.6px;margin-bottom:14px;">🎛️ 拖拽滑块看 Request 对象</div>
+      <div class="ctrl-row"><label>prefill tokens</label><input type="range" min="64" max="4096" value="512" step="64" id="rf1" oninput="upR()"><span class="v" id="rf1v">512</span></div>
+      <div class="ctrl-row"><label>decode tokens</label><input type="range" min="1" max="2048" value="128" step="16" id="rf2" oninput="upR()"><span class="v" id="rf2v">128</span></div>
+      <div style="background:#1e293b;color:#e2e8f0;border-radius:10px;padding:14px 18px;font-family:'JetBrains Mono',monospace;font-size:.88rem;margin-top:8px;border:1px solid #334155;">
+        <span style="color:#94a3b8;">Request</span> {
+          <span style="color:#93c5fd;">id</span>: <span style="color:#67e8f9;">42</span>,
+          <span style="color:#93c5fd;">prefill_tokens</span>: <span style="color:#60a5fa;" id="rfo1">512</span>,
+          <span style="color:#93c5fd;">decode_tokens</span>: <span style="color:#fbbf24;" id="rfo2">128</span>,
+          <span style="color:#93c5fd;">arrived_at</span>: <span style="color:#34d399;">0.0</span>s,
+          <span style="color:#93c5fd;">status</span>: <span style="color:#a78bfa;">waiting</span>
+        }
+      </div>
+    </div>
+
+    <div class="cols-2">
+      <div class="card">
+        <div class="card-ttl">📁 两种工作模式</div>
+        <div class="card-body"><b>离线 (offline)</b>：所有请求在 t=0 同时到达，一次性压入调度器，适合批量压力测试。<br><br><b>在线 (online)</b>：每个请求带独立到达时间，以 RequestArrivalEvent 推入事件堆，模拟真实在线服务。</div>
+      </div>
+      <div class="card">
+        <div class="card-ttl">📊 支持的分布</div>
+        <table>
+          <tr><th>参数</th><th>分布</th></tr>
+          <tr><td>token 长度</td><td>Uniform / Zipf / Fixed</td></tr>
+          <tr><td>到达间隔</td><td>Poisson / Gamma / Static / Trace</td></tr>
+        </table>
+        <div class="card-body" style="margin-top:8px;">源码: <code>frontier/request_generator/</code></div>
+      </div>
+    </div>
+
+    <div class="tl" style="margin-top:20px;">
+      <div class="tl-i"><div class="tl-h">① 构造 Request 对象</div><div class="tl-b"><code>entities/request.py</code> — id、arrived_at、prefill_tokens、decode_tokens</div></div>
+      <div class="tl-i"><div class="tl-h">② 按到达时间排序</div><div class="tl-b">离线直接入调度器；在线创建 RequestArrivalEvent 推入事件堆</div></div>
+      <div class="tl-i"><div class="tl-h">③ 请求在等待队列排队</div><div class="tl-b">等待 GPU 内存和 token 配额允许时被调度器选中</div></div>
+      <div class="tl-i"><div class="tl-h">④ 请求完成 → 度量 → 释放</div><div class="tl-b"><code>completed=True</code> → metrics 写入 → free() 释放 HBM</div></div>
+    </div>
+  </section>
+
+  <!-- ═══ SCHED ═══ -->
+  <section class="sec" id="sched">
+    <div class="sec-title">🔀 调度系统</div>
+    <div class="sec-desc">四层架构：Global → Cluster → Replica → Stage。理解请求如何被下派到 GPU。</div>
+
+    <div class="flow" style="margin:12px 0;">
+      <span class="flow-box" style="border-color:var(--amber);color:var(--amber);">Global Scheduler</span><span class="flow-arr">▸</span>
+      <span class="flow-box" style="border-color:var(--purple);color:var(--purple);">Cluster Scheduler</span><span class="flow-arr">▸</span>
+      <span class="flow-box" style="border-color:var(--green);color:var(--green);background:var(--green-bg);">Replica Scheduler ⭐</span><span class="flow-arr">▸</span>
+      <span class="flow-box" style="border-color:var(--primary);color:var(--primary);">Stage Scheduler</span>
+    </div>
+
+    <div class="card" style="margin:16px 0;">
+      <div style="font-size:.78rem;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:.6px;margin-bottom:10px;">🔀 ReplicaScheduler.on_schedule() 三阶段</div>
+      <div class="flow">
+        <span class="flow-box" style="border-color:var(--green);color:var(--green);font-size:.82rem;">Phase 1: 调度 RUNNING 请求</span>
+        <span class="flow-arr">▸</span>
+        <span class="flow-box" style="border-color:var(--amber);color:var(--amber);font-size:.82rem;">Phase 2: 调度 WAITING 请求</span>
+        <span class="flow-arr">▸</span>
+        <span class="flow-box" style="border-color:var(--primary);color:var(--primary);font-size:.82rem;">构建 Batch</span>
+      </div>
+      <div class="flow-info" style="margin-top:6px;">Phase 2 的 below-hit 探测：<span class="tag t-blue">HBM prefix cache</span> → <span class="tag t-red">SSD below-hit</span> → <span class="tag t-green">KVTierLoad（如有）</span></div>
+    </div>
+
+    <div class="cols-2">
+      <div class="card accent-amber">
+        <div class="card-ttl">below-hit 是什么？</div>
+        <div class="card-body">请求的 prompt prefix <b>在 SSD 中有缓存</b>（别的请求写过），但<b>不在 HBM 中</b>（被 LRU 踢出）。需要从 SSD 加载回来。<br><br><span class="tag t-red">同步模式</span> 发射 KVTierLoadStartEvent，请求 defer。<br><span class="tag t-green">异步模式</span> (Phase 5) 请求立即 admit，加载在后台。</div>
+      </div>
+      <div class="card">
+        <div class="card-ttl">🐍 关键源码</div>
+        <div class="card-body">调度器: <code>scheduler/replica_scheduler/vllm_v1_engine_replica_scheduler.py</code><br>below-hit: <code>kv_cache/replica_kv_cache_manager.py :: get_below_hit_blocks()</code></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══ GPU ═══ -->
+  <section class="sec" id="gpu">
+    <div class="sec-title">⚙️ GPU 执行</div>
+    <div class="sec-desc">ExecutionTimePredictor 预测 batch 延迟，逐层流水线模拟。</div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <div class="flow">
+        <span class="flow-box" style="border-color:var(--green);color:var(--green);">Batch 构建完成</span>
+        <span class="flow-arr">▸</span>
+        <span class="flow-box" style="border:1px dashed var(--primary);color:var(--primary);background:var(--primary-bg);">predict(batch) → 3.5ms</span>
+        <span class="flow-arr">▸</span>
+        <span class="flow-box" style="border-color:var(--purple);color:var(--purple);">BatchStageEnd @now+3.5ms</span>
+      </div>
+      <div style="margin:12px 0;padding:10px 0;display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center;">
+        <span style="font-size:.82rem;color:var(--text3);">逐层：</span>
+        <span class="tag t-purple" style="padding:6px 14px;">Layer 0</span><span class="flow-arr">▸</span>
+        <span class="tag t-purple" style="padding:6px 14px;">Layer 1</span><span class="flow-arr">▸</span>
+        <span class="tag t-purple" style="padding:6px 14px;">Layer 2</span><span class="flow-arr">▸</span>
+        <span style="color:var(--text3);">···</span><span class="flow-arr">▸</span>
+        <span class="tag t-purple" style="padding:6px 14px;">Layer N-1</span><span class="flow-arr">▸</span>
+        <span class="tag t-red" style="padding:6px 14px;">GlobalBatchEnd</span>
+      </div>
+      <!-- timeline -->
+      <div style="height:44px;background:var(--surface2);border-radius:10px;position:relative;overflow:visible;">
+        <div style="position:absolute;left:0;top:0;height:100%;background:var(--green);border-radius:10px;display:flex;align-items:center;padding:0 16px;min-width:50px;"><span style="color:#fff;font-weight:700;font-size:.78rem;">Schedule</span></div>
+        <div style="position:absolute;left:58%;top:50%;transform:translate(-50%,-50%);color:var(--primary);font-weight:600;font-size:.8rem;" id="gpu-dot">⚡ 执行中...</div>
+        <div style="position:absolute;right:0;top:0;height:100%;background:var(--red);border-radius:10px;display:flex;align-items:center;padding:0 16px;min-width:60px;"><span style="color:#fff;font-weight:700;font-size:.78rem;">End</span></div>
+      </div>
+    </div>
+
+    <div class="cols-2">
+      <div class="card">
+        <div class="card-ttl">📊 两种预测模式</div>
+        <table>
+          <tr><td style="font-weight:600;">Dummy</td><td>固定延迟，流程测试用</td></tr>
+          <tr><td style="font-weight:600;">ML</td><td>Random Forest / Linear Regression，基于 profiling CSV 训练</td></tr>
+        </table>
+      </div>
+      <div class="card accent-red">
+        <div class="card-ttl">🔗 J2 设计原则</div>
+        <div class="card-body">KV 传输延迟<b style="color:var(--red);">不进入</b> ExecutionTimePredictor！通过独立事件对 (Start → End) 建模，差值累加到 <code>_kv_tier_load_time</code>。</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ═══ TIER ═══ -->
+  <section class="sec" id="tier">
+    <div class="sec-title">💾 分级存储 + 传输</div>
+    <div class="sec-desc">HBM (GPU 显存) ↔ SSD 两级缓存。below-hit 探测、带宽模型、传输事件对。</div>
+
+    <div class="card" style="margin-bottom:16px;">
+      <div style="font-size:.78rem;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:.6px;margin-bottom:10px;">💾 HBM ↔ SSD 数据通路</div>
+      <div class="ev-demo">
+        <div style="background:var(--surface);border:2px solid var(--primary);border-radius:14px;padding:20px 28px;text-align:center;min-width:150px;">
+          <div style="font-size:1rem;font-weight:700;color:var(--primary);margin-bottom:10px;">GPU HBM</div>
+          <div style="display:flex;gap:6px;justify-content:center;">
+            <span class="tag t-green" style="font-size:.72rem;">已用</span>
+            <span class="tag t-blue" style="font-size:.72rem;">缓存</span>
+            <span class="tag t-red" style="font-size:.72rem;">待释放</span>
+          </div>
+        </div>
+        <div style="text-align:center;">
+          <div style="font-size:1.6rem;color:var(--green);">⬅ Load</div>
+          <div style="font-size:1.6rem;color:var(--red);">Store ➡</div>
+        </div>
+        <div style="background:var(--surface);border:2px solid var(--red);border-radius:14px;padding:20px 28px;text-align:center;min-width:180px;">
+          <div style="font-size:1rem;font-weight:700;color:var(--red);margin-bottom:10px;">SSD Tier</div>
+          <div style="font-size:.82rem;color:var(--text2);line-height:1.9;">
+            <div>store → 插入 / 刷新 LRU</div>
+            <div>load → 查找 / 刷新 LRU</div>
+            <div>contains → 只读探测</div>
+            <div style="color:var(--amber);font-weight:500;">满时 evict 最早 (front)</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="cols-2">
+      <div class="card">
+        <div class="card-ttl">📡 传输事件对</div>
+        <div class="seq" style="margin-top:8px;"><span class="tag t-green">Load</span><span class="seq-i" style="border-color:var(--green);color:var(--green);">StartEvent</span><span class="seq-a">→</span><span>请求 defer</span><span class="seq-a">→</span><span class="seq-i" style="border-color:var(--green);color:var(--green);">EndEvent</span><span class="seq-a">→</span><span>re-admit</span></div>
+        <div class="seq"><span class="tag t-red">Store</span><span class="seq-i" style="border-color:var(--red);color:var(--red);">StartEvent</span><span class="seq-a">→</span><span>延迟下一 batch</span><span class="seq-a">→</span><span class="seq-i" style="border-color:var(--red);color:var(--red);">EndEvent</span><span class="seq-a">→</span><span>触发再调度</span></div>
+      </div>
+      <div class="card">
+        <div class="card-ttl">📐 带宽模型</div>
+<pre>Load (SSD → GPU):
+  无 GDS: size/ssd_read + size/host_link
+  有 GDS: size/ssd_direct
+
+Store (GPU → SSD):
+  size/host_link + size/ssd_write</pre>
+      </div>
+    </div>
+
+    <div class="info info-green">
+      <b>🔄 GC 如何影响传输？</b>
+      SSD 正在 GC（busy）→ 传输 Start 事件调用 <code>plan_io()</code> → IO 入 FIFO 队列 → GC 结束才释放。
+      请求的 TTFT / TPOT 累加的是<b>墙钟差 End − Start</b>，自然包含 GC 等待时间。
+    </div>
+  </section>
+
+  <!-- ═══ GC ═══ -->
+  <section class="sec" id="gc">
+    <div class="sec-title">🔥 SSD GC 机制</div>
+    <div class="sec-desc">写计数阈值 · lognormal 停顿 · IO 队列 · 连锁 GC</div>
+
+    <div class="info info-red">
+      <b>🧹 为什么 GC 对推理有致命影响？</b>
+      大量 KV Cache 写入 SSD → 垃圾回收 → IO 阻塞 → KV load/store 全部排队 → 请求延迟飙升。
+      Frontier 用 <b>lognormal 分布</b>捕捉 GC 的"偶尔特别长"长尾特征。
+    </div>
+
+    <div class="card" style="margin:16px 0;">
+      <div style="font-size:.78rem;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:.6px;margin-bottom:10px;">🔄 GC 状态机</div>
+      <div class="flow" style="margin-bottom:6px;">
+        <span class="flow-box" style="border-color:var(--green);color:var(--green);">写入字节累积</span>
+        <span class="flow-arr">▸</span>
+        <span class="flow-box" style="border-color:var(--red);color:var(--red);">超阈值？</span>
+        <span class="flow-arr">▸</span>
+        <span class="flow-box" style="border:2px solid var(--red);color:var(--red);background:var(--red-bg);" id="gc-fb">🔥 Fire GC!</span>
+      </div>
+      <div style="text-align:center;margin:6px 0;"><span class="tag t-amber">lognormal 抽样: stall = rng.lognormal(μ, σ) ms</span></div>
+      <div class="flow">
+        <span class="flow-box" style="border-color:var(--red);color:var(--red);font-size:.8rem;">GC 忙 → IO 排队</span>
+        <span class="flow-arr">▸</span>
+        <span class="flow-box" style="border-color:var(--green);color:var(--green);font-size:.8rem;">GCEnd → 释放队列</span>
+        <span class="flow-arr">▸</span>
+        <span class="flow-box" style="border:1px dashed var(--red);color:var(--red);font-size:.8rem;">delta ≥ 阈值 → 连锁</span>
+      </div>
+    </div>
+
+    <!-- GC Experiment -->
+    <div class="card accent-red" style="margin:16px 0;">
+      <div style="font-size:.78rem;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:.6px;margin-bottom:12px;">🎛️ GC 参数实验 — 拖拽调参</div>
+      <div class="ctrl-row"><label>触发因子</label><input type="range" min="0.1" max="3.0" value="1.0" step="0.1" id="gcf" oninput="gcUI()"><span class="v" id="gcfv">1.0</span></div>
+      <div class="ctrl-row"><label>中位数 (ms)</label><input type="range" min="1" max="100" value="5" step="1" id="gcm" oninput="gcUI()"><span class="v" id="gcmv">5</span></div>
+      <div class="ctrl-row"><label>长尾 σ</label><input type="range" min="0.1" max="3.0" value="1.0" step="0.1" id="gcs" oninput="gcUI()"><span class="v" id="gcsv">1.0</span></div>
+      <div class="btn-row">
+        <button class="btn btn-g" onclick="gcRun(50)">▶ 模拟 50 次</button>
+        <button class="btn btn-p" onclick="gcRun(200)">▶ 模拟 200 次</button>
+      </div>
+      <div style="background:#1e293b;color:#e2e8f0;border-radius:10px;padding:14px 18px;font-family:'JetBrains Mono',monospace;font-size:.88rem;border:1px solid #334155;" id="gc-out">👆 点击按钮查看 GC 停顿分布</div>
+    </div>
+
+    <div class="cols-2">
+      <div class="card">
+        <div class="card-ttl">GC 触发 + 排队</div>
+<pre><span class="kw">def</span> <span class="fn">record_write</span>(self, now, bytes):
+    self.counter += bytes
+    <span class="kw">return</span> self.<span class="fn">maybe_fire_gc</span>(now)
+
+<span class="kw">def</span> <span class="fn">maybe_fire_gc</span>(self, now):
+    <span class="kw">if</span> counter >= threshold <span class="kw">and not</span> busy:
+        stall = self._sample_stall_sec()
+        self._gc_busy = True
+        <span class="kw">return</span> [GCStart(now), GCEnd(now+stall)]
+    <span class="kw">return</span> []</pre>
+      </div>
+      <div class="card">
+        <div class="card-ttl">IO 排队 + 连锁 GC</div>
+<pre><span class="kw">def</span> <span class="fn">plan_io</span>(self, emit, bw, build_end):
+    <span class="kw">if not</span> self._gc_busy:
+        <span class="kw">return</span> (False, emit+bw, [])
+    self.io_queue.append((emit, bw, build_end))
+    <span class="kw">return</span> (True, None, [])
+
+<span class="kw">def</span> <span class="fn">on_gc_end</span>(self, t):
+    released = self.<span class="fn">release_io_queue</span>(t)
+    <span class="kw">if</span> delta >= threshold:
+        chained = self.<span class="fn">maybe_fire_gc</span>(t)
+    <span class="kw">return</span> released + chained</pre>
+      </div>
+    </div>
+
+    <div class="info info-amber" style="margin-top:14px;">
+      <b>🔬 关键设计决策</b>
+      P3.1 物理写在 GC 检测前完成 · P3.2 累计写计数永不重置，连锁基于 delta · G1 lognormal 在 fire 时刻抽样 · B7 连锁只判 GC 窗口期内新增写入
+    </div>
+  </section>
+
+  <!-- ═══ E2E ═══ -->
+  <section class="sec" id="e2e">
+    <div class="sec-title">🎬 端到端全流程</div>
+    <div class="sec-desc">一条请求从到达 → 调度 → GPU → KV 卸载 → GC 触发 → 完成的全过程。</div>
+
+    <div class="card">
+      <div style="font-size:.78rem;font-weight:600;color:var(--text3);text-transform:uppercase;letter-spacing:.6px;margin-bottom:10px;">🎬 点击「下一步」逐步播放</div>
+      <div class="flow" style="margin-bottom:14px;" id="e2e-bar">
+        <span class="e2e-d" style="padding:6px 14px;border:1.5px solid var(--primary);border-radius:10px;color:var(--primary);font-weight:600;font-size:.82rem;">① 到达</span>
+        <span class="flow-arr">▸</span>
+        <span class="e2e-d" style="padding:6px 14px;border:1.5px solid var(--amber);border-radius:10px;color:var(--amber);font-weight:600;font-size:.82rem;">② 调度</span>
+        <span class="flow-arr">▸</span>
+        <span class="e2e-d" style="padding:6px 14px;border:1.5px solid var(--green);border-radius:10px;color:var(--green);font-weight:600;font-size:.82rem;">③ Load</span>
+        <span class="flow-arr">▸</span>
+        <span class="e2e-d" style="padding:6px 14px;border:1.5px solid var(--purple);border-radius:10px;color:var(--purple);font-weight:600;font-size:.82rem;">④ GPU</span>
+        <span class="flow-arr">▸</span>
+        <span class="e2e-d" style="padding:6px 14px;border:1.5px solid var(--red);border-radius:10px;color:var(--red);font-weight:600;font-size:.82rem;">⑤ Store+GC</span>
+        <span class="flow-arr">▸</span>
+        <span class="e2e-d" style="padding:6px 14px;border:1.5px solid var(--green);border-radius:10px;color:var(--green);font-weight:600;font-size:.82rem;">⑥ 完成</span>
+      </div>
+      <div class="btn-row" style="justify-content:center;">
+        <button class="btn btn-p" onclick="e2eStep()">▶ 下一步</button>
+        <button class="btn btn-g" onclick="e2eAuto()">⏩ 自动</button>
+        <button class="btn btn-o" onclick="e2eReset()">↺ 重置</button>
+      </div>
+      <div class="log" id="e2e-log"><div><span class="tm">[就绪]</span> 点击「下一步」观看完整流程</div></div>
+    </div>
+
+    <div class="cols-2" style="margin-top:18px;">
+      <div class="card"><div class="card-ttl">① 请求生成 → 入堆</div><div class="card-body">生成 N 个 Request → 离线全部 t=0 入调度器 · 在线以 RequestArrivalEvent 入堆</div></div>
+      <div class="card"><div class="card-ttl">② 调度 → Batch</div><div class="card-body">四层下派 → on_schedule() → 分配 HBM → 预测执行 → BatchStageEndEvent</div></div>
+      <div class="card"><div class="card-ttl">③ GPU 逐层执行</div><div class="card-body">每层一个 BatchStageEndEvent，最后一层 → GlobalBatchEndEvent</div></div>
+      <div class="card"><div class="card-ttl">④ Batch 结束 → 写 SSD → GC</div><div class="card-body">plan_store_for_batch() 物理写 → 写计数累加 → maybe_fire_gc()</div></div>
+      <div class="card"><div class="card-ttl">⑤ 传输 + GC 阻塞</div><div class="card-body">plan_io() 检测 GC → 排队 FIFO → GCEnd 释放 → 延迟累加到 TTFT/TPOT</div></div>
+      <div class="card"><div class="card-ttl">⑥ 完成 → 度量</div><div class="card-body">全部 decode 完毕 → request.completed → metrics 写入 CSV/JSON → free() 释放 HBM</div></div>
+    </div>
+  </section>
+
+  <!-- ═══ CONFIG ═══ -->
+  <section class="sec" id="config">
+    <div class="sec-title">🛠️ 配置体系</div>
+    <div class="sec-desc">嵌套 dataclass 树 → flat_dataclass.py → CLI flag 自动生成</div>
+    <div class="card">
+<pre>MultiTierStorageConfig:
+  ssd_capacity_gb                     <span class="cm">// SSD 容量 (GB)</span>
+  dram_to_ssd_read_bandwidth_gbps     <span class="cm">// 读取带宽</span>
+  dram_to_ssd_write_bandwidth_gbps    <span class="cm">// 写入带宽</span>
+  host_link_bandwidth_gbps            <span class="cm">// 主机链路带宽</span>
+  gds_enabled                         <span class="cm">// GPU Direct Storage</span>
+  <strong style="color:#dc2626;">enable_gc</strong>                          <span class="cm">// 🔥 GC 总开关</span>
+  <strong style="color:#dc2626;">gc_op_factor</strong>                      <span class="cm">// 🔥 触发阈值 = capacity × factor</span>
+  <strong style="color:#dc2626;">gc_lognormal_mu / sigma</strong>           <span class="cm">// 🔥 停顿分布参数 (log-ms)</span>
+  gc_random_seed                      <span class="cm">// 确定性种子 (默认 42)</span>
+  gc_service_policy_type              <span class="cm">// "full_block" / "degraded_bandwidth"</span></pre>
+    </div>
+    <div class="info info-blue" style="margin-top:14px;">
+      <b>📝 CLI 使用</b>所有配置展开为 <code>--multi_tier_storage_config_enable_gc</code> 等格式。Boolean 支持 <code>--flag</code> / <code>--no-flag</code> 双形式。
+    </div>
+  </section>
+
+  <!-- ═══ METRICS ═══ -->
+  <section class="sec" id="metrics">
+    <div class="sec-title">📊 度量输出</div>
+    <div class="sec-desc">仿真结束后输出什么？如何分析 GC 对延迟的影响？</div>
+    <div class="cols-2">
+      <div class="card">
+        <div class="card-ttl">📄 request_metrics.csv</div>
+        <table>
+          <tr><td><code>ttft_ms</code></td><td>首 token 延迟</td></tr>
+          <tr><td><code>tpot_ms</code></td><td>后续 token 间隔</td></tr>
+          <tr><td style="color:var(--red);"><code>kv_tier_load_time_ms</code></td><td style="color:var(--red);"><b>SSD 加载耗时 (含 GC)</b></td></tr>
+          <tr><td style="color:var(--red);"><code>kv_tier_store_time_ms</code></td><td style="color:var(--red);"><b>SSD 存储耗时 (含 GC)</b></td></tr>
+        </table>
+      </div>
+      <div class="card">
+        <div class="card-ttl">📊 system_metrics.json</div>
+        <div class="card-body" style="line-height:2;">TTFT / TPOT p50 p95 p99 · 吞吐量 (req/s) · GPU 内存利用率 · 前缀缓存命中率 · KV 传输时间分布</div>
+        <div class="card-body" style="margin-top:8px;">Chrome Trace: <code>--metrics_config_enable_chrome_trace</code> → <code>chrome://tracing</code></div>
+      </div>
+    </div>
+  </section>
+
+</div>
+
+<!-- ═══ JS ═══ -->
+<script>
+document.addEventListener('DOMContentLoaded',function(){
+  var nav=document.querySelectorAll('#nav a');
+  var secs=document.querySelectorAll('.sec');
+  window.addEventListener('scroll',function(){
+    var cur='intro';
+    secs.forEach(function(s){var r=s.getBoundingClientRect();if(r.top<=120)cur=s.id;});
+    nav.forEach(function(a){a.classList.toggle('active',a.getAttribute('href')==='#'+cur);});
+  });
+  gcUI();
+  console.log('✅ Ready');
+});
+
+// ═══ Event Loop ═══
+var _at=null,_ai=0;
+var _evs=[
+  {t:'0.000',ty:'RequestArrival',cl:'var(--purple)'},
+  {t:'0.000',ty:'ReplicaSchedule',cl:'var(--amber)'},
+  {t:'1.230',ty:'BatchStageEnd',cl:'var(--purple)'},
+  {t:'7.850',ty:'GCEnd',cl:'var(--red)'},
+  {t:'9.120',ty:'KVTierStoreEnd',cl:'var(--green)'},
+];
+function playAnim(){
+  if(_at){clearInterval(_at);_at=null;document.getElementById('anim-st').textContent='已暂停';document.getElementById('anim-st').className='step-badge step-idle';return;}
+  _ai=0;
+  document.getElementById('anim-st').textContent='播放中';
+  document.getElementById('anim-st').className='step-badge step-running';
+  _at=setInterval(function(){
+    if(_ai>=_evs.length){clearInterval(_at);_at=null;document.getElementById('anim-st').textContent='✅ 完成';document.getElementById('anim-st').className='step-badge step-idle';return;}
+    var e=_evs[_ai];
+    document.getElementById('proc-time').textContent='t = '+e.t+'s';
+    var te=document.getElementById('proc-type');te.textContent=e.ty;te.style.color=e.cl;
+    document.getElementById('proc-box').style.borderColor=e.cl;
+    _ai++;
+  },800);
+}
+function resetAnim(){
+  if(_at){clearInterval(_at);_at=null;}
+  document.getElementById('proc-time').textContent='t = 0.000s';
+  var te=document.getElementById('proc-type');te.textContent='—';te.style.color='var(--purple)';
+  document.getElementById('proc-box').style.borderColor='var(--primary)';
+  document.getElementById('anim-st').textContent='就绪';
+  document.getElementById('anim-st').className='step-badge step-idle';
+}
+
+// ═══ Request ═══
+function upR(){
+  var p=document.getElementById('rf1').value,d=document.getElementById('rf2').value;
+  document.getElementById('rf1v').textContent=p;
+  document.getElementById('rf2v').textContent=d;
+  document.getElementById('rfo1').textContent=p;
+  document.getElementById('rfo2').textContent=d;
+}
+
+// ═══ GC ═══
+function gcUI(){
+  document.getElementById('gcfv').textContent=parseFloat(document.getElementById('gcf').value).toFixed(1);
+  document.getElementById('gcmv').textContent=document.getElementById('gcm').value;
+  document.getElementById('gcsv').textContent=parseFloat(document.getElementById('gcs').value).toFixed(1);
+}
+function gcRun(n){
+  var m=parseFloat(document.getElementById('gcm').value);
+  var s=parseFloat(document.getElementById('gcs').value);
+  var mu=Math.log(m),sigma=s,samples=[];
+  for(var i=0;i<n;i++){
+    var u=0,v=0;
+    while(u===0)u=Math.random();while(v===0)v=Math.random();
+    samples.push(Math.exp(mu+sigma*Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v)));
+  }
+  samples.sort(function(a,b){return a-b;});
+  var p50=samples[Math.floor(n*.5)],p95=samples[Math.floor(n*.95)],p99=samples[Math.floor(n*.99)],mx=samples[n-1];
+  document.getElementById('gc-out').innerHTML=
+    '<span style="color:#94a3b8;">N='+n+'</span> | '+
+    'P50 <span style="color:#059669;font-weight:700;">'+p50.toFixed(1)+'ms</span> | '+
+    'P95 <span style="color:#d97706;font-weight:700;">'+p95.toFixed(1)+'ms</span> | '+
+    'P99 <span style="color:#dc2626;font-weight:700;">'+p99.toFixed(1)+'ms</span> | '+
+    'MAX <span style="color:#dc2626;font-weight:800;">'+mx.toFixed(1)+'ms</span>';
+}
+
+// ═══ E2E ═══
+var _e2i=-1,_e2t=null;
+var _e2m=[
+  '<span class="tm">[t=0.0]</span> <span class="ev">RequestArrivalEvent</span> 请求 id=42 到达集群',
+  '<span class="tm">[t=0.0]</span> <span class="sk">ReplicaScheduleEvent</span> on_schedule() Phase 1+2',
+  '<span class="tm">[t=0.0]</span> <span class="kv">Below-HIT!</span> prefix 在 SSD → <span class="kv">KVTierLoadStartEvent</span> 发射，请求 defer',
+  '<span class="tm">[t=3.2]</span> <span class="kv">KVTierLoadEndEvent</span> _complete_tier_load() → 加入 running',
+  '<span class="tm">[t=3.2]</span> <span class="ev">Batch 构建</span> 分配 HBM · 预测执行 · BatchStageEnd ×32 层',
+  '<span class="tm">[t=46.7]</span> <span class="ev">GlobalBatchEndEvent</span> batch.on_batch_end() → plan_store_for_batch()',
+  '<span class="tm">[t=46.7]</span> <span class="gc">🔥 GC 触发！</span> 写计数超阈值 · lognormal stall=12.3ms',
+  '<span class="tm">[t=46.7]</span> <span class="gc">KV Store 排队</span> plan_io() → SSD 忙 → IO 入 FIFO 队列',
+  '<span class="tm">[t=59.0]</span> <span class="gc">GCEnd 释放</span> max+ bw → store End · 下一 batch',
+  '<span class="tm">[t=end]</span> <span class="ev">请求完成</span> TTFT=<span style="color:#dc2626;font-weight:700;">58.2ms</span>(含GC) · free() 释放 HBM',
+];
+function e2eStep(){
+  _e2i++;
+  if(_e2i>=_e2m.length){
+    var log=document.getElementById('e2e-log');
+    if(!log.lastElementChild||log.lastElementChild.textContent.indexOf('全部完成')<0){
+      var d=document.createElement('div');d.style.animation='slideUp .3s ease-out';
+      d.innerHTML='<span class="tm">[✅ 结束]</span> 一个请求的完整生命周期演示完毕';log.appendChild(d);log.scrollTop=log.scrollHeight;
+    }
+    return;
+  }
+  var log=document.getElementById('e2e-log');
+  var d=document.createElement('div');d.style.animation='slideUp .3s ease-out';
+  d.innerHTML=_e2m[_e2i];log.appendChild(d);log.scrollTop=log.scrollHeight;
+  var dots=document.querySelectorAll('#e2e-bar .e2e-d');
+  var map=[0,1,2,2,3,4,5,5,5,5];var hi=map[Math.min(_e2i,map.length-1)];
+  dots.forEach(function(x){x.style.borderWidth='1.5px';x.style.boxShadow='none';});
+  if(dots[hi]){dots[hi].style.borderWidth='3px';dots[hi].style.boxShadow='0 0 0 3px rgba(37,99,235,.15)';}
+}
+function e2eAuto(){
+  if(_e2t){clearInterval(_e2t);_e2t=null;return;}
+  if(_e2i>=_e2m.length-1)e2eReset();
+  _e2t=setInterval(function(){if(_e2i>=_e2m.length-1){clearInterval(_e2t);_e2t=null;return;}e2eStep();},1000);
+}
+function e2eReset(){
+  if(_e2t){clearInterval(_e2t);_e2t=null;}
+  _e2i=-1;
+  document.getElementById('e2e-log').innerHTML='<div><span class="tm">[重置]</span> 重新开始</div>';
+  document.querySelectorAll('#e2e-bar .e2e-d').forEach(function(x){x.style.borderWidth='1.5px';x.style.boxShadow='none';});
+}
+</script>
+</body>
+</html>

@@ -129,7 +129,7 @@ def test_cli_flat_flags_generated() -> None:
     # offload_prompt_only, enable_gc, gc_op_factor, gc_lognormal_mu, gc_lognormal_sigma,
     # gc_random_seed, gc_service_policy_type, gc_degraded_bandwidth_ratio, 4 mitigation
     # toggles, disk_io_parallelism = 22 flags
-    assert len(mts) == 22
+    assert len(mts) == 24
     for required in (
         "multi_tier_storage_config_topology",
         "multi_tier_storage_config_enable_gc",

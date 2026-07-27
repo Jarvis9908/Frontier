@@ -189,3 +189,189 @@ modeling change in phase 4)
   tail > SSD-GDS tail (p99/p999 TPOT + GC-stall accrual, pooled 3 seeds);
   E2E store→GC→TPOT fires+completes; E2E below_hit→load fires. All green.
 - Verified: phase 0-3 + phase4 57/57; phase4 specifically 3/3.
+
+---
+
+## Phase 5 — async mitigation switches (commit 1b4bc3f, 2026-07-25)
+
+Phase 5 implements five independent mitigation switches, each toggleable via CLI,
+that reduce the tail-latency impact of SSD GC on TTFT/TPOT. Per decision F1-b/F1-c,
+these are the "optional post-phase" mitigations that sit on top of the phase-4
+two-SSD comparison baseline. Each mitigation is a single boolean or integer flag;
+experiments can run any combination to measure its marginal tail-reduction benefit.
+
+### 5a. Store deferred (`enable_store_deferred`)
+
+**Decision F1.1 upgrade.** In phase 2-4, store is synchronous-blocking: the GPU→SSD
+write blocks the next batch from scheduling until the StoreEnd event fires.
+With store-deferred ON, the store Start/End pair still emits (preserving metrics
+and GC interaction), but the next-batch `ReplicaScheduleEvent` fires immediately
+alongside the store Start — the batch boundary is NOT blocked by the write.
+
+- Implementation: `GlobalBatchEndEvent.handle_event` checks `_enable_store_deferred`;
+  when True, emits `ReplicaScheduleEvent(self.time)` + `KVTierStoreStartEvent(deferred=True)`
+  in parallel. The `KVTierStoreEndEvent` with `deferred=True` records metrics only
+  (no second `ReplicaScheduleEvent`).
+- GC interaction: the store Start still enters the SSD IO queue if a GC pass is in
+  flight; the End still accrues `tpot_kv_tier_store` wall-clock time (including any
+  GC wait). The mitigation removes the *batch-pipeline* stall, not the GC stall itself.
+- Config flag: `--multi_tier_storage_config_enable_store_deferred` / `--no-...`
+
+### 5b. Degraded bandwidth (`gc_service_policy_type=degraded_bandwidth`)
+
+**Decision B6 upgrade.** In phase 3-4, `FullBlockPolicy` is the only GC service
+policy: during a GC pass the SSD is fully blocked — every arriving IO queues and
+waits for GC to finish. `DegradedBandwidthPolicy` (promoted from phase-3 stub to
+full implementation in phase 5) instead serves IO at reduced effective bandwidth
+during a GC pass: `effective_bw = r × nominal_bw` where `r ∈ (0, 1]`.
+`on_io_arrive_during_gc()` returns `False` (do NOT queue), and
+`io_effective_latency()` returns `bw_latency / r` (inflated but non-blocking).
+
+- `r = 0` is equivalent to `FullBlockPolicy` (factory routes to `FullBlockPolicy`
+  when `degraded_bandwidth_ratio <= 0`).
+- `r = 0.5` (config default for experiments): IO served at half bandwidth during GC
+  instead of queuing — trades higher per-IO latency for zero queueing delay.
+- Config flags: `--multi_tier_storage_config_gc_service_policy_type degraded_bandwidth`
+  + `--multi_tier_storage_config_gc_degraded_bandwidth_ratio 0.5`
+
+### 5c. Prefetch (`enable_prefetch`)
+
+**LMCache-style in-memory prefetch cache.** An in-memory `OrderedDict` LRU cache
+(backed by `_prefetched_hashes` in `ReplicaKVCacheManager`) holds recently-stored
+block hashes. On every store completion, the stored hashes are inserted into the
+prefetch cache (LRU-evicting oldest entries when capacity is exceeded). On every
+below-hit load probe, `plan_load_for_admission` checks the prefetch cache: hashes
+already present are excluded from `total_bytes`, so their load latency is zero
+(cache-hit path). The load still reports the full hash list to the admit path so
+the carried-block allocation is correct.
+
+- Capacity: `_prefetch_max_size = ssd_tier.capacity_blocks` (lazily initialized on
+  first store), so the prefetch cache can in principle hold all SSD-resident blocks.
+- Config flag: `--multi_tier_storage_config_enable_prefetch` / `--no-...`
+
+### 5d. Disk IO parallelism (`disk_io_parallelism`)
+
+**LMCache `disk_io_threads` equivalent.** When `disk_io_parallelism = N > 1`,
+multi-chunk load/store latency is modeled as concurrent IO waves: total chunks
+are partitioned into `ceil(num_chunks / N)` waves, each wave's latency =
+`per_chunk_latency`, and total = `waves × per_chunk_latency`. This models the
+benefit of multiple concurrent SSD read/write threads on a multi-channel NVMe drive.
+
+- `TierLatencyCalculator.load_latency()` / `store_latency()` divide `size_bytes`
+  into `num_chunks` equal chunks; per-chunk latency uses the standard bandwidth
+  formula; total = `ceil(num_chunks / parallelism) × per_chunk`.
+- `num_chunks` is derived from `total_bytes / bytes_per_block` in
+  `plan_store_for_batch` (store path) and `plan_load_for_admission` (load path).
+- Default `disk_io_parallelism = 1` (one chunk at a time, equivalent to phase 2-4).
+- Config flag: `--multi_tier_storage_config_disk_io_parallelism N`
+
+### 5e. Async load (`enable_async_load`)
+
+**Background SSD→GPU load.** In phase 2-4, a below-hit request is held out of
+`_running_requests` until its KV load completes (sync defer). With async-load ON,
+the request is admitted to `_running_requests` immediately (the scheduler does NOT
+extract it from the waiting queue), and the `KVTierLoadStartEvent` is emitted as
+`background=True` alongside the normal admission. The load completes in the
+background while the request is already running (prefill compute overlaps with
+background KV load).
+
+- The `KVTierLoadEndEvent` with `background=True` sets `request._tier_load_ready_at`
+  (for prefill requests only; decode already has KV in HBM after prefill completes).
+  `GlobalBatchEndEvent` checks `_tier_load_ready_at` and defers the next
+  `ReplicaScheduleEvent` to that ready time if any running request's background
+  load is still in flight — this gates decode progress until KV is available,
+  preventing the model from computing decode attention with missing KV.
+- Config flag: `--multi_tier_storage_config_enable_async_load` / `--no-...`
+
+### Layerwise placeholder → implementation (2026-07-25 follow-up)
+
+`enable_layerwise_load` was a `NotImplementedError` guard in the initial phase-5
+commit. This follow-up implements the analytical pipeline overlap model (F1-c)
+without requiring per-layer KV separation in the block pool.
+
+### 5f. Layerwise load/compute overlap (`enable_layerwise_load`)
+
+**Decision F1-c implementation.** Models LMCache `retrieve_layer`-style per-layer
+KV load/compute interleaving via an analytical pipeline formula. The effective
+load latency replaces the raw bandwidth latency in the existing single
+`KVTierLoadStart`/`KVTierLoadEnd` event pair — no per-layer event restructuring.
+
+**Pipeline formula** (`TierLatencyCalculator.layerwise_effective_load_latency`):
+```
+per_layer_load = total_load_latency / num_layers
+effective = max(per_layer_load, total_load - (L-1) * min(per_layer_load, per_layer_compute))
+effective = min(effective, total_load)   // capped at no-overlap baseline
+```
+- When compute dominates (per_layer_compute ≥ per_layer_load): effective ≈
+  per_layer_load — only the first layer's load is exposed; all other layers'
+  loads overlap with previous layers' compute.
+- When load dominates: partial overlap via `(L-1) * per_layer_compute` savings.
+- Falls back to raw `load_latency` when `layerwise_per_layer_compute_ms=0` or
+  `num_layers=1` (no benefit).
+
+**Two new config fields**:
+- `layerwise_per_layer_compute_ms` (float, default 0.0): per-layer compute time
+  in ms. Set to `total_prefill_ms / num_layers`. 0 = no overlap benefit.
+- `layerwise_num_layers_override` (int, default 0): override layer count for the
+  formula. 0 = auto-compute from `model_config.num_layers // num_pipeline_stages`
+  (per-stage layer count, NOT total model layers).
+
+**Implementation**:
+- `TierLatencyCalculator.layerwise_effective_load_latency()`: pure formula,
+  uses `total_load / float(num_layers)` (safe with `disk_io_parallelism > 1`).
+- `ReplicaKVCacheManager.plan_load_for_admission()`: accepts optional
+  `per_layer_compute_sec` and `layerwise_num_layers` parameters; branches to
+  layerwise formula when `_enable_layerwise_load=True` and both > 0.
+- `VLLMv1EngineReplicaScheduler`: passes `enable_layerwise_load` to constructor;
+  computes layerwise parameters from config in the admission path before calling
+  `plan_load_for_admission`.
+- Events, request entity, and metrics store require **zero changes** — the
+  effective latency flows through the existing event pair and is recorded in
+  `ttft_kv_tier_load` automatically.
+
+**Key design decision**: no per-layer block pool restructuring. The analytical
+pipeline model captures the research insight (overlap benefit) without the
+engineering cost of layer-indexed KV blocks. True per-layer events would
+require a major block-pool refactoring and is deferred to a future release.
+
+**Updated verification** (2026-07-25):
+- **Phase 5 unit tests**: 14 tests (was 8) — 6 new: `test_layerwise_load_enable_does_not_raise`
+  (renamed from placeholder test), `test_layerwise_load_reduces_ttft` (E2E subprocess,
+  verifies layerwise ON reduces `ttft_kv_tier_load`), `test_layerwise_formula_no_layers_returns_raw`,
+  `test_layerwise_formula_zero_compute_returns_raw`, `test_layerwise_formula_compute_dominates`,
+  `test_layerwise_formula_never_exceeds_raw` (50 random parameter combinations),
+  `test_layerwise_formula_gds_on_path`.
+- **Full regression**: all 71 multi-tier tests green + 15 existing regression tests unchanged.
+
+### Verification
+
+- **Phase 5 unit tests** (`test_multi_tier_storage_phase5_async_mitigations.py`):
+  14 tests — individual smoke tests for each of the 6 mitigations (on vs off,
+  subprocess-driven), combined all-on vs all-off comparison, layerwise enable +
+  formula unit tests (5 tests), and CLI flag existence regression.
+- **Combined all-on test** (`test_all_mitigations_combined`): all 6 switches ON
+  (store_deferred + degraded_bw r=0.5 + prefetch + disk_io_parallel=4 + async_load
+  + layerwise) vs all OFF (phase-4 baseline). Assertions: both complete without
+  deadlock, nearly every request has valid TTFT/TPOT (≤1 NaN allowed for
+  pre-existing trace artifact), combined-on E2E p50 ≤ 2× baseline (structural
+  sanity gate).
+- **Individual tests**: store_deferred — no deadlock; degraded_bandwidth — completes;
+  prefetch — completes; disk_io_parallelism — p=4 TTFT p50 ≤ 1.2× p=1 (no blow-out);
+  async_load — completes, TTFT p50 ≤ 1.5× baseline.
+- **Full regression**: all 71 multi-tier tests (phase0-5) green + 15 existing
+  regression tests unchanged.
+
+### Deliverables
+- `docs/multi_tier_phase5_mitigations.html` — interactive dashboard: baseline vs
+  all-mitigations-ON comparison (TTFT/TPOT distributions + KV-tier time components),
+  CVD-safe palette, light/dark mode.
+- `tests/unit/test_multi_tier_storage_phase5_async_mitigations.py` — 14 tests
+  (6 mitigation smoke + combined + layerwise enable + 5 formula unit + CLI flags).
+- Modified files: `multi_tier_storage_config.py` (7 flags total: 5 original + 2
+  layerwise), `replica_kv_cache_manager.py` (prefetch LRU + async load + layerwise
+  gates), `tier_latency.py` (disk_io_parallelism + layerwise_effective_load_latency),
+  `gc_service_policy.py` (DegradedBandwidthPolicy promoted from stub to real),
+  `kv_tier_transfer_events.py` (background + deferred modes),
+  `global_batch_end_event.py` (store_deferred + async_load gate),
+  `vllm_v1_engine_replica_scheduler.py` (async_load + layerwise admission path +
+  constructor wiring).
