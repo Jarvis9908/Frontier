@@ -1242,6 +1242,14 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         ``get_kv_cache_transfer_bytes_per_element`` helper. This keeps the
         derivation consistent with KV-cache-transfer sizing across the codebase
         (injection correction #2/#3 in the task brief).
+
+        **num_layers correction**: ``page_bytes(block_size)`` returns the
+        per-layer KV size for one block.  In Frontier's hash model a single
+        block hash represents KV for *all* layers (see
+        ``BlockPool.cached_block_hash_to_block`` which maps one hash → N
+        physical blocks, one per layer).  The SSD tier stores and transfers at
+        hash granularity, so the per-hash byte size is ``num_layers ×
+        page_bytes``.
         """
         model_config = self._replica_config.model_config
         family = bind_attention_family(model_config).family
@@ -1255,10 +1263,13 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             runtime_num_kv_heads_per_worker=num_kv_heads,
             runtime_head_size=head_dim,
         )
-        # page_bytes already factors bytes_per_element * block_size *
-        # kv_factor * runtime_num_kv_heads_per_worker * runtime_head_size.
-        # We override bytes_per_element through the layout constructor to keep
-        # the family-declared kv_factor / head counts intact.
+        # page_bytes factors bytes_per_element * block_size * kv_factor *
+        # runtime_num_kv_heads_per_worker * runtime_head_size — this is the
+        # *per-layer* KV size.  One logical block (hash) spans all layers,
+        # so the per-hash byte size used by the SSD tier is num_layers ×
+        # page_bytes.  We override bytes_per_element through the layout
+        # constructor to keep the family-declared kv_factor / head counts
+        # intact.
         from frontier.attention.memory import AttentionRuntimeKVLayout
 
         layout = AttentionRuntimeKVLayout(
@@ -1268,7 +1279,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             runtime_head_size=layout.runtime_head_size,
             bytes_per_element=bytes_per_element,
         )
-        return int(layout.page_bytes(int(self._config.block_size)))
+        per_layer_bytes = int(layout.page_bytes(int(self._config.block_size)))
+        return per_layer_bytes * int(model_config.num_layers)
 
     def _build_ssd_tier(self, mts_cfg) -> Optional[SSDTier]:
         """Construct the SSD below-tier from the multi-tier storage config.
@@ -3462,7 +3474,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                             _layerwise_num_layers = max(
                                 1, int(getattr(model_cfg, "num_layers", 1)) // pp
                             )
-                load_latency, _load_bytes, load_hashes = (
+                load_latency, _load_bytes, load_hashes, _prefetch_info = (
                     self._kv_cache_manager.plan_load_for_admission(
                         request,
                         per_layer_compute_sec=_layerwise_compute_sec,
@@ -3496,6 +3508,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                                 self._dp_id,
                                 ClusterType.MONOLITHIC,
                                 ssd_tier=self._kv_cache_manager.ssd_tier,
+                                load_size_bytes=_load_bytes,
+                                prefetch_info=_prefetch_info,
                             )
                         )
                         continue
@@ -3551,6 +3565,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         ClusterType.MONOLITHIC,
                         ssd_tier=self._kv_cache_manager.ssd_tier,
                         background=True,
+                        load_size_bytes=_load_bytes,
+                        prefetch_info=_prefetch_info,
                     )
                 )
 

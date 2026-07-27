@@ -357,7 +357,7 @@ class SSDTier:
         # while busy is left for the GCEnd consecutive-fire probe.
         return self.maybe_fire_gc(now)
 
-    def maybe_fire_gc(self, now: float) -> List[object]:
+    def maybe_fire_gc(self, now: float, chained: bool = False) -> List[object]:
         """Fire a single GC pass if the write counter crosses the threshold and
         the SSD is idle (B1 / B7 single-instance + consecutive-fire).
 
@@ -374,6 +374,14 @@ class SSDTier:
         gates its chained re-probe on writes that actually accrued during the
         just-finished GC window (B7 fires on new work, not on stale state).
 
+        Parameters
+        ----------
+        now : float
+            Current simulation time (seconds).
+        chained : bool
+            True when this fire is a chained (consecutive) GC triggered by
+            ``on_gc_end`` (B7); False for a first fire from ``record_write``.
+
         Returns ``[GCStartEvent(now), GCEndEvent(now + stall)]`` on fire, else
         ``[]``. ``enable_gc=False`` always returns ``[]``.
         """
@@ -388,6 +396,10 @@ class SSDTier:
         self._gc_counter_at_last_fire = self._gc_write_counter
         # Sample the stall now (synchronous, deterministic in fire order).
         stall_sec = self._sample_stall_sec()
+        stall_ms = stall_sec * 1000.0
+        # Snapshot the IO queue depth and write counter at fire time.
+        io_queue_depth_snapshot = len(self._io_queue)
+        write_counter_snapshot = self._gc_write_counter
         self._gc_busy = True
         self._gc_free_at = float(now) + stall_sec
         # Import locally to avoid a circular import at module load time
@@ -396,8 +408,18 @@ class SSDTier:
         from frontier.events.gc_events import GCStartEvent, GCEndEvent
 
         return [
-            GCStartEvent(float(now), self._gc_free_at, ssd_tier=self),
-            GCEndEvent(self._gc_free_at, ssd_tier=self),
+            GCStartEvent(
+                float(now), self._gc_free_at, ssd_tier=self,
+                io_queue_depth_at_start=io_queue_depth_snapshot,
+                write_counter_at_fire=write_counter_snapshot,
+            ),
+            GCEndEvent(
+                self._gc_free_at, ssd_tier=self,
+                stall_ms=stall_ms,
+                io_queue_depth_at_start=io_queue_depth_snapshot,
+                write_counter_at_fire=write_counter_snapshot,
+                chained=chained,
+            ),
         ]
 
     def on_gc_end(self, gc_end_time: float) -> List[object]:
@@ -434,7 +456,7 @@ class SSDTier:
         if (
             self._gc_write_counter - self._gc_counter_at_last_fire
         ) >= self.gc_threshold_bytes:
-            chained = self.maybe_fire_gc(gc_end_time)
+            chained = self.maybe_fire_gc(gc_end_time, chained=True)
         return release_events + chained
 
     def release_io_queue(self, gc_end_time: float) -> List[object]:

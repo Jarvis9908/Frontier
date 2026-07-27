@@ -273,23 +273,20 @@ def _install_hooks():
     # ── plan_load_for_admission: 追踪 below-hit 细节 ──
     def _patched_plan_load(self, request, per_layer_compute_sec=0.0,
                             layerwise_num_layers=0):
-        latency, total_bytes, hashes = _orig_plan_load(
+        latency, total_bytes, hashes, prefetch_info = _orig_plan_load(
             self, request, per_layer_compute_sec, layerwise_num_layers)
         if hashes:
-            prefetch_hits = 0
-            if self._enable_prefetch and self._prefetched_hashes:
-                prefetch_hits = sum(1 for h in hashes
-                                    if h in self._prefetched_hashes)
             _emit({"type": "BELOW_HIT_PROBE",
                    "request_id": request.id,
                    "num_hashes": len(hashes),
                    "total_bytes": total_bytes,
                    "load_latency_s": round(latency, 9),
-                   "prefetch_hits": prefetch_hits,
+                   "prefetch_hits": prefetch_info.get("hit_count", 0),
+                   "prefetch_misses": prefetch_info.get("miss_count", 0),
                    "layerwise": (self._enable_layerwise_load
                                  and per_layer_compute_sec > 0),
                    "async": self._enable_async_load})
-        return latency, total_bytes, hashes
+        return latency, total_bytes, hashes, prefetch_info
 
     ReplicaKVCacheManager.plan_load_for_admission = _patched_plan_load
 

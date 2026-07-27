@@ -202,6 +202,11 @@ def _iter_mla_attention_operation_metrics(execution_time: ExecutionTime):
 
 
 class MetricsStore:
+    # PID mapping for Chrome trace visualization (cluster → process ID)
+    _CLUSTER_PID_MAP = {"MONOLITHIC":0,"PREFILL":1,"DECODE":2,"DECODE_ATTN":3,"DECODE_FFN":4}
+    # TID mapping for Chrome trace visualization (type → thread ID)
+    _TYPE_TID_MAP = {"COMPUTE":0,"COMM":1,"OVERHEAD":2,"TRANSFER":3,"KV_LOAD":4,"KV_STORE":5,"GC":6,"KV_PREFETCH":7}
+
     def __init__(
         self,
         simulation_config: SimulationConfig,
@@ -408,6 +413,8 @@ class MetricsStore:
                 pass
 
         self._init_wandb()
+        # Buffer for Chrome Trace events (parallel op-level visualization)
+        self._op_chrome_trace_events: list = []
 
     @property
     def trace_store(self) -> Optional["TraceStore"]:
@@ -567,6 +574,8 @@ class MetricsStore:
                 meta=meta,
             )
             self._trace_store.log_event(event)
+            if self._config.enable_chrome_trace:
+                self._op_chrome_trace_events.append(self._trace_event_to_chrome(event))
             cursor_ms += duration_ms
 
         def emit_related_collective_wait_traces() -> None:
@@ -1883,6 +1892,246 @@ class MetricsStore:
     def get_completed_requests(self) -> int:
         return getattr(self, "_completed_requests", 0)
 
+    # Minimum Chrome trace event duration in microseconds so short events
+    # (e.g. sub-ms KV loads on fast SSDs) remain visible at timeline scale.
+    _MIN_CHROME_DUR_US: float = 100.0  # 0.1 ms
+
+    def _trace_event_to_chrome(self, event) -> dict:
+        """Convert a TraceEvent to a Chrome Trace compatible dict.
+
+        Applies a minimum duration floor (_MIN_CHROME_DUR_US) so that
+        very short events remain visible in chrome://tracing.  The actual
+        duration is always preserved in ``args.actual_dur_us`` when the
+        floor is applied.
+        """
+        args = event.meta.copy() if event.meta else {}
+        for field in ("batch_id", "replica_id", "layer_id", "request_id"):
+            val = getattr(event, field, None)
+            if val is not None:
+                args[field] = val
+        raw_dur_us = event.duration_ms * 1_000.0
+        display_dur_us = max(raw_dur_us, self._MIN_CHROME_DUR_US)
+        if display_dur_us != raw_dur_us:
+            args["actual_dur_us"] = raw_dur_us
+        return {
+            "name": event.name,
+            "cat": event.type,
+            "ph": "X",
+            "ts": event.ts_start * 1_000_000.0,
+            "dur": display_dur_us,
+            "pid": self._CLUSTER_PID_MAP.get(event.cluster, 0),
+            "tid": self._TYPE_TID_MAP.get(event.type, 0),
+            "args": args,
+        }
+
+    def emit_kv_load_trace(
+        self,
+        ts_start: float,
+        duration_ms: float,
+        num_hashes: int,
+        load_size_bytes: int,
+        bw_latency_ms: float,
+        gc_queue_wait_ms: float,
+        background: bool,
+        request_ids: list,
+        replica_id: int,
+        dp_id: int,
+        cluster_type: ClusterType,
+        gds_enabled: bool,
+    ) -> None:
+        """Emit a KV load trace event (TraceStore + Chrome trace)."""
+        if self._trace_store and self._config.enable_op_level_tracing:
+            from frontier.metrics.trace_store import TraceEvent
+
+            event = TraceEvent(
+                type="KV_LOAD",
+                name="kv_tier_load",
+                ts_start=ts_start,
+                duration_ms=duration_ms,
+                cluster=cluster_type.name,
+                replica_id=replica_id,
+                layer_id=-1,
+                meta={
+                    "num_hashes": num_hashes,
+                    "load_size_bytes": load_size_bytes,
+                    "bw_latency_ms": bw_latency_ms,
+                    "gc_queue_wait_ms": gc_queue_wait_ms,
+                    "background": background,
+                    "request_ids": request_ids,
+                    "replica_id": replica_id,
+                    "dp_id": dp_id,
+                    "gds_enabled": gds_enabled,
+                },
+            )
+            self._trace_store.log_event(event)
+            if self._config.enable_chrome_trace:
+                self._op_chrome_trace_events.append(
+                    self._trace_event_to_chrome(event)
+                )
+
+    def emit_kv_store_trace(
+        self,
+        ts_start: float,
+        duration_ms: float,
+        store_size_bytes: int,
+        bw_latency_ms: float,
+        gc_queue_wait_ms: float,
+        deferred: bool,
+        request_ids: list,
+        replica_id: int,
+        dp_id: int,
+        cluster_type: ClusterType,
+    ) -> None:
+        """Emit a KV store trace event (TraceStore + Chrome trace)."""
+        if self._trace_store and self._config.enable_op_level_tracing:
+            from frontier.metrics.trace_store import TraceEvent
+
+            event = TraceEvent(
+                type="KV_STORE",
+                name="kv_tier_store",
+                ts_start=ts_start,
+                duration_ms=duration_ms,
+                cluster=cluster_type.name,
+                replica_id=replica_id,
+                layer_id=-1,
+                meta={
+                    "store_size_bytes": store_size_bytes,
+                    "bw_latency_ms": bw_latency_ms,
+                    "gc_queue_wait_ms": gc_queue_wait_ms,
+                    "deferred": deferred,
+                    "request_ids": request_ids,
+                    "replica_id": replica_id,
+                    "dp_id": dp_id,
+                },
+            )
+            self._trace_store.log_event(event)
+            if self._config.enable_chrome_trace:
+                self._op_chrome_trace_events.append(
+                    self._trace_event_to_chrome(event)
+                )
+
+    def emit_gc_trace(
+        self,
+        ts_start: float,
+        duration_ms: float,
+        stall_ms: float,
+        gc_threshold_bytes: int,
+        write_counter_at_fire: int,
+        io_queue_depth_at_start: int,
+        io_queue_depth_released: int,
+        chained: bool,
+        degraded_bandwidth_ratio: float,
+        replica_id: int,
+        dp_id: int,
+        cluster_type: ClusterType,
+    ) -> None:
+        """Emit a GC trace event (TraceStore + Chrome trace).
+
+        Captures snapshot data from GC start time so the trace event provides
+        the full context of the GC pass (queue depth, write counter, threshold,
+        stall, chained flag, bandwidth ratio) at a single point after completion.
+        """
+        if self._trace_store and self._config.enable_op_level_tracing:
+            from frontier.metrics.trace_store import TraceEvent
+
+            event = TraceEvent(
+                type="GC",
+                name="ssd_gc",
+                ts_start=ts_start,
+                duration_ms=duration_ms,
+                cluster=cluster_type.name,
+                replica_id=replica_id,
+                layer_id=-1,
+                meta={
+                    "stall_ms": stall_ms,
+                    "gc_threshold_bytes": gc_threshold_bytes,
+                    "write_counter_at_fire": write_counter_at_fire,
+                    "io_queue_depth_at_start": io_queue_depth_at_start,
+                    "io_queue_depth_released": io_queue_depth_released,
+                    "chained": chained,
+                    "degraded_bandwidth_ratio": degraded_bandwidth_ratio,
+                    "replica_id": replica_id,
+                    "dp_id": dp_id,
+                },
+            )
+            self._trace_store.log_event(event)
+            if self._config.enable_chrome_trace:
+                self._op_chrome_trace_events.append(
+                    self._trace_event_to_chrome(event)
+                )
+
+    def emit_prefetch_trace(
+        self,
+        ts_start: float,
+        request_id: int,
+        hit_count: int,
+        miss_count: int,
+        replica_id: int,
+        dp_id: int,
+        cluster_type: ClusterType,
+    ) -> None:
+        """Emit a KV prefetch trace event (TraceStore + Chrome trace).
+
+        Records prefetch hit/miss counts from the in-memory prefetch cache
+        (Phase 5) when a below-hit KV load completes. Hits mean the hash was
+        already in the prefetch LRU and skipped the SSD read; misses means
+        the hash needed a physical SSD->GPU load.
+        """
+        if self._trace_store and self._config.enable_op_level_tracing:
+            from frontier.metrics.trace_store import TraceEvent
+
+            if hit_count > 0:
+                event = TraceEvent(
+                    type="KV_PREFETCH",
+                    name="kv_prefetch_hit",
+                    ts_start=ts_start,
+                    duration_ms=0,
+                    cluster=cluster_type.name,
+                    replica_id=replica_id,
+                    layer_id=-1,
+                    meta={
+                        "hit_count": hit_count,
+                        "request_id": request_id,
+                        "replica_id": replica_id,
+                        "dp_id": dp_id,
+                    },
+                )
+                self._trace_store.log_event(event)
+                if self._config.enable_chrome_trace:
+                    self._op_chrome_trace_events.append(
+                        self._trace_event_to_chrome(event)
+                    )
+
+            if miss_count > 0:
+                event = TraceEvent(
+                    type="KV_PREFETCH",
+                    name="kv_prefetch_miss",
+                    ts_start=ts_start,
+                    duration_ms=0,
+                    cluster=cluster_type.name,
+                    replica_id=replica_id,
+                    layer_id=-1,
+                    meta={
+                        "miss_count": miss_count,
+                        "request_id": request_id,
+                        "replica_id": replica_id,
+                        "dp_id": dp_id,
+                    },
+                )
+                self._trace_store.log_event(event)
+                if self._config.enable_chrome_trace:
+                    self._op_chrome_trace_events.append(
+                        self._trace_event_to_chrome(event)
+                    )
+
+    def _write_op_chrome_trace(self) -> None:
+        """Write op-level Chrome Trace JSON if events were collected."""
+        if not self._config.enable_chrome_trace or not self._op_chrome_trace_events:
+            return
+        path = os.path.join(self._config.output_dir, "op_chrome_trace.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"traceEvents": self._op_chrome_trace_events}, f)
+
     def _write_op_precision_metadata(self) -> None:
         from frontier.logger import init_logger
 
@@ -1919,6 +2168,7 @@ class MetricsStore:
         # Flush and close TraceStore if active
         if self.trace_store:
             self.trace_store.close()
+        self._write_op_chrome_trace()
 
         logger.info("Metrics output completed")
 
@@ -4357,6 +4607,9 @@ class MetricsStore:
             transfer_meta["model_name"] = cluster_config.replica_config.model_name
             transfer_meta["request_ids"] = request_ids
             transfer_meta["source_dp_id"] = source_dp_id
+            transfer_meta["source_cluster"] = transfer_info.source_cluster_type.name
+            transfer_meta["target_cluster"] = target_cluster_type.name
+            transfer_meta["transfer_time_ms"] = transfer_info.transfer_time_ms
 
             event = TraceEvent(
                 type="TRANSFER",

@@ -225,17 +225,19 @@ def test_load_only_blocks_admitting_request() -> None:
     mgr.ssd_tier.store_blocks([501, 502, 503])
     # Mirror the admission drop-one fixup: trim one hash (all-on-SSD case).
     mgr.set_pending_below_hit(r1, [501, 502], 2 * bs)
-    lat1, bytes1, hashes1 = mgr.plan_load_for_admission(r1)
+    lat1, bytes1, hashes1, pf1 = mgr.plan_load_for_admission(r1)
     assert lat1 > 0.0, "below-hit request must pay a positive load latency"
     assert bytes1 == 2 * B
     assert hashes1 == [501, 502]
+    assert pf1 == {"hit_count": 0, "miss_count": 0}
 
     # r2: no below-hit (no pending set) -> latency 0, not deferred.
     r2 = _req(102, num_prefill_tokens=32, block_hash_ids=[601, 602])
-    lat2, bytes2, hashes2 = mgr.plan_load_for_admission(r2)
+    lat2, bytes2, hashes2, pf2 = mgr.plan_load_for_admission(r2)
     assert lat2 == 0.0 and bytes2 == 0 and hashes2 == [], (
         "non-below-hit request must NOT be load-deferred (latency 0)"
     )
+    assert pf2 == {"hit_count": 0, "miss_count": 0}
 
     # Simulate the scheduler's deferred-pending gate + LoadEnd re-admit.
     pending: set[int] = set()
@@ -404,8 +406,9 @@ def test_byte_level_regression_cap0() -> None:
     req = _req(501, num_prefill_tokens=48, block_hash_ids=[1, 2, 3])
     # set_pending_below_hit is a no-op when SSD disabled (pops the entry).
     mgr.set_pending_below_hit(req, [1, 2], 32)
-    lat, nbytes, hashes = mgr.plan_load_for_admission(req)
+    lat, nbytes, hashes, pf = mgr.plan_load_for_admission(req)
     assert (lat, nbytes, hashes) == (0.0, 0, [])
+    assert pf == {"hit_count": 0, "miss_count": 0}
     # allocate_slots follows the base (single-tier) path; store is inert.
     mgr.allocate_slots(req, num_tokens=48, new_computed_blocks=[])
     slat, sbytes, stouched, sgc = mgr.plan_store_for_batch([req], is_decode_batch=False)

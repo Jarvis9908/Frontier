@@ -62,6 +62,8 @@ class GCStartEvent(BaseEvent):
         replica_id: int = 0,
         dp_id: int = 0,
         cluster_type: ClusterType = ClusterType.MONOLITHIC,
+        io_queue_depth_at_start: int = 0,
+        write_counter_at_fire: int = 0,
     ) -> None:
         super().__init__(time, EventType.GC_START)
         self._gc_end_time = float(gc_end_time)
@@ -69,6 +71,8 @@ class GCStartEvent(BaseEvent):
         self._replica_id = int(replica_id)
         self._dp_id = int(dp_id)
         self._cluster_type = cluster_type
+        self._io_queue_depth_at_start = int(io_queue_depth_at_start)
+        self._write_counter_at_fire = int(write_counter_at_fire)
 
     @property
     def gc_end_time(self) -> float:
@@ -136,12 +140,20 @@ class GCEndEvent(BaseEvent):
         replica_id: int = 0,
         dp_id: int = 0,
         cluster_type: ClusterType = ClusterType.MONOLITHIC,
+        stall_ms: float = 0.0,
+        io_queue_depth_at_start: int = 0,
+        write_counter_at_fire: int = 0,
+        chained: bool = False,
     ) -> None:
         super().__init__(time, EventType.GC_END)
         self._ssd_tier = ssd_tier
         self._replica_id = int(replica_id)
         self._dp_id = int(dp_id)
         self._cluster_type = cluster_type
+        self._stall_ms = float(stall_ms)
+        self._io_queue_depth_at_start = int(io_queue_depth_at_start)
+        self._write_counter_at_fire = int(write_counter_at_fire)
+        self._chained = bool(chained)
 
     def handle_event(
         self,
@@ -159,6 +171,21 @@ class GCEndEvent(BaseEvent):
             released_depth,
             1 if any(getattr(e, "_event_type", None) == EventType.GC_START for e in events) else 0,
             self._ssd_tier.gc_write_counter,
+        )
+        # Emit GC trace event with snapshot data captured at GC start time.
+        metrics_store.emit_gc_trace(
+            ts_start=self.time - self._stall_ms / 1000.0,  # GC start time
+            duration_ms=self._stall_ms,
+            stall_ms=self._stall_ms,
+            gc_threshold_bytes=self._ssd_tier.gc_threshold_bytes,
+            write_counter_at_fire=self._write_counter_at_fire,
+            io_queue_depth_at_start=self._io_queue_depth_at_start,
+            io_queue_depth_released=released_depth,
+            chained=self._chained,
+            degraded_bandwidth_ratio=0.0,  # full_block default
+            replica_id=self._replica_id,
+            dp_id=self._dp_id,
+            cluster_type=self._cluster_type,
         )
         return events
 

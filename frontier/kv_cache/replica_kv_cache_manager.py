@@ -310,14 +310,16 @@ class ReplicaKVCacheManager(KVCacheManager):
         self, request: Request,
         per_layer_compute_sec: float = 0.0,
         layerwise_num_layers: int = 0,
-    ) -> "tuple[float, int, list[int]]":
+    ) -> "tuple[float, int, list[int], dict]":
         """Plan the SSD->GPU load for a below-hit admit-defer (P2.2).
 
         Reads the pending below-hit hash set (populated by
         :meth:`set_pending_below_hit` during admission prep) WITHOUT consuming
-        it. Returns ``(latency_sec, total_bytes, hashes)``. ``latency_sec`` is 0
-        when the calculator is inactive (byte-level regression) or when the
-        request has no below-hit block (non below-hit admit -> no load).
+        it. Returns ``(latency_sec, total_bytes, hashes, prefetch_info)``.
+        ``latency_sec`` is 0 when the calculator is inactive (byte-level
+        regression) or when the request has no below-hit block (non below-hit
+        admit -> no load).  ``prefetch_info`` is a dict with ``hit_count``
+        and ``miss_count`` keys (both 0 when prefetch is disabled).
 
         Phase 5 prefetch: when ``_enable_prefetch`` is True and the prefetch
         cache is non-empty, any hashes already in the prefetch cache are
@@ -332,17 +334,21 @@ class ReplicaKVCacheManager(KVCacheManager):
         """
         hashes = list(self._pending_below_hit.get(request.id, []))
         if not hashes or self._ssd_tier is None:
-            return 0.0, 0, []
+            return 0.0, 0, [], {"hit_count": 0, "miss_count": 0}
         bytes_per_block = self._ssd_tier.bytes_per_block
         # Phase 5 prefetch: filter out hashes already in the in-memory
         # prefetch cache. These hashes carry zero load latency but are still
-        # reported so the caller knows the full carried-block list.
+        # reported so the caller knows the full carried-block set.
         if self._enable_prefetch and self._prefetched_hashes:
             uncached_hashes = [h for h in hashes if h not in self._prefetched_hashes]
             num_uncached = len(uncached_hashes)
+            prefetch_hits = len(hashes) - num_uncached
+            prefetch_misses = num_uncached
         else:
             uncached_hashes = hashes
             num_uncached = len(hashes)
+            prefetch_hits = 0
+            prefetch_misses = 0
         total_bytes = num_uncached * int(bytes_per_block)
         if self._enable_layerwise_load and per_layer_compute_sec > 0.0 and layerwise_num_layers > 1:
             latency = self._tier_latency.layerwise_effective_load_latency(
@@ -350,7 +356,8 @@ class ReplicaKVCacheManager(KVCacheManager):
             )
         else:
             latency = self._tier_latency.load_latency(total_bytes)
-        return latency, total_bytes, hashes
+        prefetch_info = {"hit_count": prefetch_hits, "miss_count": prefetch_misses}
+        return latency, total_bytes, hashes, prefetch_info
 
     def on_load_complete(self, request: Request, load_hashes: list[int]) -> None:
         """SSD->GPU load completion: touch LRU for the loaded hashes (design).

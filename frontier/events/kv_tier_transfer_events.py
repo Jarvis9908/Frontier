@@ -58,6 +58,8 @@ class KVTierLoadStartEvent(BaseEvent):
         cluster_type: ClusterType = ClusterType.MONOLITHIC,
         ssd_tier=None,
         background: bool = False,
+        load_size_bytes: int = 0,
+        prefetch_info: "dict | None" = None,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_LOAD_START)
         self._request = request
@@ -68,6 +70,8 @@ class KVTierLoadStartEvent(BaseEvent):
         self._cluster_type = cluster_type
         self._ssd_tier = ssd_tier
         self._background = bool(background)
+        self._load_size_bytes = int(load_size_bytes)
+        self._prefetch_info: dict = prefetch_info if prefetch_info is not None else {"hit_count": 0, "miss_count": 0}
 
     def handle_event(
         self,
@@ -90,6 +94,8 @@ class KVTierLoadStartEvent(BaseEvent):
                 self._cluster_type,
                 start_time=self.time,
                 background=self._background,
+                load_size_bytes=self._load_size_bytes,
+                prefetch_info=self._prefetch_info,
             )
 
         # Phase 3 GC: ask the SSD whether this IO queues behind a GC pass.
@@ -153,6 +159,8 @@ class KVTierLoadEndEvent(BaseEvent):
         cluster_type: ClusterType = ClusterType.MONOLITHIC,
         start_time: float = 0.0,
         background: bool = False,
+        load_size_bytes: int = 0,
+        prefetch_info: "dict | None" = None,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_LOAD_END)
         self._request = request
@@ -163,6 +171,8 @@ class KVTierLoadEndEvent(BaseEvent):
         self._cluster_type = cluster_type
         self._start_time = float(start_time)
         self._background = bool(background)
+        self._load_size_bytes = int(load_size_bytes)
+        self._prefetch_info: dict = prefetch_info if prefetch_info is not None else {"hit_count": 0, "miss_count": 0}
 
     def handle_event(
         self,
@@ -173,6 +183,36 @@ class KVTierLoadEndEvent(BaseEvent):
         # the wall-clock interval so GC queueing wait is folded in (note #3).
         duration = max(0.0, self.time - self._start_time)
         self._request.on_kv_tier_load_complete(self.time, duration)
+
+        # Emit KV load trace event (Phase B).
+        gc_queue_wait_ms = max(0.0, (duration - self._load_latency_sec) * 1000.0)
+        bw_latency_ms = self._load_latency_sec * 1000.0
+        metrics_store.emit_kv_load_trace(
+            ts_start=self._start_time,
+            duration_ms=duration * 1000.0,
+            num_hashes=len(self._load_hashes),
+            load_size_bytes=self._load_size_bytes,
+            bw_latency_ms=bw_latency_ms,
+            gc_queue_wait_ms=gc_queue_wait_ms,
+            background=self._background,
+            request_ids=[str(self._request.id)],
+            replica_id=self._replica_id,
+            dp_id=self._dp_id,
+            cluster_type=self._cluster_type,
+            gds_enabled=False,
+        )
+
+        # Phase E: emit prefetch hit/miss trace after load completes.
+        if self._prefetch_info.get("hit_count", 0) > 0 or self._prefetch_info.get("miss_count", 0) > 0:
+            metrics_store.emit_prefetch_trace(
+                ts_start=self._start_time,
+                request_id=self._request.id,
+                hit_count=int(self._prefetch_info.get("hit_count", 0)),
+                miss_count=int(self._prefetch_info.get("miss_count", 0)),
+                replica_id=self._replica_id,
+                dp_id=self._dp_id,
+                cluster_type=self._cluster_type,
+            )
 
         # Phase 5 async load (background=True): the request was already admitted
         # to running; the load finishes in the background. Record the ready
@@ -362,6 +402,22 @@ class KVTierStoreEndEvent(BaseEvent):
         duration = max(0.0, self.time - self._start_time)
         for req in self._requests:
             req.on_kv_tier_store_complete(self.time, duration)
+
+        # Emit KV store trace event (Phase C).
+        gc_queue_wait_ms = max(0.0, (duration - self._store_latency_sec) * 1000.0)
+        bw_latency_ms = self._store_latency_sec * 1000.0
+        metrics_store.emit_kv_store_trace(
+            ts_start=self._start_time,
+            duration_ms=duration * 1000.0,
+            store_size_bytes=self._total_bytes,
+            bw_latency_ms=bw_latency_ms,
+            gc_queue_wait_ms=gc_queue_wait_ms,
+            deferred=self._deferred,
+            request_ids=[str(r.id) for r in self._requests],
+            replica_id=self._replica_id,
+            dp_id=self._dp_id,
+            cluster_type=self._cluster_type,
+        )
 
         # Phase 5: deferred store records metrics only (no ReplicaScheduleEvent).
         # The next-batch schedule was NOT blocked by this store; the caller
