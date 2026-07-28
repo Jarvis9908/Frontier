@@ -43,3 +43,7 @@ class EventType(BaseIntEnum):
     # carries the interval; GCEnd drives the state machine. MONOLITHIC only (J2).
     GC_START = 30
     GC_END = 31
+    # Phase 6 (two-stage KV store): GPU->DRAM stage-1 completion event.
+    # Splits the original single KVTierStoreEndEvent into two stages
+    # matching LMCache's GPU->CPU memcpy (sync) + CPU->Disk (async).
+    KV_TIER_STORE_STAGE1_END = 32

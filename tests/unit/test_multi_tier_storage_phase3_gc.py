@@ -298,13 +298,19 @@ def test_gc_stall_propagates_to_tpot_via_store() -> None:
     """A store arriving during a GC pass is queued; StoreEnd deferred to
     gc_end + store_bw, blocking batch->next and accruing _kv_tier_store_time.
 
-    Uses the real KVTierStoreStartEvent.handle_event against a GC-busy SSD: the
-    handler must return [] (queued, no End emitted) and the deferred End is
-    built by release_io_queue at gc_end + bw_latency. The mock Request's
-    kv_tier_store_time accrues the wall-clock interval end - start which
-    includes the GC wait -> TPOT_KV_TIER_STORE propagation.
+    Uses the real KVTierStoreStartEvent + KVTierStoreStage1EndEvent chain
+    against a GC-busy SSD. Phase 6 two-stage model:
+    - Stage 1 (host-link, not an SSD IO) is NEVER queued → Stage1End always
+      fires.
+    - Stage 2 (SSD write) IS an SSD IO → queued during GC via plan_io.
+    - ReplicaScheduleEvent fires at Stage1End (batch unblocked early).
+    - Stage2 End is built by release_io_queue at gc_end + stage2_latency.
+    The mock Request's kv_tier_store_time accrues the wall-clock interval
+    end - start which includes the GC wait -> TPOT_KV_TIER_STORE propagation.
     """
-    from frontier.events.kv_tier_transfer_events import KVTierStoreStartEvent
+    from frontier.events.kv_tier_transfer_events import (
+        KVTierStoreStartEvent, KVTierStoreStage1EndEvent,
+    )
     from frontier.types import ClusterType
 
     B = 65536
@@ -312,7 +318,9 @@ def test_gc_stall_propagates_to_tpot_via_store() -> None:
     sigma = 0.0
     tier = _ssdtier_gc(capacity_blocks=4, bytes_per_block=B,
                        gc_op_factor=0.001, mu=mu, sigma=sigma, seed=7)
-    store_bw_latency = 0.003  # 3 ms
+    host_link_lat = 0.001   # 1 ms (stage 1: GPU->DRAM)
+    ssd_write_lat = 0.002   # 2 ms (stage 2: DRAM->SSD)
+    total_store_lat = host_link_lat + ssd_write_lat  # 3 ms
 
     # Fire a GC at t0 = 0 to put the SSD in a busy state.
     tier._gc_write_counter = tier.gc_threshold_bytes + 1
@@ -321,8 +329,7 @@ def test_gc_stall_propagates_to_tpot_via_store() -> None:
     S = gc_end.time - gc_start.time
     assert tier.is_busy()
 
-    # A store Start lands mid-GC. Build mock requests with the on_kv_tier_store_*
-    # callbacks the StoreStart / StoreEnd handlers call.
+    # Build mock requests with the on_kv_tier_store_* callbacks.
     req = SimpleNamespace(id=1)
     req._kv_tier_store_start_time = None
     req._kv_tier_store_time = 0.0
@@ -331,50 +338,88 @@ def test_gc_stall_propagates_to_tpot_via_store() -> None:
         t if req._kv_tier_store_start_time is None
         else min(req._kv_tier_store_start_time, t),
     )
+    # Stage 1 completion callback.
+    req._kv_tier_store_stage1_time = 0.0
+    req._kv_tier_store_stage1_end_time = 0.0
+    req.on_kv_tier_store_stage1_complete = lambda et, dur: (
+        setattr(req, "_kv_tier_store_stage1_end_time", et),
+        setattr(req, "_kv_tier_store_stage1_time", dur),
+    )
+    # Stage 2 (total) completion callback.
     def _complete(t, dur):
         req._kv_tier_store_time += float(dur)
     req.on_kv_tier_store_complete = _complete
 
     t1 = S / 2.0  # store arrives mid-GC
     start = KVTierStoreStartEvent(
-        t1, store_bw_latency, [req], total_bytes=B,
+        t1, total_store_lat, [req], total_bytes=B,
         replica_id=0, dp_id=0,
         cluster_type=ClusterType.MONOLITHIC,
         ssd_tier=tier,
+        stage1_latency_sec=host_link_lat,
+        stage2_latency_sec=ssd_write_lat,
     )
-    # handle_event should queue (return []) because the SSD is busy.
+    # Phase 6: StoreStart always emits Stage1End (stage 1 is host-link, never
+    # queued behind GC). Only stage 2 goes through plan_io.
     class _DummyMetrics:
-        pass
+        def emit_kv_store_trace(self, **kwargs):
+            pass
     emitted = start.handle_event(scheduler=None, metrics_store=_DummyMetrics())
-    assert emitted == [], "store arriving during GC must NOT emit an End (queued)"
+    assert len(emitted) == 1 and isinstance(emitted[0], KVTierStoreStage1EndEvent), (
+        "StoreStart must emit Stage1End (stage 1 host-link is never queued)"
+    )
     assert req._kv_tier_store_start_time == pytest.approx(t1), (
         "store_start must seed the per-request store window start at emit time"
     )
-    assert tier.io_queue_depth == 1
 
-    # GCEnd releases the queue: the deferred StoreEnd is built at
-    # max(t1, gc_end.time) + bw_latency = gc_end + bw_latency.
+    # Stage1End fires at t1 + host_link_lat. It calls plan_io for stage 2
+    # (SSD write, 2ms). Since GC is busy, this stage-2 IO is queued.
+    stage1 = emitted[0]
+    assert stage1.time == pytest.approx(t1 + host_link_lat)
+    from frontier.events.replica_schedule_event import ReplicaScheduleEvent
+    stage1_results = stage1.handle_event(scheduler=None, metrics_store=_DummyMetrics())
+    # Stage1End emits ReplicaScheduleEvent (unblock next batch) but NO
+    # KVTierStoreEndEvent (stage 2 is queued behind GC).
+    has_replica = any(isinstance(e, ReplicaScheduleEvent) for e in stage1_results)
+    has_store_end = any(
+        getattr(e, "_event_type", None) is not None
+        and e._event_type.name == "KV_TIER_STORE_END"
+        for e in stage1_results
+    )
+    assert has_replica, "Stage1End must emit ReplicaScheduleEvent to unblock next batch"
+    assert not has_store_end, (
+        "Stage1End must NOT emit StoreEnd when stage 2 is queued behind GC"
+    )
+    assert tier.io_queue_depth == 1, (
+        "stage-2 IO must be queued (io_queue_depth=1); stage 1 was never queued"
+    )
+
+    # GCEnd releases the queue: the deferred StoreEnd (stage 2) is built at
+    # max(stage1.time, gc_end.time) + ssd_write_lat.
     released = tier.on_gc_end(gc_end.time)
     store_ends = [e for e in released if getattr(e, "_event_type", None)
                   is not None and e._event_type.name == "KV_TIER_STORE_END"]
-    assert len(store_ends) == 1, "exactly one deferred StoreEnd must be released"
+    assert len(store_ends) == 1, "exactly one deferred StoreEnd (stage 2) must be released"
     end = store_ends[0]
-    expected_end = gc_end.time + store_bw_latency
+    # Stage1End fires at t1 + host_link_lat; the deferred stage-2 End is at
+    # max(stage1.time, gc_end) + ssd_write_lat = gc_end + ssd_write_lat (since
+    # gc_end > stage1.time for a mid-GC arrival).
+    expected_end = gc_end.time + ssd_write_lat
     assert end.time == pytest.approx(expected_end), (
-        f"deferred StoreEnd must be at gc_end+store_bw, got {end.time} "
+        f"deferred StoreEnd (stage 2) must be at gc_end+ssd_write, got {end.time} "
         f"expected {expected_end}"
     )
     # The store's accrued duration = end.time - t1 = (gc_end - t1) +
-    # store_bw_latency. This is STRICTLY MORE than store_bw_latency, proving
+    # ssd_write_lat. This is STRICTLY MORE than total_store_lat, proving
     # the GC wait folds into _kv_tier_store_time -> TPOT propagation (note #3).
     accrued = end.time - t1
-    expected_accrued = (gc_end.time - t1) + store_bw_latency
+    expected_accrued = (gc_end.time - t1) + ssd_write_lat
     assert accrued == pytest.approx(expected_accrued), (
-        f"store accrued duration must be (gc_end - t1) + store_bw; "
+        f"store accrued duration must be (gc_end - t1) + ssd_write; "
         f"got {accrued} expected {expected_accrued}"
     )
-    assert accrued > store_bw_latency, (
-        "a GC-queued store must accrue MORE than its bare bandwidth latency "
+    assert accrued > total_store_lat, (
+        "a GC-queued store must accrue MORE than its bare total store latency "
         "(the GC wait is folded in — note #3)"
     )
     assert end.time > gc_end.time

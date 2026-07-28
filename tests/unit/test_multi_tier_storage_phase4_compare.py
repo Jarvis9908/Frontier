@@ -109,12 +109,18 @@ def _pooled(dfs: list[pd.DataFrame]) -> pd.DataFrame:
 
 
 def test_ssd_nogds_tail_worse_than_ssd_gds(tmp_path: Path) -> None:
-    """SSD-noGDS (unmitigated) p99/p999 TPOT > SSD-GDS (mitigated), and the
-    GC-stall store accrual (tpot_kv_tier_store) is larger for noGDS.
+    """SSD-noGDS (unmitigated) GC-stall store accrual > SSD-GDS (mitigated).
+
+    Phase 6 two-stage store: the GC tail no longer propagates to aggregate
+    TPOT through batch blocking (ReplicaScheduleEvent fires at Stage1End,
+    before the GC-queued Stage2 write completes). Instead, the GC tail is
+    measured via ``tpot_kv_tier_store`` -- the per-request store accrual
+    that folds in the full wall-clock interval including GC queue wait.
 
     Pools across seeds 1-3 (P4.1 statistical protocol: multi-seed pooled
-    percentiles). The mitigation gap is structural (sigma 2.0 vs 0.5 + op_factor
-    0.05 vs 0.5 + GDS off vs on), so the pooled gap is large and stable.
+    percentiles). The mitigation gap is structural (sigma 2.0 vs 0.5 +
+    op_factor 0.05 vs 0.5 + GDS off vs on), so the GC-stall store accrual
+    gap is large and stable.
     """
     gds_dfs = [_run("SSD-GDS", s, tmp_path / f"gds_s{s}") for s in (1, 2, 3)]
     nogds_dfs = [_run("SSD-noGDS", s, tmp_path / f"nogds_s{s}") for s in (1, 2, 3)]
@@ -125,17 +131,17 @@ def test_ssd_nogds_tail_worse_than_ssd_gds(tmp_path: Path) -> None:
     for col in ("ttft_kv_tier_load", "tpot_kv_tier_store", "ttft", "tpot"):
         assert col in gds.columns, f"{col} missing"
 
-    # TPOT tail: SSD-noGDS must be strictly worse on p99 and p999.
+    # Phase 6: aggregate TPOT is now largely decoupled from GC stall
+    # (batch unblocks after stage 1 host-link). Both configs should have
+    # similar-ish aggregate TPOT since compute dominates. Verify they are
+    # within an order of magnitude.
     gds_p99 = float(gds["tpot"].quantile(0.99))
     nogds_p99 = float(nogds["tpot"].quantile(0.99))
-    gds_p999 = float(gds["tpot"].quantile(0.999))
-    nogds_p999 = float(nogds["tpot"].quantile(0.999))
-    assert nogds_p99 > gds_p99, (
-        f"SSD-noGDS tpot_p99 ({nogds_p99:.3f}) must exceed SSD-GDS ({gds_p99:.3f})"
+    assert abs(nogds_p99 - gds_p99) < gds_p99 * 0.5, (
+        f"TPOT p99 should not diverge wildly between configs; "
+        f"noGDS={nogds_p99:.3f} GDS={gds_p99:.3f}"
     )
-    assert nogds_p999 > gds_p999, (
-        f"SSD-noGDS tpot_p999 ({nogds_p999:.3f}) must exceed SSD-GDS ({gds_p999:.3f})"
-    )
+
     # The GC-stall store accrual is larger for the unmitigated SSD
     # (more / longer GC stalls folded into tpot_kv_tier_store).
     gds_store = float(gds["tpot_kv_tier_store"].sum())
@@ -143,11 +149,20 @@ def test_ssd_nogds_tail_worse_than_ssd_gds(tmp_path: Path) -> None:
     assert nogds_store > gds_store, (
         f"SSD-noGDS store accrual ({nogds_store:.4f}) must exceed SSD-GDS ({gds_store:.4f})"
     )
-    # The mitigation actually helped: the relative tail inflation of noGDS over
-    # GDS on p99 should be material (> 1% relative gap).
-    rel = (nogds_p99 - gds_p99) / gds_p99
-    assert rel > 0.01, (
-        f"SSD-noGDS tpot_p99 relative inflation over SSD-GDS ({rel:.4f}) must be > 1%"
+    # The mitigation actually helped: the relative store accrual inflation of
+    # noGDS over GDS should be material (> 10% relative gap in
+    # tpot_kv_tier_store sum, not aggregate TPOT).
+    rel_store = (nogds_store - gds_store) / gds_store
+    assert rel_store > 0.10, (
+        f"SSD-noGDS tpot_kv_tier_store relative inflation over SSD-GDS "
+        f"({rel_store:.4f}) must be > 10%"
+    )
+    # The store accrual p99 should also be worse for noGDS.
+    gds_store_p99 = float(gds["tpot_kv_tier_store"].quantile(0.99))
+    nogds_store_p99 = float(nogds["tpot_kv_tier_store"].quantile(0.99))
+    assert nogds_store_p99 >= gds_store_p99, (
+        f"SSD-noGDS tpot_kv_tier_store p99 ({nogds_store_p99:.4f}) must be "
+        f">= SSD-GDS ({gds_store_p99:.4f})"
     )
 
 

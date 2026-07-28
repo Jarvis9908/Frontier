@@ -109,20 +109,6 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._waiting_requests: List[Request] = []
         # Requests waiting for prefill-side KV transfer completion.
         self._pending_kv_transfer_requests: set[int] = set()
-        # Phase 2 multi-tier KV transport (design J2/P2.2). Requests whose
-        # below-hit admit-defer load is in flight (KVTierLoadStartEvent emitted,
-        # KVTierLoadEndEvent pending). They are NOT in _running_requests and
-        # must not be re-deferred on retry.
-        self._pending_tier_load_requests: set[int] = set()
-        # Requests whose tier load already completed and are now eligible for a
-        # zero-latency (non-deferred) admit on retry. Prevents re-deferring a
-        # request that already paid its load latency.
-        self._tier_load_admitted: set[int] = set()
-        # Phase 5 async load: requests admitted with a background SSD->GPU load
-        # in flight (KVTierLoadStartEvent emitted with background=True). The
-        # request is already in _running_requests; these are tracked so the
-        # admission loop can skip the defer path on re-encounter.
-        self._async_load_requests: set[int] = set()
         # Phase 2 deferred events emitted by _schedule_waiting_requests that
         # must be returned to the DES heap. ``on_schedule`` returns List[Batch];
         # these events are drained by ReplicaScheduleEvent.handle_event via
@@ -303,16 +289,28 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 enable_store_deferred=bool(
                     getattr(mts_cfg, "enable_store_deferred", False)
                 ),
-                enable_prefetch=bool(
-                    getattr(mts_cfg, "enable_prefetch", False)
-                ),
                 enable_async_load=bool(
                     getattr(mts_cfg, "enable_async_load", False)
                 ),
                 enable_layerwise_load=bool(
                     getattr(mts_cfg, "enable_layerwise_load", False)
                 ),
+                layerwise_overlap_efficiency=float(
+                    getattr(mts_cfg, "layerwise_overlap_efficiency", 1.0)
+                ),
             )
+            # Pre-cache layerwise overlap parameters (F1-c) — they do not vary
+            # per request so we compute them once at construction time.
+            _num_layers_override = int(getattr(mts_cfg, "layerwise_num_layers_override", 0))
+            if _num_layers_override > 0:
+                self._layerwise_num_layers = _num_layers_override
+            else:
+                num_model_layers = int(self._replica_config.model_config.num_layers)
+                pp = int(getattr(self._replica_config, "num_pipeline_stages", 1))
+                self._layerwise_num_layers = max(1, num_model_layers // pp)
+            self._layerwise_per_layer_compute_sec = float(
+                getattr(mts_cfg, "layerwise_per_layer_compute_ms", 0.0)
+            ) / 1000.0
 
     def _create_batch(self, requests: List[Request], num_tokens: List[int]) -> Batch:
         batch = super()._create_batch(requests, num_tokens)
@@ -1192,12 +1190,6 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             self._pending_kv_transfer_requests.discard(request.id)
 
     def _free_request_resources(self, request: Request) -> None:
-        # Phase 2 multi-tier: drop transport-admit pending state so a freed
-        # request's in-flight KVTierLoadEndEvent cannot re-append an already-
-        # released request to _running_requests (defensive; _complete_tier_load
-        # also asserts membership before re-admit).
-        self._pending_tier_load_requests.discard(request.id)
-        self._tier_load_admitted.discard(request.id)
         self._get_monolithic_pp_mtp_near_full_prefill_request_ids().discard(
             request.id
         )
@@ -1395,39 +1387,6 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._pending_emitted_events = []
         return events
 
-    def _complete_tier_load(self, request: Request, load_hashes: list) -> None:
-        """Re-admit a below-hit request whose SSD->GPU load just finished.
-
-        Called from :class:`KVTierLoadEndEvent`. Phase 2 (P2.2) keeps the admit
-        zero-latency on retry: the request already paid its load latency, so on
-        re-schedule it traverses the original phase-1 admit path without
-        re-deferral. This method only (a) asserts the deferred-pending contract,
-        (b) touches SSD LRU for the loaded hashes, (c) flips the deferred flags
-        so the next ``on_schedule`` retry admits it normally, and (d) re-enqueues
-        the request to the waiting queue so the ReplicaScheduleEvent (emitted by
-        the LoadEnd handler) re-enters and admits it.
-        """
-        # Defensive: if the request was freed/aborted while its load was in
-        # flight, _pending_tier_load_requests was discarded by
-        # _free_request_resources. Skip re-admit rather than asserting (the
-        # in-flight LoadEnd event is harmless when the request is gone).
-        if request.id not in self._pending_tier_load_requests:
-            return
-        self._pending_tier_load_requests.discard(request.id)
-        self._tier_load_admitted.add(request.id)
-        # SSD LRU touch for the loaded hashes (design: LoadEnd -> load_blocks).
-        assert self._kv_cache_manager is not None
-        self._kv_cache_manager.on_load_complete(request, load_hashes)
-        # Re-enqueue to the waiting queue so the next ReplicaScheduleEvent retry
-        # admits it via the original phase-1 path. MONOLITHIC uses _request_queue
-        # (FCFS); insert at front so the just-unblocked request is re-tried first.
-        if (
-            request not in self._request_queue
-            and request not in self._running_requests
-            and not getattr(request, "_preempted", False)
-        ):
-            self._request_queue.insert(0, request)
-
     def _prepare_prefix_cache_admission(
         self, request: Request
     ) -> Tuple[List[object], int, int]:
@@ -1465,13 +1424,6 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             else:
                 below_hit_blocks = list(below_hit_blocks[:-1])
                 self._kv_cache_manager.prefix_cache_stats.below_hits -= 1
-        # Record the (possibly trimmed) below-hit set so allocate_slots can
-        # allocate fresh HBM blocks for the carry (修订点1c).
-        self._kv_cache_manager.set_pending_below_hit(
-            request,
-            below_hit_blocks,
-            len(below_hit_blocks) * int(self._config.block_size),
-        )
         return computed_blocks, int(num_computed_tokens), int(num_new_tokens)
 
     def _build_decode_cuda_graph_metadata(
@@ -3438,82 +3390,34 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 # Cannot allocate - stop scheduling new requests
                 break
 
-            # --- Phase 2/5 multi-tier KV transport: below-hit load (P2.2 / async) ---
-            # A below-hit request (prefix on SSD, not HBM) must pay an SSD->GPU
-            # load latency BEFORE it can join running. Two modes:
-            # - Sync (default): defer — emit KVTierLoadStartEvent, hold in
-            #   _pending_tier_load_requests until End fires _complete_tier_load.
-            # - Async (phase 5): admit immediately to running, emit a background
-            #   KVTierLoadStartEvent. The load finishes in the background and
-            #   sets _tier_load_ready_at; GlobalBatchEndEvent gates progress.
-            # Gate MONOLITHIC only (J2 first version).
+            # --- Token-skip KV load: below-hit probe + background load ---
+            # A below-hit request (prefix on SSD, not HBM) has its below-hit
+            # tokens counted in num_computed_tokens by _prepare_prefix_cache_admission.
+            # Compute load_latency for the SSD->GPU transfer; after the request is
+            # admitted to running, emit a background KVTierLoadStartEvent. The
+            # GlobalBatchEndEvent gate defers the next ReplicaScheduleEvent until
+            # the load completes.
+            # Gate MONOLITHIC only.
             load_latency = 0.0
-            load_hashes = []
-            is_below_hit_load = (
+            load_hashes: list = []
+            _load_bytes = 0
+            if (
                 self._cluster_type == ClusterType.MONOLITHIC
-                and request.id not in self._tier_load_admitted
-                and request.id not in self._pending_tier_load_requests
                 and self._kv_cache_manager is not None
-            )
-            if is_below_hit_load:
-                # Phase 5 layerwise overlap (F1-c): compute per-layer parameters
-                # for the analytical pipeline formula.
-                _layerwise_compute_sec = 0.0
-                _layerwise_num_layers = 0
-                _lw_cfg = getattr(self._config, "multi_tier_storage_config", None)
-                if _lw_cfg is not None and bool(getattr(_lw_cfg, "enable_layerwise_load", False)):
-                    _lw_per_layer_ms = float(getattr(_lw_cfg, "layerwise_per_layer_compute_ms", 0.0))
-                    if _lw_per_layer_ms > 0.0:
-                        _layerwise_compute_sec = _lw_per_layer_ms / 1000.0
-                        _lw_override = int(getattr(_lw_cfg, "layerwise_num_layers_override", 0))
-                        if _lw_override > 0:
-                            _layerwise_num_layers = _lw_override
-                        else:
-                            model_cfg = self._replica_config.model_config
-                            pp = int(getattr(self._replica_config, "num_pipeline_stages", 1))
-                            _layerwise_num_layers = max(
-                                1, int(getattr(model_cfg, "num_layers", 1)) // pp
-                            )
-                load_latency, _load_bytes, load_hashes, _prefetch_info = (
-                    self._kv_cache_manager.plan_load_for_admission(
-                        request,
-                        per_layer_compute_sec=_layerwise_compute_sec,
-                        layerwise_num_layers=_layerwise_num_layers,
-                    )
+            ):
+                below_hit_hashes, _below_tokens = (
+                    self._kv_cache_manager.get_below_hit_blocks(request)
                 )
-                if load_latency > 0.0:
-                    async_load = getattr(
-                        self._kv_cache_manager, "_enable_async_load", False
+                if below_hit_hashes:
+                    load_latency, _load_bytes, load_hashes = (
+                        self._kv_cache_manager.plan_load_for_admission(
+                            request, below_hit_hashes,
+                            num_layers=getattr(self, "_layerwise_num_layers", 0),
+                            per_layer_compute_sec=getattr(
+                                self, "_layerwise_per_layer_compute_sec", 0.0
+                            ),
+                        )
                     )
-                    if not async_load:
-                        from frontier.events.kv_tier_transfer_events import (
-                            KVTierLoadStartEvent,
-                        )
-
-                        # Sync defer: extract from waiting, emit load Start.
-                        waiting_queue.popleft()
-                        if request in self._request_queue:
-                            self._request_queue.remove(request)
-                        request.on_leave_waiting_queue(
-                            self._current_schedule_time, self._cluster_type
-                        )
-                        self._pending_tier_load_requests.add(request.id)
-                        self._pending_emitted_events.append(
-                            KVTierLoadStartEvent(
-                                self._current_schedule_time,
-                                request,
-                                load_latency,
-                                load_hashes,
-                                self._replica_id,
-                                self._dp_id,
-                                ClusterType.MONOLITHIC,
-                                ssd_tier=self._kv_cache_manager.ssd_tier,
-                                load_size_bytes=_load_bytes,
-                                prefetch_info=_prefetch_info,
-                            )
-                        )
-                        continue
-                    # Async: do NOT defer. Fall through to normal admit.
 
             # Remove from waiting queues and allocate
             waiting_queue.popleft()
@@ -3546,14 +3450,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             # Clear preempted flag if set
             request._preempted = False
 
-            # Phase 5 async load: if below-hit load was deferred to background,
-            # emit the background KVTierLoadStartEvent now (request already in
-            # running). The End event will set _tier_load_ready_at for gating.
+            # Emit background KVTierLoadStartEvent AFTER admission (token-skip).
+            # The request is already in _running_requests when the load flies.
             if load_latency > 0.0:
                 from frontier.events.kv_tier_transfer_events import (
                     KVTierLoadStartEvent,
                 )
-                self._async_load_requests.add(request.id)
                 self._pending_emitted_events.append(
                     KVTierLoadStartEvent(
                         self._current_schedule_time,
@@ -3566,14 +3468,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         ssd_tier=self._kv_cache_manager.ssd_tier,
                         background=True,
                         load_size_bytes=_load_bytes,
-                        prefetch_info=_prefetch_info,
                     )
                 )
-
-            # Phase 2 multi-tier: this request successfully admitted to running.
-            # Clear the load-already-paid flag so a future re-admit (preempt/
-            # requeue) can re-defer if it again hits below_hit.
-            self._tier_load_admitted.discard(request.id)
 
             scheduled.append(request)
             num_tokens_list.append(num_new_tokens)

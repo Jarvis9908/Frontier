@@ -1,4 +1,4 @@
-"""Phase 2 multi-tier KV transport event pairs (design §load/store).
+"""Phase 2 multi-tier KV transport event pairs (design §load/store) + Phase 6 two-stage store.
 
 Two Start/End event pairs model the **synchronous-blocking** transport latency
 of KV tier move:
@@ -6,10 +6,13 @@ of KV tier move:
   defers a below-hit request's admission until the load completes (P2.2). The
   End event re-admits the request (appends to running + emits a
   ReplicaScheduleEvent so the scheduler re-enters).
-- ``KVTierStoreStartEvent`` -> ``KVTierStoreEndEvent``: GPU -> SSD store that
-  blocks a batch boundary -> next batch (F1.1). The Start is emitted from
-  ``GlobalBatchEndEvent`` INSTEAD of the usual ReplicaScheduleEvent; the End
-  event emits the deferred ReplicaScheduleEvent.
+- ``KVTierStoreStartEvent`` -> ``KVTierStoreStage1EndEvent`` ->
+  ``KVTierStoreEndEvent``: GPU -> SSD store that blocks a batch boundary
+  only during stage 1 (GPU->DRAM host-link). Stage 2 (DRAM->SSD or GDS
+  direct) runs asynchronously after the next batch is unblocked at
+  Stage1End. The Start is emitted from ``GlobalBatchEndEvent`` INSTEAD of
+  the usual ReplicaScheduleEvent; the Stage1End event emits the deferred
+  ReplicaScheduleEvent.
 
 Design J2: latency does NOT enter ExecutionTimePredictor. The latency IS the
 time interval between the Start and End events; per-request time fields
@@ -32,11 +35,12 @@ if TYPE_CHECKING:
 
 
 class KVTierLoadStartEvent(BaseEvent):
-    """Emitted when a below-hit request's SSD->GPU load begins (admit-defer).
+    """Emitted when a below-hit request's SSD->GPU load begins (token-skip model).
 
-    Phase 2 load is synchronous-blocking for THAT request only: the request is
-    held out of ``_running_requests`` in a ``_pending_tier_load_requests`` set
-    until the load completes. Other requests continue scheduling normally.
+    In the token-skip model, the request is already admitted to ``_running_requests``
+    before this event fires. The load runs in the background and sets
+    ``_tier_load_ready_at`` on completion; ``GlobalBatchEndEvent`` gates the next
+    ``ReplicaScheduleEvent`` until the load finishes.
 
     Phase 3 GC integration (B5 / B6): when the SSD tier is provided and a GC
     pass is in flight at ``self.time``, this handler asks ``ssd_tier.plan_io``
@@ -44,7 +48,8 @@ class KVTierLoadStartEvent(BaseEvent):
     ``KVTierLoadEndEvent`` is emitted here — the End is built by
     :meth:`SSDTier.release_io_queue` at ``max(arrival, gc_end) + bw_latency``
     when GC releases. If not queued (idle, or GC disabled) the End is emitted at
-    ``emit_at + bw_latency`` exactly as phase 2 (bit-identical when GC is off).
+    ``emit_at + bw_latency`` exactly as the phase 2 contract (bit-identical when
+    GC is off).
     """
 
     def __init__(
@@ -59,7 +64,6 @@ class KVTierLoadStartEvent(BaseEvent):
         ssd_tier=None,
         background: bool = False,
         load_size_bytes: int = 0,
-        prefetch_info: "dict | None" = None,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_LOAD_START)
         self._request = request
@@ -71,7 +75,6 @@ class KVTierLoadStartEvent(BaseEvent):
         self._ssd_tier = ssd_tier
         self._background = bool(background)
         self._load_size_bytes = int(load_size_bytes)
-        self._prefetch_info: dict = prefetch_info if prefetch_info is not None else {"hit_count": 0, "miss_count": 0}
 
     def handle_event(
         self,
@@ -95,7 +98,6 @@ class KVTierLoadStartEvent(BaseEvent):
                 start_time=self.time,
                 background=self._background,
                 load_size_bytes=self._load_size_bytes,
-                prefetch_info=self._prefetch_info,
             )
 
         # Phase 3 GC: ask the SSD whether this IO queues behind a GC pass.
@@ -133,12 +135,12 @@ class KVTierLoadStartEvent(BaseEvent):
 
 
 class KVTierLoadEndEvent(BaseEvent):
-    """Emitted when a below-hit request's SSD->GPU load completes.
+    """Emitted when a below-hit request's SSD->GPU load completes (token-skip model).
 
-    Re-admits the deferred request: touches SSD LRU for the loaded hashes,
-    accrues the load time on the request, then calls the scheduler's
-    ``_complete_tier_load`` to append it to ``_running_requests`` and emit a
-    ReplicaScheduleEvent so the scheduler re-enters.
+    Accrues the load time on the request, touches SSD LRU for the loaded hashes,
+    sets ``_tier_load_ready_at`` so ``GlobalBatchEndEvent`` can gate decode progress,
+    and returns no events. The ``ReplicaScheduleEvent`` gate is handled at the
+    batch-end boundary, not here.
 
     Phase 3 GC (note #3): the accrual duration is the wall-clock interval
     ``end_time - start_time`` (NOT the bare bandwidth latency). When a GC pass
@@ -160,7 +162,6 @@ class KVTierLoadEndEvent(BaseEvent):
         start_time: float = 0.0,
         background: bool = False,
         load_size_bytes: int = 0,
-        prefetch_info: "dict | None" = None,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_LOAD_END)
         self._request = request
@@ -172,7 +173,6 @@ class KVTierLoadEndEvent(BaseEvent):
         self._start_time = float(start_time)
         self._background = bool(background)
         self._load_size_bytes = int(load_size_bytes)
-        self._prefetch_info: dict = prefetch_info if prefetch_info is not None else {"hit_count": 0, "miss_count": 0}
 
     def handle_event(
         self,
@@ -184,7 +184,7 @@ class KVTierLoadEndEvent(BaseEvent):
         duration = max(0.0, self.time - self._start_time)
         self._request.on_kv_tier_load_complete(self.time, duration)
 
-        # Emit KV load trace event (Phase B).
+        # Emit KV load trace event.
         gc_queue_wait_ms = max(0.0, (duration - self._load_latency_sec) * 1000.0)
         bw_latency_ms = self._load_latency_sec * 1000.0
         metrics_store.emit_kv_load_trace(
@@ -194,7 +194,7 @@ class KVTierLoadEndEvent(BaseEvent):
             load_size_bytes=self._load_size_bytes,
             bw_latency_ms=bw_latency_ms,
             gc_queue_wait_ms=gc_queue_wait_ms,
-            background=self._background,
+            background=True,  # always background in token-skip model
             request_ids=[str(self._request.id)],
             replica_id=self._replica_id,
             dp_id=self._dp_id,
@@ -202,45 +202,22 @@ class KVTierLoadEndEvent(BaseEvent):
             gds_enabled=False,
         )
 
-        # Phase E: emit prefetch hit/miss trace after load completes.
-        if self._prefetch_info.get("hit_count", 0) > 0 or self._prefetch_info.get("miss_count", 0) > 0:
-            metrics_store.emit_prefetch_trace(
-                ts_start=self._start_time,
-                request_id=self._request.id,
-                hit_count=int(self._prefetch_info.get("hit_count", 0)),
-                miss_count=int(self._prefetch_info.get("miss_count", 0)),
-                replica_id=self._replica_id,
-                dp_id=self._dp_id,
-                cluster_type=self._cluster_type,
-            )
+        # Token-skip model: the request was already admitted to running; the
+        # load finishes in the background. Record the ready timestamp so
+        # GlobalBatchEndEvent can gate decode progress.
+        if not self._request.is_prefill_complete:
+            self._request._tier_load_ready_at = self.time
 
-        # Phase 5 async load (background=True): the request was already admitted
-        # to running; the load finishes in the background. Record the ready
-        # timestamp so GlobalBatchEndEvent can gate decode progress, then return
-        # no events (no _complete_tier_load, no ReplicaScheduleEvent).
-        if self._background:
-            if not self._request.is_prefill_complete:
-                self._request._tier_load_ready_at = self.time
-            return []
-
-        from frontier.events.replica_schedule_event import ReplicaScheduleEvent
-
+        # SSD LRU touch for loaded hashes.
         cluster_scheduler = scheduler.get_cluster_scheduler(self._cluster_type)
         replica_scheduler = cluster_scheduler.get_dp_replica_scheduler(
             self._replica_id, self._dp_id
         )
-        # Re-admit: touch SSD LRU for loaded hashes + remove from pending +
-        # append to running. The manager does the SSD LRU touch; the scheduler
-        # does the running-append defensively.
-        replica_scheduler._complete_tier_load(self._request, self._load_hashes)
+        kv_cache_manager = getattr(replica_scheduler, "_kv_cache_manager", None)
+        if kv_cache_manager is not None:
+            kv_cache_manager.on_load_complete(self._request, self._load_hashes)
 
-        # Emit the deferred ReplicaScheduleEvent so the scheduler re-enters and
-        # the now-admitted request can join a batch.
-        return [
-            ReplicaScheduleEvent(
-                self.time, self._replica_id, self._cluster_type, self._dp_id
-            )
-        ]
+        return []  # GlobalBatchEndEvent gate handles schedule deferral
 
     def get_target_cluster(self) -> ClusterType:
         return self._cluster_type
@@ -266,18 +243,18 @@ class KVTierLoadEndEvent(BaseEvent):
 class KVTierStoreStartEvent(BaseEvent):
     """Emitted from GlobalBatchEndEvent when a batch's store has positive latency.
 
-    Replaces the usual ReplicaScheduleEvent returned by GlobalBatchEndEvent; the
-    next ReplicaScheduleEvent is deferred to the store End time. The physical
-    SSD write already happened at batch_end (``_store_completed_chunks_instant``)
-    so this event pair only models the transport time interval.
+    Phase 6 (two-stage store): replaces the single KVTierStoreEndEvent with a
+    two-stage chain: KVTierStoreStage1EndEvent (GPU->DRAM host-link completion)
+    -> KVTierStoreEndEvent (DRAM->SSD async write). Stage 1 blocks the next
+    batch (ReplicaScheduleEvent deferred to Stage1End); Stage 2 runs
+    asynchronously after the next batch is unblocked.
 
-    Phase 3 GC (B5 / B6): when the SSD tier is provided and a GC pass is in
-    flight at ``self.time``, this handler asks ``ssd_tier.plan_io`` whether the
-    store must queue. If queued, NO ``KVTierStoreEndEvent`` is emitted here —
-    the End is built at GC release time. The ``gc_events`` returned by
-    ``plan_io`` are currently always empty (GC fires from the write path, not
-    the IO path) but threaded through for future symmetry. Idle path emits the
-    End at ``emit_at + bw_latency`` exactly as phase 2.
+    Backward compat: when ``stage1_latency_sec`` is not provided
+    (``None``), stage 1 = the old ``store_latency_sec`` and stage 2 = 0,
+    preserving the single-stage blocking behavior exactly.
+
+    Phase 3 GC: only stage 2 (SSD write) goes through ``ssd_tier.plan_io``.
+    Stage 1 (host-link only) is never queued behind GC.
     """
 
     def __init__(
@@ -291,9 +268,10 @@ class KVTierStoreStartEvent(BaseEvent):
         cluster_type: ClusterType = ClusterType.MONOLITHIC,
         ssd_tier=None,
         deferred: bool = False,
+        stage1_latency_sec: "float | None" = None,
+        stage2_latency_sec: "float | None" = None,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_STORE_START)
-        self._store_latency_sec = float(store_latency_sec)
         self._requests = list(requests)
         self._total_bytes = int(total_bytes)
         self._replica_id = replica_id
@@ -301,43 +279,51 @@ class KVTierStoreStartEvent(BaseEvent):
         self._cluster_type = cluster_type
         self._ssd_tier = ssd_tier
         self._deferred = bool(deferred)
+        # Phase 6: two-stage split. When the caller provides explicit stage
+        # latencies, use them; otherwise fall back to the old single-stage
+        # behaviour (all latency is stage 1, stage 2 is zero).
+        if stage1_latency_sec is not None:
+            self._stage1_latency_sec = float(stage1_latency_sec)
+            self._stage2_latency_sec = float(stage2_latency_sec) if stage2_latency_sec is not None else 0.0
+            self._store_latency_sec = self._stage1_latency_sec + self._stage2_latency_sec
+        else:
+            self._store_latency_sec = float(store_latency_sec)
+            self._stage1_latency_sec = self._store_latency_sec
+            self._stage2_latency_sec = 0.0
 
     def handle_event(
         self,
         scheduler: "BaseGlobalScheduler",
         metrics_store: "MetricsStore",
     ) -> List[BaseEvent]:
-        from frontier.events.kv_tier_transfer_events import KVTierStoreEndEvent
+        from frontier.events.kv_tier_transfer_events import (
+            KVTierStoreStage1EndEvent,
+        )
 
-        # Seed the per-request store window start timestamp.
+        # Seed the per-request store window start timestamp (unchanged).
         for req in self._requests:
             req.on_kv_tier_store_start(self.time)
 
-        def _build_end(end_time: float) -> "KVTierStoreEndEvent":
-            return KVTierStoreEndEvent(
+        # Stage 1 end time: host-link transfer (not an SSD IO, never queued).
+        stage1_end_time = self.time + self._stage1_latency_sec
+
+        def _build_stage1_end(end_time: float) -> "KVTierStoreStage1EndEvent":
+            return KVTierStoreStage1EndEvent(
                 end_time,
-                self._store_latency_sec,
-                self._requests,
-                self._total_bytes,
-                self._replica_id,
-                self._dp_id,
-                self._cluster_type,
+                stage1_latency_sec=self._stage1_latency_sec,
+                stage2_latency_sec=self._stage2_latency_sec,
+                requests=self._requests,
+                total_bytes=self._total_bytes,
+                replica_id=self._replica_id,
+                dp_id=self._dp_id,
+                cluster_type=self._cluster_type,
+                ssd_tier=self._ssd_tier,
                 start_time=self.time,
                 deferred=self._deferred,
             )
 
-        # Phase 3 GC: ask the SSD whether this IO queues behind a GC pass.
-        if self._ssd_tier is not None and self._ssd_tier.enable_gc:
-            enqueued, end_time, _gc_events = self._ssd_tier.plan_io(
-                self.time, self._store_latency_sec, _build_end,
-            )
-            if enqueued:
-                # Queued: the End will be emitted by GCEnd.release_io_queue.
-                return []
-            assert end_time is not None
-            return [_build_end(end_time)]
-        # Idle path (GC disabled or no SSD tier): phase-2 contract.
-        return [_build_end(self.time + self._store_latency_sec)]
+        # Stage 1 is never an SSD IO — emit directly at host-link completion.
+        return [_build_stage1_end(stage1_end_time)]
 
     def get_target_cluster(self) -> ClusterType:
         return self._cluster_type
@@ -355,21 +341,159 @@ class KVTierStoreStartEvent(BaseEvent):
                 "request_ids": [r.id for r in self._requests],
                 "total_bytes": self._total_bytes,
                 "bw_latency_us": round(self._store_latency_sec * 1e6, 3),
+                "stage1_us": round(self._stage1_latency_sec * 1e6, 3),
+                "stage2_us": round(self._stage2_latency_sec * 1e6, 3),
                 "deferred": getattr(self, "_deferred", False),
             },
         }
 
 
+class KVTierStoreStage1EndEvent(BaseEvent):
+    """Emitted when the GPU->DRAM host-link transfer completes (Phase 6 store stage 1).
+
+    Stage 1 is the synchronous GPU-to-CPU ``memcpy`` over the host link
+    (PCIe / NVLink). It does NOT involve the SSD, so it is never queued
+    behind GC. This event:
+
+    1. Accrues the stage-1 duration on each request.
+    2. Plans the stage-2 (DRAM->SSD) transport via :meth:`SSDTier.plan_io`
+       (which may queue behind GC).
+    3. Emits the deferred ``ReplicaScheduleEvent`` so the next batch can
+       schedule immediately after stage 1 (unless ``deferred=True`` for
+       Phase 5 async store).
+    4. Emits (or queues) the ``KVTierStoreEndEvent`` for stage 2.
+
+    The total end-to-end store interval (Start -> final End) equals
+    ``stage1_latency + stage2_latency [+ GC stall]`` and is bit-identical
+    to the pre-Phase-6 single-stage total when ``enable_gc=False``.
+    """
+
+    def __init__(
+        self,
+        time: float,
+        stage1_latency_sec: float,
+        stage2_latency_sec: float,
+        requests: list,
+        total_bytes: int,
+        replica_id: int,
+        dp_id: int,
+        cluster_type: ClusterType = ClusterType.MONOLITHIC,
+        ssd_tier=None,
+        start_time: float = 0.0,
+        deferred: bool = False,
+    ) -> None:
+        super().__init__(time, EventType.KV_TIER_STORE_STAGE1_END)
+        self._stage1_latency_sec = float(stage1_latency_sec)
+        self._stage2_latency_sec = float(stage2_latency_sec)
+        self._requests = list(requests)
+        self._total_bytes = int(total_bytes)
+        self._replica_id = replica_id
+        self._dp_id = dp_id
+        self._cluster_type = cluster_type
+        self._ssd_tier = ssd_tier
+        self._start_time = float(start_time)
+        self._deferred = bool(deferred)
+
+    def handle_event(
+        self,
+        scheduler: "BaseGlobalScheduler",
+        metrics_store: "MetricsStore",
+    ) -> List[BaseEvent]:
+        from frontier.events.kv_tier_transfer_events import KVTierStoreEndEvent
+        from frontier.events.replica_schedule_event import ReplicaScheduleEvent
+
+        # Accrue stage-1 duration on each request.
+        stage1_duration = max(0.0, self.time - self._start_time)
+        for req in self._requests:
+            req.on_kv_tier_store_stage1_complete(self.time, stage1_duration)
+
+        events: List[BaseEvent] = []
+
+        # ---- Stage 2: DRAM -> SSD (or GDS direct) ----
+        # This IS an SSD IO: plan_io with GC check.
+        stage2_end_time = self.time + self._stage2_latency_sec
+
+        def _build_stage2_end(end_time: float) -> "KVTierStoreEndEvent":
+            return KVTierStoreEndEvent(
+                end_time,
+                self._stage2_latency_sec,
+                self._requests,
+                self._total_bytes,
+                self._replica_id,
+                self._dp_id,
+                self._cluster_type,
+                start_time=self._start_time,   # original store Start
+                stage1_end_time=self.time,     # stage-1 boundary
+                deferred=self._deferred,
+            )
+
+        if self._ssd_tier is not None and self._ssd_tier.enable_gc:
+            enqueued, end_time, _gc = self._ssd_tier.plan_io(
+                self.time, self._stage2_latency_sec, _build_stage2_end,
+            )
+            if enqueued:
+                # Stage 2 queued behind GC; GCEnd.release_io_queue emits End.
+                pass  # no stage-2 end emitted now
+            else:
+                assert end_time is not None
+                events.append(_build_stage2_end(end_time))
+        else:
+            events.append(_build_stage2_end(stage2_end_time))
+
+        # ---- ReplicaScheduleEvent (unblock next batch) ----
+        # Stage 1 completion means GPU is free. Emit schedule-next now
+        # (unless store is deferred -- Phase 5 non-blocking mode).
+        if not self._deferred:
+            events.append(
+                ReplicaScheduleEvent(
+                    self.time, self._replica_id, self._cluster_type, self._dp_id,
+                )
+            )
+
+        return events
+
+    def get_target_cluster(self) -> ClusterType:
+        return self._cluster_type
+
+    def to_chrome_trace(self) -> dict:
+        """Chrome trace 'I' (instant) event marking the stage-1 end boundary."""
+        duration_us = round(max(0.0, self.time - self._start_time) * 1e6, 3)
+        return {
+            "name": "KV_Store_Stage1_End",
+            "ph": "i",
+            "ts": self.time * 1e6,
+            "pid": 2,
+            "tid": self._replica_id,
+            "cat": "kv_store",
+            "s": "g",
+            "args": {
+                "request_ids": [r.id for r in self._requests],
+                "total_bytes": self._total_bytes,
+                "stage1_duration_us": duration_us,
+                "stage2_pending_us": round(self._stage2_latency_sec * 1e6, 3),
+                "deferred": self._deferred,
+            },
+        }
+
+
 class KVTierStoreEndEvent(BaseEvent):
-    """Emitted when a batch's GPU->SSD store completes.
+    """Emitted when a batch's GPU->SSD store stage-2 (DRAM->SSD) completes.
 
-    Accrues the store time on each request (feeds TPOT_KV_TIER_STORE) and emits
-    the deferred ReplicaScheduleEvent so the next batch can schedule.
+    Phase 6: this event now represents ONLY the async stage-2 completion
+    (DRAM->SSD write or GDS direct). The next-batch ``ReplicaScheduleEvent``
+    was already emitted by ``KVTierStoreStage1EndEvent``, so this handler is
+    metrics-only — it accrues the total end-to-end store duration (stage1 +
+    stage2 + GC stall) on each request and emits the KV store trace.
 
-    Phase 3 GC (note #3): the accrual duration is the wall-clock interval
-    ``end_time - start_time`` so GC queueing wait folds into
-    ``_kv_tier_store_time``. ``enable_gc=False`` keeps it bit-identical to
-    phase 2 (``end - start == bw_latency``).
+    The accrual duration is the wall-clock interval ``end_time -
+    start_time`` (start_time = original KVTierStoreStartEvent emit time),
+    so GC queueing wait naturally folds into ``_kv_tier_store_time``.
+    ``enable_gc=False`` keeps it bit-identical to phase 2
+    (``end - start == bw_latency``).
+
+    Phase 6 stage breakout: ``stage1_end_time`` records the boundary
+    between stage 1 (host-link) and stage 2 (SSD write), enabling
+    fine-grained trace analysis.
     """
 
     def __init__(
@@ -383,6 +507,7 @@ class KVTierStoreEndEvent(BaseEvent):
         cluster_type: ClusterType = ClusterType.MONOLITHIC,
         start_time: float = 0.0,
         deferred: bool = False,
+        stage1_end_time: "float | None" = None,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_STORE_END)
         self._store_latency_sec = float(store_latency_sec)
@@ -393,6 +518,12 @@ class KVTierStoreEndEvent(BaseEvent):
         self._cluster_type = cluster_type
         self._start_time = float(start_time)
         self._deferred = bool(deferred)
+        # Phase 6: stage-1 end time for trace breakout. When None
+        # (backward compat, pre-Phase-6 callers), treat as start_time.
+        self._stage1_end_time = (
+            float(stage1_end_time) if stage1_end_time is not None
+            else float(start_time)
+        )
 
     def handle_event(
         self,
@@ -403,8 +534,13 @@ class KVTierStoreEndEvent(BaseEvent):
         for req in self._requests:
             req.on_kv_tier_store_complete(self.time, duration)
 
+        # Phase 6 stage breakout for fine-grained trace.
+        stage1_duration = max(0.0, self._stage1_end_time - self._start_time)
+        stage1_duration_ms = stage1_duration * 1000.0
+
         # Emit KV store trace event (Phase C).
-        gc_queue_wait_ms = max(0.0, (duration - self._store_latency_sec) * 1000.0)
+        # gc_queue_wait = total - stage1 - stage2 = pure GC queue wait.
+        gc_queue_wait_ms = max(0.0, (duration - stage1_duration - self._store_latency_sec) * 1000.0)
         bw_latency_ms = self._store_latency_sec * 1000.0
         metrics_store.emit_kv_store_trace(
             ts_start=self._start_time,
@@ -417,23 +553,15 @@ class KVTierStoreEndEvent(BaseEvent):
             replica_id=self._replica_id,
             dp_id=self._dp_id,
             cluster_type=self._cluster_type,
+            stage1_duration_ms=stage1_duration_ms,
+            stage1_end_time=self._stage1_end_time,
         )
 
         # Phase 5: deferred store records metrics only (no ReplicaScheduleEvent).
-        # The next-batch schedule was NOT blocked by this store; the caller
-        # (GlobalBatchEndEvent) already emitted the ReplicaScheduleEvent
-        # alongside the store Start.
-        if self._deferred:
-            return []
-
-        from frontier.events.replica_schedule_event import ReplicaScheduleEvent
-
-        # Emit the deferred next-batch schedule event.
-        return [
-            ReplicaScheduleEvent(
-                self.time, self._replica_id, self._cluster_type, self._dp_id
-            )
-        ]
+        # Phase 6: ReplicaScheduleEvent was already emitted by
+        # KVTierStoreStage1EndEvent, so this path is always metrics-only
+        # regardless of the deferred flag.
+        return []
 
     def get_target_cluster(self) -> ClusterType:
         return self._cluster_type
@@ -441,6 +569,9 @@ class KVTierStoreEndEvent(BaseEvent):
     def to_chrome_trace(self) -> dict:
         """Chrome trace 'E' (end) event for KV store span."""
         duration_us = round(max(0.0, self.time - self._start_time) * 1e6, 3)
+        stage1_duration_us = round(
+            max(0.0, self._stage1_end_time - self._start_time) * 1e6, 3,
+        )
         return {
             "name": "KV_Store",
             "ph": "E",
@@ -452,6 +583,7 @@ class KVTierStoreEndEvent(BaseEvent):
                 "request_ids": [r.id for r in self._requests],
                 "total_bytes": self._total_bytes,
                 "duration_us": duration_us,
+                "stage1_duration_us": stage1_duration_us,
                 "deferred": getattr(self, "_deferred", False),
             },
         }

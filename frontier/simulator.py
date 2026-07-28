@@ -706,6 +706,8 @@ class Simulator:
                     logger_instance.write_summary()
             if self._trace_store:
                 self._trace_store.close()
+            self._metric_store._write_op_chrome_trace()
+            logger.info("op_chrome_trace written before early exit.")
             raise RuntimeError(report)
 
         if self._sequential_event_loggers:

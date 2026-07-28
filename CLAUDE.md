@@ -52,6 +52,11 @@ bash tests/debug/e2e-level/monolith_mode/scripts/test_dense_tp2_pp2_dummy.sh
 
 Test tree: `tests/unit/` (pytest), `tests/e2e/` (operator parity / attention equivalence), `tests/comparison/` (Frontier vs vLLM alignment), `tests/analysis/` (per-attention-family RCA tools). There is no `pytest.ini` / `[tool.pytest]` — pytest runs from the repo root with defaults.
 
+Multi-tier storage tests: `tests/unit/test_multi_tier_storage_phase2_latency.py` covers tier latency calculation, below-hit admission, and GC event pair integration. Run with:
+```bash
+pytest tests/unit/test_multi_tier_storage_phase2_latency.py -q
+```
+
 ### CC backend selection
 
 Release examples default to `--cc_backend_config_type analytical` (formula-based, no submodules). `astra_sim_analytical` is a lightweight ASTRA-Sim-style topology model. `collective_sim` is **optional** and requires building the C++ submodule — only build it when you explicitly select that backend:
@@ -93,6 +98,48 @@ Practical rules:
 ### Metrics output layout
 
 `frontier/metrics/metrics_store.py` writes everything. Path: `<metrics_config_output_dir>/<model_type>/<offline_batch|online_serving>/<run_id>/`. Key artifacts: `request_metrics.csv` (per-request TTFT/TPOT in **ms**), `system_metrics.json` (ttft/tpot/e2e/throughput/spec-decode/preemption/architecture sections). `tpot_statistics` only includes requests with `>1` decode tokens. For strict throughput re-validation enable `metrics_config.enable_metrics_ground_truth_trace` — `request_metrics.csv` alone doesn't carry every wall-clock interval. Plotting imports `plotly` unconditionally, so `plotly` must be installed even when plots are disabled.
+
+### Multi-tier KV cache storage & SSD GC simulation (phases 0-5)
+
+`frontier/kv_cache/multi_tier_storage/` models KV offload from GPU HBM → SSD (with optional DRAM gateway), plus stochastic SSD GC tail-latency injection. The system is gated: with `ssd_capacity_gb=0` or `TierLatencyCalculator.is_active()==False`, every code path short-circuits and behavior is byte-level identical to the single-tier baseline (hard regression gate).
+
+**Key components:**
+
+- **`MultiTierStorageConfig`** (`frontier/config/multi_tier_storage_config.py`): all knobs — tier capacities, inter-tier bandwidths, GDS direct path, GC distribution params (lognormal mu/sigma), and phase-5 mitigation switches. `MultiTierTopology` selects `hbm_dram_ssd` (3-tier with DRAM strong gateway, C1) or `hbm_ssd` (2-tier direct).
+- **`SSDTier`** (`ssd_tier.py`): hash-keyed LRU store with capacity in GPU blocks. Phase 3 adds a GC state machine: a write counter accrues physical-write bytes; when it crosses `capacity * gc_op_factor`, a lognormal GC stall is sampled and the SSD is marked busy. Arriving IOs queue FIFO during GC and are released at GC end. `enable_gc=False` (default) short-circuits every GC method — byte-level identity with pre-phase-3.
+- **`TierLatencyCalculator`** (`tier_latency.py`): deterministic bandwidth-bound transport latency. Load path: `size/ssd_read_bw + size/host_link_bw` (strong-gateway) or `size/ssd_direct_bw` (GDS). Store path: `size/host_link_bw + size/ssd_write_bw`. Phase 5 adds `layerwise_effective_load_latency()` for per-layer compute/load overlap (F1-c).
+- **`ReplicaKVCacheManager`** (`frontier/kv_cache/replica_kv_cache_manager.py`): extends base `KVCacheManager` with below-hit admission (prefix hashes on SSD → counted as "computed", avoiding `num_new_tokens=0` crash), incremental store of completed prefill chunks, and transport-latency plan hooks (`plan_store_for_batch`, `plan_load_for_admission`). The public surface preserves base signatures.
+- **`GcServicePolicy`** (`gc_service_policy.py`): two policies — `FullBlockPolicy` (default, SSD fully blocked during GC) and `DegradedBandwidthPolicy` (serves IO at reduced `r = effective/nominal` bandwidth). Dispatched via a factory (`_make_gc_policy`), not `BasePolyConfig`.
+
+**Event pairs** (in `frontier/events/`):
+
+- `KVTierLoadStartEvent` / `KVTierLoadEndEvent`: SSD→GPU load that defers a below-hit request's admission. Phase 3: if GC is in flight, `plan_io` queues the load; the End is built at `max(arrival, gc_end) + bw_latency` when GC releases.
+- `KVTierStoreStartEvent` / `KVTierStoreEndEvent`: GPU→SSD store emitted from `GlobalBatchEndEvent`; blocks batch boundary → next batch.
+- `GCStartEvent` / `GCEndEvent`: mark a single in-flight GC pass. `GCEndEvent` drives release: drains the FIFO IO queue, flips SSD idle, probes `maybe_fire_gc` for consecutive fire (B7 threshold slide).
+
+**Phase 5 async mitigations** (all gated behind flags, default off):
+
+| Flag | What it does |
+|------|-------------|
+| `enable_store_deferred` | Defer store submit to next step (vLLM `prepare_store_kv`, F1.1) |
+| `enable_prefetch` | Prefetch SSD→DRAM before retrieve (LMCache-style, F1-b) |
+| `enable_async_load` | Async cross-step KV load (F1-b) |
+| `enable_layerwise_load` | Layer-wise load/compute overlap via analytical pipeline (F1-c) |
+| `disk_io_parallelism` | Concurrent chunk reads (LMCache `disk_io_threads`) |
+| `gc_degraded_bandwidth_ratio` | `r = effective/nominal` during GC (B6 upgrade) |
+
+**GC simulation tools** (`scripts/`):
+
+- `scripts/trace_gc_simulation.py` — run GC simulation from CLI
+- `scripts/gc_impact_compare.py` — compare two SSD configurations across GC metrics
+- `scripts/visualize_gc_trace.py` — plot GC stall timelines and IO queue depth
+- `scripts/_gc_trace_hooks.py` — shared trace-event emission hooks (the current `feat/fine-grained-trace-phase-a` branch adds fine-grained trace events for GC, KV load/store, and prefetch here)
+
+**Important design invariants:**
+- GC stall does NOT enter the `ExecutionTimePredictor` — it folds into KV-tier transport End event times through the IO queue, so per-request `_kv_tier_load_time` / `_kv_tier_store_time` accrue it naturally. Metrics read those existing fields.
+- The store physical write happens synchronously at batch-end during `plan_store_for_batch`; the transport LATENCY is the event-pair interval.
+- Multi-tier is currently MONOLITHIC / co-location only (the gate is in the caller, not the events).
+- **`MultiTierStorageConfig` fields are NOT `BasePolyConfig` polymorphic** — the topology and GC policy are plain string fields validated in `__post_init__`. New config options go on this dataclass, not a new polymorphic subclass.
 
 ## Release guards (important — these fail fast)
 

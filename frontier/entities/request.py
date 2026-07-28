@@ -163,6 +163,9 @@ class Request(BaseEntity):
         self._kv_tier_store_time: float = 0.0
         self._kv_tier_store_start_time: Optional[float] = None
         self._kv_tier_store_end_time: Optional[float] = None
+        # Phase 6: two-stage store breakout. Stage 1 = GPU->DRAM host-link.
+        self._kv_tier_store_stage1_end_time: float = 0.0
+        self._kv_tier_store_stage1_time: float = 0.0
         # Phase 5: background (async) tier load ready timestamp. When set (>0),
         # indicates a background SSD->GPU load has completed and the request may
         # now make progress beyond its current state (checked by GlobalBatchEnd).
@@ -1013,6 +1016,18 @@ class Request(BaseEntity):
             self._kv_tier_store_start_time = min(
                 self._kv_tier_store_start_time, start_time
             )
+
+    def on_kv_tier_store_stage1_complete(
+        self, stage1_end_time: float, stage1_duration: float,
+    ) -> None:
+        """Record the completion of GPU->DRAM host-link transfer (Phase 6 store stage 1).
+
+        Stage 1 is the synchronous memcpy from GPU to CPU DRAM over the host
+        link. This method accrues the stage-1 duration separately so trace
+        analysis can distinguish host-link latency from SSD write latency.
+        """
+        self._kv_tier_store_stage1_end_time = float(stage1_end_time)
+        self._kv_tier_store_stage1_time = float(stage1_duration)
 
     def on_kv_tier_store_complete(
         self, store_end_time: float, store_time: float
@@ -1951,6 +1966,8 @@ class Request(BaseEntity):
         self._kv_tier_store_time = 0.0
         self._kv_tier_store_start_time = None
         self._kv_tier_store_end_time = None
+        self._kv_tier_store_stage1_end_time = 0.0
+        self._kv_tier_store_stage1_time = 0.0
         self._tier_load_ready_at = 0.0
         self._num_prefill_tokens_cached = 0
 
@@ -2069,6 +2086,8 @@ class Request(BaseEntity):
         self._kv_tier_store_time = 0.0
         self._kv_tier_store_start_time = None
         self._kv_tier_store_end_time = None
+        self._kv_tier_store_stage1_end_time = 0.0
+        self._kv_tier_store_stage1_time = 0.0
         self._tier_load_ready_at = 0.0
         self._first_decode_token_completed_at = 0.0
         self._decode_first_token_completed_at = 0.0

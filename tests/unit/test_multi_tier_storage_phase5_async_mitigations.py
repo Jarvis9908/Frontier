@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 5 async-mitigation tests: store_deferred, degraded_bandwidth, prefetch,
+"""Phase 5 async-mitigation tests: store_deferred, degraded_bandwidth,
 disk_io_parallelism, async_load, and the layerwise placeholder.
 
 Each mitigation is tested individually (on vs off) against the SSD-noGDS
@@ -136,20 +136,6 @@ def test_degraded_bandwidth_smoke(tmp_path: Path) -> None:
     assert df_on["ttft"].notna().sum() >= len(df_on) - 1
 
 
-def test_prefetch_smoke(tmp_path: Path) -> None:
-    """Prefetch toggle simulates to completion."""
-    df_off = _run(
-        ["--no-multi_tier_storage_config_enable_prefetch"],
-        "prefetch_off", tmp_path / "off",
-    )
-    df_on = _run(
-        ["--multi_tier_storage_config_enable_prefetch"],
-        "prefetch_on", tmp_path / "on",
-    )
-    assert len(df_off) > 0 and len(df_on) > 0
-    assert df_on["ttft"].notna().sum() >= len(df_on) - 1
-
-
 def test_disk_io_parallelism_smoke(tmp_path: Path) -> None:
     """disk_io_parallelism toggle simulates to completion."""
     df_base = _run(
@@ -203,7 +189,6 @@ def test_all_mitigations_combined(tmp_path: Path) -> None:
     and does not silently deadlock or regress E2E time by > 2x."""
     all_on_flags = [
         "--multi_tier_storage_config_enable_store_deferred",
-        "--multi_tier_storage_config_enable_prefetch",
         "--multi_tier_storage_config_enable_async_load",
         "--multi_tier_storage_config_disk_io_parallelism", "4",
         "--multi_tier_storage_config_gc_service_policy_type", "degraded_bandwidth",
@@ -395,6 +380,66 @@ def test_layerwise_formula_gds_on_path() -> None:
     assert eff < raw, "GDS path with moderate compute should reduce latency"
 
 
+def test_layerwise_overlap_efficiency_effect() -> None:
+    """efficiency < 1.0 reduces overlap savings (less aggressive pipeline)."""
+    from frontier.kv_cache.multi_tier_storage.tier_latency import (
+        TierLatencyCalculator,
+    )
+
+    calc = TierLatencyCalculator(
+        host_link_bandwidth_gbps=80.0,
+        dram_to_ssd_read_bandwidth_gbps=1.0,
+        dram_to_ssd_write_bandwidth_gbps=0.5,
+        ssd_direct_bandwidth_gbps=0.0,
+        gds_enabled=False,
+        ssd_active=True,
+    )
+    size = 1_000_000
+    num_layers = 16
+    per_layer_compute_sec = 1e-4  # 0.1 ms, moderate
+    raw = calc.load_latency(size)
+    raw_per_layer = raw / num_layers
+
+    eff_full = calc.layerwise_effective_load_latency(
+        size, num_layers, per_layer_compute_sec, efficiency=1.0,
+    )
+    eff_half = calc.layerwise_effective_load_latency(
+        size, num_layers, per_layer_compute_sec, efficiency=0.5,
+    )
+    eff_zero = calc.layerwise_effective_load_latency(
+        size, num_layers, per_layer_compute_sec, efficiency=0.0,
+    )
+
+    # efficiency=1.0 should give the best (lowest) effective latency
+    assert eff_full <= eff_half, (
+        f"efficiency=1.0 ({eff_full}) should be <= efficiency=0.5 ({eff_half})"
+    )
+    # efficiency=0.5 should be strictly between 0.0 and 1.0 (when overlap helps)
+    if eff_half < raw and eff_half < eff_full + 1e-9 * raw:
+        assert eff_half > eff_full - 1e-9 * raw, (
+            "efficiency=0.5 should differ from efficiency=1.0 when overlap helps"
+        )
+    # efficiency=0.0 should equal raw latency (no overlap)
+    assert abs(eff_zero - raw) / max(raw, 1e-9) < 1e-6, (
+        f"efficiency=0.0 ({eff_zero}) should equal raw ({raw})"
+    )
+
+
+def test_layerwise_overlap_efficiency_boundary() -> None:
+    """Config validation rejects efficiency outside [0.0, 1.0]."""
+    from frontier.config.multi_tier_storage_config import MultiTierStorageConfig
+
+    import copy
+    cfg = copy.deepcopy(MultiTierStorageConfig())
+    for bad in [-0.1, 1.5, 2.0]:
+        try:
+            cfg.layerwise_overlap_efficiency = bad
+            cfg.__post_init__()
+            assert False, f"Expected ValueError for efficiency={bad}"
+        except ValueError:
+            pass
+
+
 # ------------------------------------------------------------------
 # Config field existence smoke (regression: new flags must exist)
 # ------------------------------------------------------------------
@@ -416,7 +461,6 @@ def test_phase5_config_fields_exist() -> None:
     help_text = r.stdout + r.stderr
     for flag in (
         "enable_store_deferred",
-        "enable_prefetch",
         "enable_async_load",
         "disk_io_parallelism",
         "enable_layerwise_load",

@@ -15,8 +15,16 @@ class TierLatencyCalculator:
           ``size/ssd_read_bw + size/host_link_bw``
         - GDS on (direct single segment, P5.4):
           ``size/ssd_direct_bw``
-    - **store** (GPU -> SSD, batch-end path, always two segments):
-        ``size/host_link_bw + size/ssd_write_bw``
+    - **store** (GPU -> SSD, batch-end path):
+        - GDS off (two segments):
+          ``size/host_link_bw + size/ssd_write_bw``
+        - GDS on (single direct segment, Phase 6):
+          ``size/ssd_direct_bw``
+
+    Phase 6 splits the store path into two explicit stages:
+    - **stage 1** (GPU -> DRAM, host-link only): ``size/host_link_bw``
+    - **stage 2** (DRAM -> SSD, or GDS direct): ``size/ssd_write_bw`` or
+      ``size/ssd_direct_bw`` when GDS is enabled.
 
     Bandwidths are in **GB/s** (bytes-per-second = bandwidth * 1e9). Sizes are in
     **bytes**. The returned latency is in **seconds**.
@@ -71,9 +79,11 @@ class TierLatencyCalculator:
         return (self._ssd_read_bps > 0) and (self._host_link_bps > 0)
 
     def is_store_active(self) -> bool:
-        """Store-side active gate. Store never uses GDS (always two segments)."""
+        """Store-side active gate. GDS extends to store direction (Phase 6)."""
         if not self._ssd_active:
             return False
+        if self._gds_enabled:
+            return self._ssd_direct_bps > 0
         return (self._host_link_bps > 0) and (self._ssd_write_bps > 0)
 
     # ------------------------------------------------------------------
@@ -105,8 +115,10 @@ class TierLatencyCalculator:
     def store_latency(self, size_bytes: int, num_chunks: int = 1) -> float:
         """Batch-end store latency for ``size_bytes`` of KV (GPU -> SSD).
 
-        Store is always two segments (host-link + SSD write) regardless of GDS:
-        GDS is a load-only direct path (P5.4).
+        Phase 6: GDS extends to the store direction. When GDS is enabled the
+        store is a single direct segment; otherwise it is the sum of stage 1
+        (host-link) + stage 2 (SSD write). This is equivalent to
+        ``store_stage1_latency() + store_stage2_latency()``.
 
         When ``num_chunks > 1``, the same concurrent-chunk formula as
         :meth:`load_latency` applies.
@@ -115,11 +127,49 @@ class TierLatencyCalculator:
             return 0.0
         _nc = max(1, int(num_chunks))
         if _nc == 1:
+            if self._gds_enabled:
+                return size_bytes / self._ssd_direct_bps
             return (size_bytes / self._host_link_bps) + (size_bytes / self._ssd_write_bps)
         chunk_bytes = size_bytes / _nc
-        per_chunk = (chunk_bytes / self._host_link_bps) + (chunk_bytes / self._ssd_write_bps)
+        if self._gds_enabled:
+            per_chunk = chunk_bytes / self._ssd_direct_bps
+        else:
+            per_chunk = (chunk_bytes / self._host_link_bps) + (chunk_bytes / self._ssd_write_bps)
         waves = math.ceil(_nc / max(1, self._disk_io_parallelism))
         return waves * per_chunk
+
+    def store_stage1_latency(self, size_bytes: int) -> float:
+        """GPU -> DRAM store segment (host link only). Zero when GDS is enabled.
+
+        Phase 6: this models the synchronous ``memcpy`` from GPU to CPU DRAM
+        over the host link (PCIe / NVLink). It does NOT contend with the SSD
+        NAND channels, so it is never queued behind GC.
+        """
+        if size_bytes <= 0 or not self._ssd_active:
+            return 0.0
+        if self._gds_enabled:
+            return 0.0  # GDS bypasses host link entirely
+        if self._host_link_bps <= 0:
+            return 0.0
+        return size_bytes / self._host_link_bps
+
+    def store_stage2_latency(self, size_bytes: int) -> float:
+        """DRAM -> SSD store segment (SSD write, or GDS direct write).
+
+        Phase 6: this models the async CPU-to-disk write (background thread pool).
+        When GDS is enabled, the write goes directly from GPU to SSD via
+        GPUDirect Storage (single segment). This IS an SSD IO and may be
+        queued behind GC via :meth:`SSDTier.plan_io`.
+        """
+        if size_bytes <= 0 or not self._ssd_active:
+            return 0.0
+        if self._gds_enabled:
+            if self._ssd_direct_bps <= 0:
+                return 0.0
+            return size_bytes / self._ssd_direct_bps
+        if self._ssd_write_bps <= 0:
+            return 0.0
+        return size_bytes / self._ssd_write_bps
 
     # ------------------------------------------------------------------
     # Phase 5 layerwise overlap (F1-c)
@@ -129,14 +179,19 @@ class TierLatencyCalculator:
         size_bytes: int,
         num_layers: int,
         per_layer_compute_sec: float,
+        efficiency: float = 1.0,
     ) -> float:
         """Analytical pipeline overlap: reduce effective load latency via
         per-layer load/compute interleaving (F1-c).
 
         The pipeline formula:
           per_layer_load = total_load / num_layers
-          effective = max(per_layer_load,
-                          total_load - (L-1) * min(per_layer_load, per_layer_compute))
+          overlapped_savings = efficiency * (L-1) * min(per_layer_load, per_layer_compute)
+          effective = max(per_layer_load, total_load - overlapped_savings)
+
+        *efficiency* is a tunable overlap efficiency factor in [0.0, 1.0]:
+        ``1.0`` = perfect pipeline (original formula, backward-compatible);
+        ``0.0`` = no overlap (equivalent to raw bandwidth-only latency).
 
         Clamped to ``load_latency(size_bytes)`` (never worse than no-overlap).
 
@@ -152,7 +207,7 @@ class TierLatencyCalculator:
         # because load_latency is linear in size for the basic bandwidth
         # path; disk_io_parallelism effects are captured in total_load.
         per_layer_load = total_load / float(num_layers)
-        overlapped_savings = (num_layers - 1) * min(per_layer_load, per_layer_compute_sec)
+        overlapped_savings = efficiency * (num_layers - 1) * min(per_layer_load, per_layer_compute_sec)
         effective = max(per_layer_load, total_load - overlapped_savings)
         return min(effective, total_load)
 

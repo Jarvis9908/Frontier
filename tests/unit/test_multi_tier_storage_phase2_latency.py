@@ -181,38 +181,50 @@ def test_load_latency_gds_one_segment() -> None:
 
 
 def test_store_latency_two_segment_always() -> None:
-    """Store is always two segments (host_link + ssd_write), regardless of GDS."""
+    """Phase 6: GDS extends to store direction (was load-only in P5.4).
+
+    Store latency now follows GDS path when enabled: single direct segment
+    via ssd_direct_bps instead of host_link + ssd_write. When GDS is off,
+    the legacy two-segment path still applies.
+    """
     B = 65536
     size = 4 * B
-    for gds in (False, True):
-        calc = TierLatencyCalculator(
-            host_link_bandwidth_gbps=10.0,
-            dram_to_ssd_read_bandwidth_gbps=5.0,
-            dram_to_ssd_write_bandwidth_gbps=4.0,
-            ssd_direct_bandwidth_gbps=8.0,
-            gds_enabled=gds,
-            ssd_active=True,
-        )
-        assert calc.is_store_active(), f"store must be active (gds={gds})"
-        expected = size / 10e9 + size / 4e9
-        assert calc.store_latency(size) == pytest.approx(expected), (
-            f"store must be two segments regardless of GDS (gds={gds}); "
-            "GDS is a load-only direct path (P5.4)"
-        )
+    # GDS off: two segments (host_link + ssd_write).
+    calc = TierLatencyCalculator(
+        host_link_bandwidth_gbps=10.0,
+        dram_to_ssd_read_bandwidth_gbps=5.0,
+        dram_to_ssd_write_bandwidth_gbps=4.0,
+        ssd_direct_bandwidth_gbps=8.0,
+        gds_enabled=False,
+        ssd_active=True,
+    )
+    assert calc.is_store_active()
+    expected_two = size / 10e9 + size / 4e9
+    assert calc.store_latency(size) == pytest.approx(expected_two)
+    # GDS on: single direct segment.
+    calc2 = TierLatencyCalculator(
+        host_link_bandwidth_gbps=10.0,
+        dram_to_ssd_read_bandwidth_gbps=5.0,
+        dram_to_ssd_write_bandwidth_gbps=4.0,
+        ssd_direct_bandwidth_gbps=8.0,
+        gds_enabled=True,
+        ssd_active=True,
+    )
+    assert calc2.is_store_active()
+    expected_gds = size / 8e9
+    assert calc2.store_latency(size) == pytest.approx(expected_gds)
 
 
 # ======================================================================
 # 4: load admit-defer blocks only the below-hit request
 # ======================================================================
 def test_load_only_blocks_admitting_request() -> None:
-    """A below-hit request's load defers IT; a non-below-hit request is not deferred.
+    """Token-skip model: plan_load_for_admission returns positive latency only for
+    below-hit hashes; empty hashes produce zero latency.
 
-    Manager-level: plan_load_for_admission returns positive latency only for the
-    request whose below-hit hashes are pending. The non-below-hit request (no
-    pending below-hit) returns latency 0 -> traverses the original admit path.
-    The scheduler's _pending_tier_load_requests gate is exercised directly: a
-    deferred request id is in the set; the LoadEnd re-admit (via
-    _complete_tier_load) clears the deferred flag and touches SSD LRU.
+    Manager-level: plan_load_for_admission accepts below-hit hashes directly and
+    returns a 3-tuple (latency_sec, total_bytes, hashes). Below-hit blocks are
+    probed via get_below_hit_blocks which is a pure query.
     """
     bs = 16
     B = 65536
@@ -220,38 +232,35 @@ def test_load_only_blocks_admitting_request() -> None:
     mgr = _manager(block_size=bs, num_gpu_blocks=64, ssd_capacity_blocks=128,
                    bytes_per_block=B, host_link_gbps=10.0, ssd_read_gbps=5.0,
                    ssd_write_gbps=4.0)
-    # r1: below-hit. Seed SSD with its prefix, set pending below-hit.
+    # r1: below-hit. Seed SSD with its prefix, probe below-hit hashes.
     r1 = _req(101, num_prefill_tokens=48, block_hash_ids=[501, 502, 503])
     mgr.ssd_tier.store_blocks([501, 502, 503])
     # Mirror the admission drop-one fixup: trim one hash (all-on-SSD case).
-    mgr.set_pending_below_hit(r1, [501, 502], 2 * bs)
-    lat1, bytes1, hashes1, pf1 = mgr.plan_load_for_admission(r1)
+    lat1, bytes1, hashes1 = mgr.plan_load_for_admission(r1, [501, 502])
     assert lat1 > 0.0, "below-hit request must pay a positive load latency"
     assert bytes1 == 2 * B
     assert hashes1 == [501, 502]
-    assert pf1 == {"hit_count": 0, "miss_count": 0}
 
-    # r2: no below-hit (no pending set) -> latency 0, not deferred.
-    r2 = _req(102, num_prefill_tokens=32, block_hash_ids=[601, 602])
-    lat2, bytes2, hashes2, pf2 = mgr.plan_load_for_admission(r2)
+    # r2: no below-hit -> latency 0.
+    lat2, bytes2, hashes2 = mgr.plan_load_for_admission(r1, [])
     assert lat2 == 0.0 and bytes2 == 0 and hashes2 == [], (
-        "non-below-hit request must NOT be load-deferred (latency 0)"
+        "empty below-hit hashes -> no load latency"
     )
-    assert pf2 == {"hit_count": 0, "miss_count": 0}
 
-    # Simulate the scheduler's deferred-pending gate + LoadEnd re-admit.
-    pending: set[int] = set()
-    pending.add(r1.id)
-    assert r1.id in pending and r2.id not in pending
+    # Verify get_below_hit_blocks is a pure query (no side effects).  r1's
+    # block hashes [501, 502, 503] are all on SSD but none cached in HBM,
+    # so the probe returns all three hashes.
+    below_h, below_t = mgr.get_below_hit_blocks(r1)
+    assert below_h == [501, 502, 503]
+    assert below_t == 3 * bs
+    # Calling again must return the same result (idempotent / pure query).
+    below_h2, _ = mgr.get_below_hit_blocks(r1)
+    assert below_h2 == below_h
+
     # LoadEnd -> on_load_complete touches SSD LRU for loaded hashes (promotes).
-    # Before: hashes are present (we just stored them); LRU order is insertion.
-    # on_load_complete refreshes LRU; verify it does not drop membership.
     mgr.on_load_complete(r1, hashes1)
     for h in [501, 502, 503]:
         assert mgr.ssd_tier.contains(h), "load complete must preserve SSD membership"
-    # Scheduler clears the deferred flag on re-admit.
-    pending.discard(r1.id)
-    assert r1.id not in pending
 
 
 # ======================================================================
@@ -288,12 +297,16 @@ def test_store_blocks_batch_to_next() -> None:
     for h in [701, 702, 703]:
         assert mgr.ssd_tier.contains(h)
 
-    # Event-pair time contract: StoreStart@t_end fires StoreEnd@t_end+latency.
+    # Phase 6 two-stage store event chain contract:
+    # StoreStart@t_end -> Stage1End@t_end+latency -> Stage2 End (async).
+    # In backward-compat mode (no stage1/stage2 params), stage1=store_latency,
+    # stage2=0, so Stage1End fires at the old end time and immediately emits
+    # the Stage2 End.
     from frontier.events.kv_tier_transfer_events import (
-        KVTierStoreStartEvent, KVTierStoreEndEvent,
+        KVTierStoreStartEvent, KVTierStoreStage1EndEvent,
     )
     from frontier.types import ClusterType
-    # Attach the Request callbacks the StoreStart handler invokes to the double.
+    # Attach the Request callbacks the StoreStart / Stage1End handlers invoke.
     req._kv_tier_store_start_time = None
     req._kv_tier_store_time = 0.0
     req.on_kv_tier_store_start = lambda t: setattr(
@@ -301,6 +314,17 @@ def test_store_blocks_batch_to_next() -> None:
         t if req._kv_tier_store_start_time is None
         else min(req._kv_tier_store_start_time, t),
     )
+    # Stage 1 completion callback (Phase 6).
+    req._kv_tier_store_stage1_time = 0.0
+    req._kv_tier_store_stage1_end_time = 0.0
+    req.on_kv_tier_store_stage1_complete = lambda et, dur: (
+        setattr(req, "_kv_tier_store_stage1_end_time", et),
+        setattr(req, "_kv_tier_store_stage1_time", dur),
+    )
+    # Stage 2 completion callback (accrues total store time).
+    def _store_complete(end_time, dur):
+        req._kv_tier_store_time += float(dur)
+    req.on_kv_tier_store_complete = _store_complete
     req.kv_tier_store_start_time = property(
         lambda self: self._kv_tier_store_start_time
     ).__get__(req) if False else req._kv_tier_store_start_time
@@ -309,16 +333,27 @@ def test_store_blocks_batch_to_next() -> None:
         replica_id=0, dp_id=0, cluster_type=ClusterType.MONOLITHIC,
     )
     assert start.time == pytest.approx(t_batch_end)
-    # The Start handler emits the End at +latency. StoreStart.handle_event only
-    # calls req.on_kv_tier_store_start + builds End; the scheduler/metrics are
-    # not touched, so dummies suffice.
+    # The Start handler emits KVTierStoreStage1EndEvent at +latency.
     class _DummyMetrics:
-        pass
+        def emit_kv_store_trace(self, **kwargs):
+            pass
     ends = start.handle_event(scheduler=None, metrics_store=_DummyMetrics())
-    assert len(ends) == 1 and isinstance(ends[0], KVTierStoreEndEvent)
+    assert len(ends) == 1 and isinstance(ends[0], KVTierStoreStage1EndEvent)
     assert ends[0].time == pytest.approx(t_batch_end + store_latency)
     # Per-request store window start was seeded.
     assert req._kv_tier_store_start_time == pytest.approx(t_batch_end)
+    # Backward compat: Stage1End fires, stage2=0 so Stage1End immediately emits
+    # Stage2End (ReplicaScheduleEvent + KVTierStoreEndEvent).
+    stage1_end = ends[0]
+    stage2_results = stage1_end.handle_event(scheduler=None, metrics_store=_DummyMetrics())
+    from frontier.events.kv_tier_transfer_events import KVTierStoreEndEvent
+    from frontier.events.replica_schedule_event import ReplicaScheduleEvent
+    has_replica = any(isinstance(e, ReplicaScheduleEvent) for e in stage2_results)
+    has_store_end = any(isinstance(e, KVTierStoreEndEvent) for e in stage2_results)
+    assert has_replica, "Stage1End must emit ReplicaScheduleEvent to unblock next batch"
+    assert has_store_end, "Stage1End must emit KVTierStoreEndEvent for stage 2 (latency=0 in bwd compat)"
+    assert req._kv_tier_store_stage1_time == pytest.approx(store_latency)
+    assert req._kv_tier_store_time == pytest.approx(0.0), "stage2=0, total store time=0"
 
 
 # ======================================================================
@@ -404,11 +439,9 @@ def test_byte_level_regression_cap0() -> None:
     assert mgr.ssd_tier is None
     assert not mgr.tier_latency.is_active()
     req = _req(501, num_prefill_tokens=48, block_hash_ids=[1, 2, 3])
-    # set_pending_below_hit is a no-op when SSD disabled (pops the entry).
-    mgr.set_pending_below_hit(req, [1, 2], 32)
-    lat, nbytes, hashes, pf = mgr.plan_load_for_admission(req)
+    # plan_load_for_admission returns zero latency when SSD is disabled.
+    lat, nbytes, hashes = mgr.plan_load_for_admission(req, [1, 2])
     assert (lat, nbytes, hashes) == (0.0, 0, [])
-    assert pf == {"hit_count": 0, "miss_count": 0}
     # allocate_slots follows the base (single-tier) path; store is inert.
     mgr.allocate_slots(req, num_tokens=48, new_computed_blocks=[])
     slat, sbytes, stouched, sgc = mgr.plan_store_for_batch([req], is_decode_batch=False)

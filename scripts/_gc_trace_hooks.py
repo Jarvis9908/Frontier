@@ -4,7 +4,7 @@
 注入点覆盖:
   - Request 生命周期: arrival, waiting, running, prefill_start/end, decode, complete
   - KV Cache 操作: block allocation, free, prefix cache hit/miss, below-hit probe
-  - Multi-tier: store chunks, load hashes, prefetch, layerwise, async/deferred
+  - Multi-tier: store chunks, load hashes, layerwise, async/deferred
   - SSD GC 状态机: write_counter, busy/idle, plan_io, fire, release
   - Scheduler: schedule iterations, batch formation, token budget
   - Compute: batch stage start/end (per-operator)
@@ -271,22 +271,17 @@ def _install_hooks():
     ReplicaKVCacheManager.free = _patched_free
 
     # ── plan_load_for_admission: 追踪 below-hit 细节 ──
-    def _patched_plan_load(self, request, per_layer_compute_sec=0.0,
-                            layerwise_num_layers=0):
-        latency, total_bytes, hashes, prefetch_info = _orig_plan_load(
-            self, request, per_layer_compute_sec, layerwise_num_layers)
+    def _patched_plan_load(self, request, below_hit_hashes):
+        latency, total_bytes, hashes = _orig_plan_load(
+            self, request, below_hit_hashes)
         if hashes:
             _emit({"type": "BELOW_HIT_PROBE",
                    "request_id": request.id,
                    "num_hashes": len(hashes),
                    "total_bytes": total_bytes,
                    "load_latency_s": round(latency, 9),
-                   "prefetch_hits": prefetch_info.get("hit_count", 0),
-                   "prefetch_misses": prefetch_info.get("miss_count", 0),
-                   "layerwise": (self._enable_layerwise_load
-                                 and per_layer_compute_sec > 0),
                    "async": self._enable_async_load})
-        return latency, total_bytes, hashes, prefetch_info
+        return latency, total_bytes, hashes
 
     ReplicaKVCacheManager.plan_load_for_admission = _patched_plan_load
 
@@ -305,8 +300,7 @@ def _install_hooks():
                    "latency_s": round(latency, 9),
                    "is_decode": is_decode_batch,
                    "gc_events": len(gc_events),
-                   "deferred": self._enable_store_deferred,
-                   "prefetch": self._enable_prefetch})
+                   "deferred": self._enable_store_deferred})
         return latency, total_bytes, touched, gc_events
 
     ReplicaKVCacheManager.plan_store_for_batch = _patched_plan_store

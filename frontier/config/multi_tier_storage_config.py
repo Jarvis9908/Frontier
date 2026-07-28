@@ -188,11 +188,6 @@ class MultiTierStorageConfig:
         default=False,
         metadata={"help": "Async cross-step KV load (F1-b mitigation). Phase 5. Phase 0: placeholder."},
     )
-    enable_prefetch: bool = field(
-        default=False,
-        metadata={"help": "Prefetch SSD->DRAM before retrieve (LMCache-style, F1-b). Phase 5. "
-                          "Phase 0: placeholder."},
-    )
     enable_store_deferred: bool = field(
         default=False,
         metadata={"help": "Defer store submit to next step (vLLM prepare_store_kv, F1.1 mitigation). "
@@ -224,6 +219,15 @@ class MultiTierStorageConfig:
                           "Sweep this parameter for sensitivity analysis against the "
                           "execution-time predictor's stage duration. "
                           "Phase 5 optional."},
+    )
+    layerwise_overlap_efficiency: float = field(
+        default=1.0,
+        metadata={"help": "Pipeline overlap efficiency for layerwise load (F1-c). "
+                          "Range [0.0, 1.0]. 1.0 = perfect overlap (backward-compatible "
+                          "with the analytical pipeline formula). 0.0 = no overlap "
+                          "(equivalent to raw bandwidth-only latency). "
+                          "effective = max(per_layer_load, "
+                          "total_load - efficiency * (L-1) * min(per_layer_load, per_layer_compute))."},
     )
     disk_io_parallelism: int = field(
         default=1,
@@ -279,4 +283,10 @@ class MultiTierStorageConfig:
             raise ValueError(
                 "MultiTierStorageConfig.enable_gc=True requires ssd_capacity_gb > 0 "
                 "(GC is driven by SSD writes)"
+            )
+        # layerwise_overlap_efficiency range (phase 5 optional)
+        if not (0.0 <= self.layerwise_overlap_efficiency <= 1.0):
+            raise ValueError(
+                "MultiTierStorageConfig.layerwise_overlap_efficiency must be in [0.0, 1.0], "
+                f"got {self.layerwise_overlap_efficiency}"
             )

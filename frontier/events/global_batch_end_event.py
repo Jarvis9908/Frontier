@@ -266,13 +266,16 @@ class GlobalBatchEndEvent(BaseEvent):
                     getattr(r, "is_prefill_complete", False)
                     for r in batch_requests
                 )
-                store_latency, _store_bytes, touched, gc_events = (
-                    kv_cache_manager.plan_store_for_batch(
+                # Phase 6: use plan_store_staged() for two-stage latencies
+                # (GPU->DRAM host-link + DRAM->SSD async write).
+                stage1_lat, stage2_lat, _store_bytes, touched, gc_events = (
+                    kv_cache_manager.plan_store_staged(
                         batch_requests,
                         is_decode_batch=is_decode_batch,
                         now=self.time,
                     )
                 )
+                store_latency = stage1_lat + stage2_lat
                 if store_latency > 0.0 and touched:
                     from frontier.events.kv_tier_transfer_events import (
                         KVTierStoreStartEvent,
@@ -304,11 +307,14 @@ class GlobalBatchEndEvent(BaseEvent):
                                 self._cluster_type,
                                 ssd_tier=kv_cache_manager.ssd_tier,
                                 deferred=True,
+                                stage1_latency_sec=stage1_lat,
+                                stage2_latency_sec=stage2_lat,
                             ),
                         ]
                     else:
-                        # Replace the immediate schedule-next with a store pair whose
-                        # End emits the deferred schedule-next at +latency.
+                        # Replace the immediate schedule-next with a two-stage
+                        # store chain: Stage1End emits ReplicaScheduleEvent at
+                        # +host_link, Stage2 runs async in background.
                         next_events = [
                             KVTierStoreStartEvent(
                                 self.time,
@@ -320,17 +326,20 @@ class GlobalBatchEndEvent(BaseEvent):
                                 self._cluster_type,
                                 ssd_tier=kv_cache_manager.ssd_tier,
                                 deferred=False,
+                                stage1_latency_sec=stage1_lat,
+                                stage2_latency_sec=stage2_lat,
                             )
                         ]
                     # Phase 3: GCStart/GCEnd pairs (if any fired from this
                     # batch's write) ride alongside the store Start into the
                     # DES heap. GCStart@now / GCEnd@now+stall were built
                     # synchronously in SSDTier.maybe_fire_gc (deterministic
-                    # ordering), so appending here is bit-stable. When the store
-                    # Start is queued behind an already-in-flight GC (its
-                    # handle_event returns []), the GCStart/GCEnd pair already
-                    # on the heap (from the prior write) will release it via
-                    # release_io_queue, so no separate schedule-next is needed.
+                    # ordering), so appending here is bit-stable. When the stage-2
+                    # IO is queued behind an already-in-flight GC (its
+                    # handle_event returns [] from plan_io), the GCStart/GCEnd
+                    # pair already on the heap (from the prior write) will release
+                    # it via release_io_queue, so no separate schedule-next is
+                    # needed. Stage 1 (host-link) is never queued.
                     return next_events + gc_events + thinking_requeue_events
                 elif gc_events:
                     # store_latency == 0 (no transport to block) BUT a GC fired
@@ -345,20 +354,20 @@ class GlobalBatchEndEvent(BaseEvent):
                     ]
                     return gc_events + next_events + thinking_requeue_events
 
-        # Phase 5 async load: if any request in this batch has a background
+        # Token-skip KV load gate: if any request in this batch has a background
         # SSD->GPU load still in flight (_tier_load_ready_at > self.time),
         # defer the next ReplicaScheduleEvent to that ready time so the scheduler
         # does not schedule a decode step before the KV is available. Metrics
         # were already recorded above; only the schedule-next is gated.
-        async_load_ready_at = 0.0
+        tier_load_gate_time = 0.0
         for _, request in pre_batch_request_entries:
             rdy = getattr(request, "_tier_load_ready_at", 0.0)
             if rdy > 0.0 and rdy > self.time:
-                async_load_ready_at = max(async_load_ready_at, rdy)
-        if async_load_ready_at > 0.0:
+                tier_load_gate_time = max(tier_load_gate_time, rdy)
+        if tier_load_gate_time > 0.0:
             next_events = [
                 ReplicaScheduleEvent(
-                    async_load_ready_at, self._replica_id,
+                    tier_load_gate_time, self._replica_id,
                     self._cluster_type, self._dp_id,
                 )
             ]

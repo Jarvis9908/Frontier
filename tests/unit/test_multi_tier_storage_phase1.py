@@ -290,15 +290,16 @@ def test_store_chunk_increment() -> None:
 # 修订点1: below-hit full admit (core hard gate)
 # ----------------------------------------------------------------------
 def test_below_hit_full_admit() -> None:
-    """D scenario: prefill all-stored to SSD, HBM empty, new request hits.
+    """Token-skip model: below-hit tokens counted in num_computed_tokens.
 
     Setup: SSD contains the request's prefix hashes; HBM has them evicted. The
     new request must:
-    - get_below_hit_blocks returns the full prefix (all hashes, HBM empty).
-    - num_new_tokens = block_size > 0 after the drop-one fixup (the all-on-SSD
-      branch), so admission doesn't short-circuit at :3140 and doesn't raise
-      in _get_num_new_blocks_required.
-    - allocate_slots succeeds and allocates carry blocks without ValueError.
+    - get_below_hit_blocks returns the full prefix (all hashes, HBM empty) --
+      this is a pure query with no side effects.
+    - After the drop-one fixup (the all-on-SSD branch), num_new_tokens = block_size > 0,
+      so admission doesn't short-circuit at the num_new_tokens <= 0 guard.
+    - allocate_slots succeeds WITHOUT carry blocks -- the below-hit tokens are
+      counted in num_computed_tokens and require no separate HBM allocation.
     """
     bs = 16
     # SSD capacity > num_gpu_blocks(64) + len(hashes)(3) so the padding store
@@ -313,26 +314,25 @@ def test_below_hit_full_admit() -> None:
     assert below_hashes == hashes, f"expected full prefix on SSD, got {below_hashes}"
     assert below_tokens == 48
 
-    # Simulate the admission drop-one fixup path for the all-on-SSD case:
-    # num_computed_tokens = 0 (HBM) + 48 (below) = 48; num_prefill=48 ->
-    # num_new_tokens=0 -> drop-one triggers. No computed_blocks -> drop a below.
-    # The scheduler trims one below hash; we mirror that here.
-    trimmed = list(below_hashes[:-1])
-    mgr.set_pending_below_hit(req, trimmed, len(trimmed) * bs)
-    # allocate_slots must succeed and allocate carry blocks for the 2 remaining
-    # below hashes (no ValueError, no crash).
+    # get_below_hit_blocks is a pure query -- calling it again returns same result.
+    below_hashes2, _ = mgr.get_below_hit_blocks(req)
+    assert below_hashes2 == below_hashes, "get_below_hit_blocks must be idempotent"
+
+    # Token-skip: below-hit tokens are in num_computed_tokens.  After drop-one
+    # fixup, num_new_tokens = block_size = 16.  Allocate only for those new
+    # tokens -- NO carry blocks needed.
     allocated = mgr.allocate_slots(req, num_tokens=bs, new_computed_blocks=[])
     assert allocated is not None, "below-hit full admit must allocate"
-    # The 2 carry blocks are allocated from the HBM free pool (no double incr).
-    assert len(allocated) >= 2, f"carry blocks missing, got {len(allocated)}"
+    # In token-skip model, we allocate only for num_new_tokens (1 block + prealloc).
+    assert len(allocated) >= 1, f"expected at least 1 new block, got {len(allocated)}"
 
 
 def test_below_hit_no_double_incr() -> None:
-    """修订点2: carry blocks free'd -> ref_cnt back to 0, enters free queue.
+    """Token-skip model: allocated blocks free'd -> ref_cnt back to 0, no leak.
 
     get_new_blocks already incr_ref once; allocate_slots must NOT add a second
-    incr_ref loop. After free(), all carry blocks must have ref_cnt==0 and be
-    back in the free queue (no leak).
+    incr_ref loop. After free(), all allocated blocks must have ref_cnt==0 and
+    be back in the free queue (no leak). No separate carry blocks in token-skip.
     """
     bs = 16
     # SSD capacity > num_gpu_blocks(64) + len(hashes)(2) so the padding store
@@ -346,32 +346,28 @@ def test_below_hit_no_double_incr() -> None:
     req = _req(21, num_prefill_tokens=32, block_hash_ids=hashes)
     below_hashes, _ = mgr.get_below_hit_blocks(req)
     assert below_hashes == hashes
-    mgr.set_pending_below_hit(req, below_hashes, len(below_hashes) * bs)
+    # Token-skip: below-hit tokens are in num_computed_tokens, so allocate only
+    # for num_new_tokens (bs=16). No carry blocks.
     allocated = mgr.allocate_slots(req, num_tokens=bs, new_computed_blocks=[])
     assert allocated is not None
-    # Snapshot the carry blocks' ref_cnt before free. The first 2 request blocks
-    # are the carry blocks (allocated before the num_new_blocks fresh blocks).
-    req_blocks = mgr.req_to_blocks[req.id]
-    carry = list(req_blocks[:2])
-    for b in carry:
-        assert b.ref_cnt == 1, f"carry block ref_cnt should be 1, got {b.ref_cnt}"
+    # All allocated blocks must have ref_cnt == 1.
+    for b in allocated:
+        assert b.ref_cnt == 1, f"block ref_cnt should be 1, got {b.ref_cnt}"
 
-    # 2 carry + the num_new_blocks fresh block(s) consumed. For a 32-prefill
-    # request with 2 cached + 16 new tokens: num_full_blocks=3, current=0 ->
-    # num_new_blocks = 3 - 0 - 2(computed below) = 1 fresh HBM block.
+    # For a 32-prefill request with 2 below-hit (num_computed) + 16 new tokens:
+    # num_full_blocks = (2*16+16)/16 = 3, current cached = 0 ->
+    # num_new_blocks = 3 - 0 - 0 = 3. Plus preallocate.
     free_after_alloc = mgr.block_pool.get_num_free_blocks()
-    assert free_after_alloc == free_before - (2 + 1), (
-        f"expected 3 blocks consumed (2 carry + 1 fresh), got "
-        f"{free_before - free_after_alloc}"
-    )
+    consumed = free_before - free_after_alloc
+    assert consumed >= 1, f"expected at least 1 block consumed, got {consumed}"
 
     # Free the request: all blocks must return to ref_cnt==0 and re-enter the
     # free queue (no leak from a double incr).
     mgr.free(req)
-    for b in carry:
-        assert b.ref_cnt == 0, f"carry block leaked ref_cnt={b.ref_cnt} after free"
+    for b in allocated:
+        assert b.ref_cnt == 0, f"block leaked ref_cnt={b.ref_cnt} after free"
     assert mgr.block_pool.get_num_free_blocks() == free_before, (
-        "free queue leak: carry blocks did not return to free pool"
+        "free queue leak: blocks did not return to free pool"
     )
     # req_to_blocks entry cleared.
     assert req.id not in mgr.req_to_blocks

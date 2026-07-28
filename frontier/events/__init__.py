@@ -19,6 +19,7 @@ from frontier.events.kv_tier_transfer_events import (
     KVTierLoadStartEvent,
     KVTierLoadEndEvent,
     KVTierStoreStartEvent,
+    KVTierStoreStage1EndEvent,
     KVTierStoreEndEvent,
 )
 from frontier.events.gc_events import GCEndEvent, GCStartEvent
@@ -43,10 +44,12 @@ __all__ = [
     "GlobalBatchEndEvent",
     "KVCacheTransferEndEvent",
     "KVCacheTransferStartEvent",
-    # Phase 2 multi-tier KV transport event pairs (load/store Start/End).
+    # Phase 2 multi-tier KV transport event pairs (load/store Start/End) +
+    # Phase 6 two-stage store event (GPU->DRAM stage-1 completion).
     "KVTierLoadStartEvent",
     "KVTierLoadEndEvent",
     "KVTierStoreStartEvent",
+    "KVTierStoreStage1EndEvent",
     "KVTierStoreEndEvent",
     # Phase 3 SSD GC tail-injection Start/End pair (MONOLITHIC only).
     "GCStartEvent",

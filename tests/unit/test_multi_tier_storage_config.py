@@ -31,7 +31,7 @@ def test_default_instance_is_deterministic_baseline() -> None:
     assert c.dram_capacity_gb == 0.0
     assert c.ssd_capacity_gb == 0.0
     # All phase 3/5 mitigation toggles default off (phase 0-2 baseline).
-    assert not (c.enable_async_load or c.enable_prefetch
+    assert not (c.enable_async_load
                 or c.enable_store_deferred or c.enable_layerwise_load)
 
 
