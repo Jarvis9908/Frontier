@@ -12,9 +12,13 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
+import platform
+import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +32,37 @@ from frontier.kv_cache.multi_tier_storage.tier_latency import (
 
 
 MODEL_CONFIG = REPO_ROOT / "data/config/models/deepseek-v3.json"
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def provenance() -> dict[str, object]:
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
+        ).strip()
+        status = subprocess.check_output(
+            ["git", "status", "--short"], cwd=REPO_ROOT, text=True
+        ).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        commit = "unknown"
+        status = ["git metadata unavailable"]
+    return {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "git_commit": commit,
+        "git_dirty": bool(status),
+        "git_status_short": status,
+        "python_executable": sys.executable,
+        "python_version": sys.version,
+        "platform": platform.platform(),
+        "invocation": [sys.executable, *sys.argv],
+    }
 
 
 def deepseek_v3_kv_bytes_per_token() -> int:
@@ -196,6 +231,34 @@ def main() -> int:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+    metadata_path = args.output.with_name(f"{args.output.stem}_metadata.json")
+    metadata = {
+        "status": "mechanism-only-uncalibrated",
+        "provenance": provenance(),
+        "parameters": {
+            "cached_tokens": args.cached_tokens,
+            "gc_stalls_ms": stalls,
+            "load_arrival_ms": args.load_arrival_ms,
+            "per_layer_compute_ms": args.per_layer_compute_ms,
+            "overlap_efficiency": args.overlap_efficiency,
+        },
+        "inputs": {
+            "model_config": {
+                "path": str(MODEL_CONFIG),
+                "sha256": file_sha256(MODEL_CONFIG),
+            }
+        },
+        "artifacts": {
+            "results_csv": {
+                "path": str(args.output.resolve()),
+                "sha256": file_sha256(args.output),
+                "rows": len(rows),
+            }
+        },
+    }
+    metadata_path.write_text(
+        json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
 
     print(
         "profile gc_ms lw raw_ms hidden_ms queue_ms exposed_ms "
@@ -211,6 +274,7 @@ def main() -> int:
             f"{row['load_overlapped_gc']}"
         )
     print(f"Wrote {len(rows)} rows to {args.output.resolve()}")
+    print(f"Wrote provenance to {metadata_path.resolve()}")
     return 0
 
 

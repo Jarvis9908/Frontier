@@ -9,16 +9,51 @@ turns theoretical peaks into measured latency.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import platform
 import subprocess
 import sys
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def provenance() -> dict[str, object]:
+    """Capture enough source/runtime identity to audit generated results."""
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
+        ).strip()
+        status = subprocess.check_output(
+            ["git", "status", "--short"], cwd=REPO_ROOT, text=True
+        ).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        commit = "unknown"
+        status = ["git metadata unavailable"]
+    return {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "git_commit": commit,
+        "git_dirty": bool(status),
+        "git_status_short": status,
+        "python_executable": sys.executable,
+        "python_version": sys.version,
+        "platform": platform.platform(),
+        "invocation": [sys.executable, *sys.argv],
+    }
 
 
 @dataclass(frozen=True)
@@ -58,6 +93,22 @@ def scenarios() -> dict[str, StorageProfile]:
         "b_with_a_gc": replace(
             SSD_B,
             name="ssd_b_with_a_gc",
+            gc_trigger_write_gb=SSD_A.gc_trigger_write_gb,
+            gc_mu_ms=SSD_A.gc_mu_ms,
+            gc_sigma=SSD_A.gc_sigma,
+        ),
+        "a_no_gds_with_b_gc": replace(
+            SSD_A,
+            name="ssd_a_no_gds_with_b_gc",
+            gds=False,
+            gc_trigger_write_gb=SSD_B.gc_trigger_write_gb,
+            gc_mu_ms=SSD_B.gc_mu_ms,
+            gc_sigma=SSD_B.gc_sigma,
+        ),
+        "b_with_gds_with_a_gc": replace(
+            SSD_B,
+            name="ssd_b_with_gds_with_a_gc",
+            gds=True,
             gc_trigger_write_gb=SSD_A.gc_trigger_write_gb,
             gc_mu_ms=SSD_A.gc_mu_ms,
             gc_sigma=SSD_A.gc_sigma,
@@ -197,7 +248,6 @@ def build_command(
         run_id,
         "--metrics_config_write_metrics",
         "--metrics_config_store_request_metrics",
-        "--metrics_config_store_batch_metrics",
         "--no-metrics_config_store_plots",
         "--no-metrics_config_enable_chrome_trace",
         "--no-metrics_config_write_json_trace",
@@ -226,6 +276,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seeds", default="1,2,3")
     parser.add_argument("--num-blocks", type=int, default=56_000)
     parser.add_argument("--dummy-execution-ms", type=float, default=1.0)
+    parser.add_argument(
+        "--gc-modes",
+        default="0,1",
+        help="Comma-separated GC modes (0,1).",
+    )
+    parser.add_argument(
+        "--layerwise-modes",
+        default="0,1",
+        help="Comma-separated layerwise modes (0,1).",
+    )
     parser.add_argument(
         "--scenarios",
         default="",
@@ -277,6 +337,18 @@ def main() -> int:
         )
 
     seeds = [int(value) for value in args.seeds.split(",") if value.strip()]
+    gc_modes = sorted(
+        {bool(int(value)) for value in args.gc_modes.split(",") if value.strip()}
+    )
+    layerwise_modes = sorted(
+        {
+            bool(int(value))
+            for value in args.layerwise_modes.split(",")
+            if value.strip()
+        }
+    )
+    if not gc_modes or not layerwise_modes:
+        raise SystemExit("GC and layerwise mode lists must not be empty")
     if args.gc_trigger_scale <= 0:
         raise SystemExit("--gc-trigger-scale must be > 0")
     if args.gc_mu_ms_override is not None and args.gc_mu_ms_override <= 0:
@@ -291,6 +363,8 @@ def main() -> int:
         raise SystemExit(f"Unknown scenarios: {sorted(unknown)}")
     output_root = args.output_root.resolve()
     output_root.mkdir(parents=True, exist_ok=True)
+    topology_path = REPO_ROOT / "data/config/hardware/npu_8node_ssd_topology.json"
+    model_config_path = REPO_ROOT / "data/config/models/deepseek-v3.json"
     entries: list[dict[str, object]] = []
     for scenario_name, profile in scenarios().items():
         if selected_names and scenario_name not in selected_names:
@@ -299,8 +373,8 @@ def main() -> int:
             profile = replace(profile, gc_mu_ms=args.gc_mu_ms_override)
         if args.gc_sigma_override is not None:
             profile = replace(profile, gc_sigma=args.gc_sigma_override)
-        for gc_enabled in (False, True):
-            for layerwise in (False, True):
+        for gc_enabled in gc_modes:
+            for layerwise in layerwise_modes:
                 for seed in seeds:
                     cmd = build_command(
                         profile=profile,
@@ -327,6 +401,31 @@ def main() -> int:
 
     manifest = {
         "status": "mechanism-only-uncalibrated",
+        "provenance": provenance(),
+        "inputs": {
+            "trace": {
+                "path": str(trace),
+                "sha256": file_sha256(trace),
+            },
+            "topology": {
+                "path": str(topology_path),
+                "sha256": file_sha256(topology_path),
+            },
+            "model_config": {
+                "path": str(model_config_path),
+                "sha256": file_sha256(model_config_path),
+            },
+        },
+        "parameters": {
+            "seeds": seeds,
+            "num_blocks": args.num_blocks,
+            "dummy_execution_ms": args.dummy_execution_ms,
+            "gc_modes": [int(value) for value in gc_modes],
+            "layerwise_modes": [int(value) for value in layerwise_modes],
+            "selected_scenarios": sorted(selected_names),
+            "gc_mu_ms_override": args.gc_mu_ms_override,
+            "gc_sigma_override": args.gc_sigma_override,
+        },
         "gc_trigger_scale": args.gc_trigger_scale,
         "parallelism": {
             "pp": 1,
@@ -372,9 +471,12 @@ def main() -> int:
         "runs": entries,
     }
     manifest_path = output_root / "command_manifest.json"
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    def write_manifest() -> None:
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+    write_manifest()
     print(f"Wrote {len(entries)} runs to {manifest_path}")
 
     if not args.execute:
@@ -393,12 +495,37 @@ def main() -> int:
             f"gc={entry['gc_enabled']} lw={entry['layerwise']} seed={entry['seed']}",
             flush=True,
         )
-        subprocess.run(
+        completed = subprocess.run(
             entry["command"],
             cwd=REPO_ROOT,
             env=env,
-            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
         )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"run failed (rc={completed.returncode}):\n"
+                f"{completed.stderr[-4000:]}"
+            )
+    artifact_paths = sorted(
+        path
+        for pattern in ("request_metrics.csv", "system_metrics.json")
+        for path in output_root.rglob(pattern)
+    )
+    manifest["execution"] = {
+        "executed": True,
+        "completed_at_utc": datetime.now(timezone.utc).isoformat(),
+        "completed_runs": len(entries),
+        "artifacts": [
+            {
+                "path": str(path.relative_to(output_root)),
+                "sha256": file_sha256(path),
+            }
+            for path in artifact_paths
+        ],
+    }
+    write_manifest()
     return 0
 
 
