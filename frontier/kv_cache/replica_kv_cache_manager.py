@@ -16,7 +16,7 @@ class ReplicaKVCacheManager(KVCacheManager):
 
     - **below-hit admission** (§4 / 修订点1): a request whose prefix hashes are
       not in HBM but are present on SSD is admitted with those hashes counted
-      as "computed" (carried blocks), so the downstream admission path keeps
+      as computed and backed by newly allocated HBM carry blocks, so the path keeps
       ``num_new_tokens > 0`` and never trips the ``num_tokens must be > 0``
       guard in :meth:`KVCacheManager._get_num_new_blocks_required`.
     - **incremental store** (§3 / 修订点3): the newly completed prefill chunk is
@@ -156,22 +156,49 @@ class ReplicaKVCacheManager(KVCacheManager):
         request: Request,
         num_tokens: int,
         new_computed_blocks: Optional[list[KVCacheBlock]] = None,
+        below_hit_hashes: Optional[list[int]] = None,
     ) -> bool:
-        # Token-skip model: all below-hit tokens are counted in num_computed_tokens
-        # and require NO additional HBM block allocation. Delegate to the base.
-        return super().can_allocate_slots(request, num_tokens, new_computed_blocks)
+        computed_blocks = list(new_computed_blocks or [])
+        num_below_hit_blocks = len(below_hit_hashes or [])
+        num_computed_tokens = int(request.num_processed_tokens) + (
+            len(computed_blocks) + num_below_hit_blocks
+        ) * self.block_size
+        num_required_blocks = (
+            num_computed_tokens + int(num_tokens) + self.block_size - 1
+        ) // self.block_size
+        current_blocks = self.req_to_blocks[request.id]
+        num_new_blocks = (
+            num_required_blocks
+            - len(current_blocks)
+            - len(computed_blocks)
+            - num_below_hit_blocks
+        )
+        evictable_computed_blocks = sum(
+            1 for block in computed_blocks if block.ref_cnt == 0
+        )
+        required_free_blocks = max(0, num_new_blocks) + num_below_hit_blocks
+        return required_free_blocks <= (
+            self.block_pool.get_num_free_blocks() - evictable_computed_blocks
+        )
 
     def allocate_slots(
         self,
         request: Request,
         num_tokens: int,
         new_computed_blocks: Optional[list[KVCacheBlock]] = None,
+        below_hit_hashes: Optional[list[int]] = None,
     ) -> Optional[list[KVCacheBlock]]:
         if not self._is_ssd_enabled():
             return super().allocate_slots(request, num_tokens, new_computed_blocks)
 
         computed_blocks = list(new_computed_blocks or [])
-        if not self.can_allocate_slots(request, num_tokens, computed_blocks):
+        below_hashes = list(below_hit_hashes or [])
+        if not self.can_allocate_slots(
+            request,
+            num_tokens,
+            computed_blocks,
+            below_hit_hashes=below_hashes,
+        ):
             return None
 
         if self.enable_caching:
@@ -181,12 +208,20 @@ class ReplicaKVCacheManager(KVCacheManager):
                 "Computed prefix blocks are not allowed when prefix caching is disabled."
             )
 
-        num_new_blocks = self._get_num_new_blocks_required(
-            request, num_tokens, computed_blocks,
-        )
         request_blocks = self.req_to_blocks[request.id]
+        carry_blocks: list[KVCacheBlock] = []
+        if below_hashes:
+            carry_blocks = self.block_pool.get_new_blocks(len(below_hashes))
+            request_blocks.extend(carry_blocks)
         request_blocks.extend(computed_blocks)
 
+        num_computed_tokens = int(request.num_processed_tokens) + (
+            len(computed_blocks) + len(carry_blocks)
+        ) * self.block_size
+        num_required_blocks = (
+            num_computed_tokens + int(num_tokens) + self.block_size - 1
+        ) // self.block_size
+        num_new_blocks = num_required_blocks - len(request_blocks)
         new_blocks: list[KVCacheBlock] = []
         if num_new_blocks > 0:
             num_new_blocks = min(
@@ -199,12 +234,9 @@ class ReplicaKVCacheManager(KVCacheManager):
 
         # --- cache_full_blocks: stamp hashes onto HBM blocks ---
         if self.enable_caching:
-            num_computed_tokens = int(request.num_processed_tokens) + len(
-                computed_blocks
-            ) * self.block_size
             num_full_blocks = (num_computed_tokens + num_tokens) // self.block_size
             num_cached_blocks = self.num_cached_blocks.get(
-                request.id, len(computed_blocks)
+                request.id, 0
             )
             self.block_pool.cache_full_blocks(
                 blocks=request_blocks,
@@ -219,7 +251,7 @@ class ReplicaKVCacheManager(KVCacheManager):
             # (GlobalBatchEndEvent), so the physical SSD write and its
             # transport latency both model at a batch boundary (design F1.1).
 
-        return new_blocks
+        return carry_blocks + new_blocks
 
     # ------------------------------------------------------------------
     # Phase 2 transport-latency planning (design J2)
@@ -234,7 +266,7 @@ class ReplicaKVCacheManager(KVCacheManager):
         per_layer_compute_sec: float = 0.0,
         dp_id: Optional[int] = None,
     ) -> "tuple[float, int, list[int]]":
-        """Plan the SSD->GPU load for a below-hit admission (token-skip model).
+        """Plan the SSD->GPU load for a below-hit admission.
 
         Args:
             request: The request being admitted.
@@ -381,24 +413,27 @@ class ReplicaKVCacheManager(KVCacheManager):
         is_decode_batch: bool = False,
         now: float = 0.0,
         dp_id: Optional[int] = None,
-    ) -> "tuple[float, float, int, list[Request], list]":
+    ) -> "tuple[float, float, int, int, list[Request], list]":
         """Plan the GPU->SSD store with explicit two-stage latencies (Phase 6).
 
-        Performs the same physical write and GC accounting as
-        :meth:`plan_store_for_batch`, but returns the stage-1
+        Performs the same physical membership update as
+        :meth:`plan_store_for_batch`, but defers GC accounting until the
+        stage-2 End event and returns the stage-1
         (GPU->DRAM, host-link) and stage-2 (DRAM->SSD, or GDS direct)
         latencies separately so the caller can emit a two-stage event chain
         that unblocks the next batch after stage 1 while stage 2 completes
         asynchronously.
 
         Returns ``(stage1_latency_sec, stage2_latency_sec, total_bytes,
-        touched_requests, gc_events)`` where ``stage1_latency_sec +
-        stage2_latency_sec`` equals the total ``store_latency()``.
+        gc_write_bytes, touched_requests, gc_events)`` where
+        ``stage1_latency_sec + stage2_latency_sec`` equals the total
+        ``store_latency()``. GC accounting is deferred to the stage-2 End
+        event, so the compatibility ``gc_events`` slot is empty here.
         """
         if self._ssd_tier is None:
-            return 0.0, 0.0, 0, [], []
+            return 0.0, 0.0, 0, 0, [], []
         if is_decode_batch and self._offload_prompt_only:
-            return 0.0, 0.0, 0, [], []
+            return 0.0, 0.0, 0, 0, [], []
         touched: list[Request] = []
         total_bytes = 0
         write_bytes_for_gc = 0
@@ -410,16 +445,9 @@ class ReplicaKVCacheManager(KVCacheManager):
                 total_bytes += newly_bytes
                 touched.append(request)
             write_bytes_for_gc += gc_write_bytes
-        # Phase 3: accrue completed-write bytes and fire GC if the threshold is
-        # crossed (B2 / P3.1). record_write is a no-op when enable_gc=False.
-        gc_events: list = []
-        if write_bytes_for_gc > 0:
-            gc_events = self._ssd_tier.record_write(
-                now, write_bytes_for_gc, dp_id=dp_id
-            )
         stage1 = self._tier_latency.store_stage1_latency(total_bytes)
         stage2 = self._tier_latency.store_stage2_latency(total_bytes)
-        return stage1, stage2, total_bytes, touched, gc_events
+        return stage1, stage2, total_bytes, write_bytes_for_gc, touched, []
 
     # ------------------------------------------------------------------
     # Incremental SSD store (修订点3) — now batch-boundary driven

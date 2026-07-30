@@ -248,8 +248,9 @@ class GlobalBatchEndEvent(BaseEvent):
 
         # --- Phase 2 multi-tier KV transport: batch->next batch store (F1.1) ---
         # MONOLITHIC only (J2 first version). The incremental SSD write happens
-        # NOW (physically) inside plan_store_for_batch; the transport LATENCY is
-        # modeled as the Start->End interval. When store_latency > 0, emit a
+        # NOW (membership) inside plan_store_staged; GC write accounting occurs
+        # only at the stage-2 End. Transport latency is modeled as the
+        # Start->End interval. When store_latency > 0, emit a
         # KVTierStoreStartEvent INSTEAD of the usual ReplicaScheduleEvent: its
         # End handler will emit the deferred ReplicaScheduleEvent at +latency,
         # effectively blocking batch->next. When latency == 0 (cap=0, bandwidth=0,
@@ -267,13 +268,18 @@ class GlobalBatchEndEvent(BaseEvent):
                 is_decode_batch = int(self._batch.num_prefill_tokens) == 0
                 # Phase 6: use plan_store_staged() for two-stage latencies
                 # (GPU->DRAM host-link + DRAM->SSD async write).
-                stage1_lat, stage2_lat, _store_bytes, touched, gc_events = (
-                    kv_cache_manager.plan_store_staged(
-                        batch_requests,
-                        is_decode_batch=is_decode_batch,
-                        now=self.time,
-                        dp_id=self._dp_id,
-                    )
+                (
+                    stage1_lat,
+                    stage2_lat,
+                    _store_bytes,
+                    _gc_write_bytes,
+                    touched,
+                    gc_events,
+                ) = kv_cache_manager.plan_store_staged(
+                    batch_requests,
+                    is_decode_batch=is_decode_batch,
+                    now=self.time,
+                    dp_id=self._dp_id,
                 )
                 store_latency = stage1_lat + stage2_lat
                 if store_latency > 0.0 and touched:
@@ -309,6 +315,7 @@ class GlobalBatchEndEvent(BaseEvent):
                                 deferred=True,
                                 stage1_latency_sec=stage1_lat,
                                 stage2_latency_sec=stage2_lat,
+                                gc_write_bytes=_gc_write_bytes,
                             ),
                         ]
                     else:
@@ -328,18 +335,13 @@ class GlobalBatchEndEvent(BaseEvent):
                                 deferred=False,
                                 stage1_latency_sec=stage1_lat,
                                 stage2_latency_sec=stage2_lat,
+                                gc_write_bytes=_gc_write_bytes,
                             )
                         ]
-                    # Phase 3: GCStart/GCEnd pairs (if any fired from this
-                    # batch's write) ride alongside the store Start into the
-                    # DES heap. GCStart@now / GCEnd@now+stall were built
-                    # synchronously in SSDTier.maybe_fire_gc (deterministic
-                    # ordering), so appending here is bit-stable. When the stage-2
-                    # IO is queued behind an already-in-flight GC (its
-                    # handle_event returns [] from plan_io), the GCStart/GCEnd
-                    # pair already on the heap (from the prior write) will release
-                    # it via release_io_queue, so no separate schedule-next is
-                    # needed. Stage 1 (host-link) is never queued.
+                    # Compatibility GC events are normally empty for staged
+                    # writes: their accounting and any new GC pair occur at the
+                    # stage-2 End. A stage-2 IO queued behind an older GC is
+                    # released by that GC's End event. Stage 1 is never queued.
                     return next_events + gc_events + thinking_requeue_events
                 elif gc_events:
                     # store_latency == 0 (no transport to block) BUT a GC fired
@@ -353,6 +355,23 @@ class GlobalBatchEndEvent(BaseEvent):
                         ReplicaScheduleEvent(self.time, self._replica_id, self._cluster_type, self._dp_id)
                     ]
                     return gc_events + next_events + thinking_requeue_events
+                elif _gc_write_bytes > 0:
+                    completion_gc_events = kv_cache_manager.ssd_tier.record_write(
+                        self.time, _gc_write_bytes, dp_id=self._dp_id
+                    )
+                    next_events = [
+                        ReplicaScheduleEvent(
+                            self.time,
+                            self._replica_id,
+                            self._cluster_type,
+                            self._dp_id,
+                        )
+                    ]
+                    return (
+                        completion_gc_events
+                        + next_events
+                        + thinking_requeue_events
+                    )
 
         # Token-skip KV load gate: if any request in this batch has a background
         # SSD->GPU load still in flight (_tier_load_ready_at > self.time),

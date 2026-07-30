@@ -1415,9 +1415,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
 
     def _prepare_prefix_cache_admission(
         self, request: Request
-    ) -> Tuple[List[object], int, int]:
+    ) -> Tuple[List[object], List[int], int, int]:
         if not self._is_prefix_caching_enabled():
-            return [], 0, self._get_request_next_num_tokens(request)
+            return [], [], 0, self._get_request_next_num_tokens(request)
         if request.block_hash_ids is None:
             raise ValueError(
                 "block_hash_ids are required when enable_prefix_caching=True"
@@ -1452,7 +1452,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             else:
                 below_hit_blocks = list(below_hit_blocks[:-1])
                 self._kv_cache_manager.prefix_cache_stats.below_hits -= 1
-        return computed_blocks, int(num_computed_tokens), int(num_new_tokens)
+        return (
+            computed_blocks,
+            list(below_hit_blocks),
+            int(num_computed_tokens),
+            int(num_new_tokens),
+        )
 
     def _build_decode_cuda_graph_metadata(
         self, batch: Batch
@@ -2616,6 +2621,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         request: Request,
         num_new_tokens: int = 1,
         new_computed_blocks=None,
+        below_hit_hashes=None,
     ) -> bool:
         """
         Check if memory can be allocated for a request.
@@ -2636,6 +2642,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 request,
                 num_new_tokens,
                 new_computed_blocks=new_computed_blocks,
+                below_hit_hashes=below_hit_hashes,
             )
 
         reserved_tokens = self._get_num_tokens_for_kv_reservation(
@@ -2677,6 +2684,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         request: Request,
         num_new_tokens: int = 1,
         new_computed_blocks=None,
+        below_hit_hashes=None,
     ) -> None:
         """
         Allocate memory blocks for a request.
@@ -2697,6 +2705,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 request,
                 num_new_tokens,
                 new_computed_blocks=new_computed_blocks,
+                below_hit_hashes=below_hit_hashes,
             )
             if allocated_blocks is None:
                 raise ValueError(
@@ -3327,12 +3336,14 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 and not is_final_prefill_request
             )
             computed_blocks = None
+            below_hit_hashes: list[int] = []
             prefix_cached_tokens = 0
 
             # Calculate number of new tokens to process
             if self._is_prefix_caching_enabled() and not request.is_prefill_complete:
                 (
                     computed_blocks,
+                    below_hit_hashes,
                     prefix_cached_tokens,
                     num_new_tokens,
                 ) = self._prepare_prefix_cache_admission(request)
@@ -3404,6 +3415,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 request,
                 num_new_tokens,
                 new_computed_blocks=computed_blocks,
+                below_hit_hashes=below_hit_hashes,
             ):
                 # Flow validation: log memory pressure for waiting queue admission
                 available_blocks = int(self._config.num_blocks - self._num_allocated_blocks)
@@ -3418,11 +3430,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 # Cannot allocate - stop scheduling new requests
                 break
 
-            # --- Token-skip KV load: below-hit probe + background load ---
+            # --- Below-hit KV load: reserve HBM carry blocks + background load ---
             # A below-hit request (prefix on SSD, not HBM) has its below-hit
             # tokens counted in num_computed_tokens by _prepare_prefix_cache_admission.
             # Compute load_latency for the SSD->GPU transfer; after the request is
-            # admitted to running, emit a background KVTierLoadStartEvent. The
+            # admitted to running with real HBM capacity, emit a background
+            # KVTierLoadStartEvent. The
             # GlobalBatchEndEvent gate defers the next ReplicaScheduleEvent until
             # the load completes.
             # Gate MONOLITHIC only.
@@ -3435,11 +3448,6 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 self._cluster_type == ClusterType.MONOLITHIC
                 and self._kv_cache_manager is not None
             ):
-                below_hit_hashes, _below_tokens = (
-                    self._kv_cache_manager.get_below_hit_blocks(
-                        request, dp_id=self._dp_id
-                    )
-                )
                 if below_hit_hashes:
                     (
                         load_latency,
@@ -3478,6 +3486,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 request,
                 num_new_tokens,
                 new_computed_blocks=computed_blocks,
+                below_hit_hashes=below_hit_hashes,
             )
             if prefix_cached_tokens > 0 and not request.scheduled:
                 request.on_cache_hit(prefix_cached_tokens)
@@ -3489,7 +3498,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             # Clear preempted flag if set
             request._preempted = False
 
-            # Emit background KVTierLoadStartEvent AFTER admission (token-skip).
+            # Emit background KVTierLoadStartEvent AFTER carry-block admission.
             # The request is already in _running_requests when the load flies.
             if load_latency > 0.0:
                 from frontier.events.kv_tier_transfer_events import (
