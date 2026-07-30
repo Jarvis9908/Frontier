@@ -259,13 +259,12 @@ class GlobalBatchEndEvent(BaseEvent):
                 replica_scheduler, "_kv_cache_manager", None
             )
             if kv_cache_manager is not None and kv_cache_manager.ssd_tier is not None:
-                # A decode batch is one where every request has finished prefill;
-                # offload_prompt_only=True skips decode-step stores (design L1).
+                # Use the batch's scheduling-time token mix. Request state has
+                # already been advanced by Batch.on_batch_end above, so probing
+                # request.is_prefill_complete here misclassifies the just-
+                # completed prefill batch as decode and suppresses its SSD store.
                 batch_requests = list(self._batch.requests)
-                is_decode_batch = bool(batch_requests) and all(
-                    getattr(r, "is_prefill_complete", False)
-                    for r in batch_requests
-                )
+                is_decode_batch = int(self._batch.num_prefill_tokens) == 0
                 # Phase 6: use plan_store_staged() for two-stage latencies
                 # (GPU->DRAM host-link + DRAM->SSD async write).
                 stage1_lat, stage2_lat, _store_bytes, touched, gc_events = (
@@ -273,6 +272,7 @@ class GlobalBatchEndEvent(BaseEvent):
                         batch_requests,
                         is_decode_batch=is_decode_batch,
                         now=self.time,
+                        dp_id=self._dp_id,
                     )
                 )
                 store_latency = stage1_lat + stage2_lat

@@ -64,6 +64,9 @@ class KVTierLoadStartEvent(BaseEvent):
         ssd_tier=None,
         background: bool = False,
         load_size_bytes: int = 0,
+        raw_load_latency_sec: float = 0.0,
+        layerwise_hidden_sec: float = 0.0,
+        gds_enabled: bool = False,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_LOAD_START)
         self._request = request
@@ -75,6 +78,16 @@ class KVTierLoadStartEvent(BaseEvent):
         self._ssd_tier = ssd_tier
         self._background = bool(background)
         self._load_size_bytes = int(load_size_bytes)
+        self._raw_load_latency_sec = float(
+            raw_load_latency_sec or load_latency_sec
+        )
+        self._layerwise_hidden_sec = float(layerwise_hidden_sec)
+        self._gds_enabled = bool(gds_enabled)
+        self._batch_release_barrier = None
+
+    def attach_batch_release_barrier(self, barrier: dict) -> None:
+        """Release the deferred compute batch after every batch load finishes."""
+        self._batch_release_barrier = barrier
 
     def handle_event(
         self,
@@ -85,6 +98,8 @@ class KVTierLoadStartEvent(BaseEvent):
 
         # Record the request-level load window start (metrics field seeding).
         self._request.on_kv_tier_load_start(self.time)
+
+        blocked_by_gc = {"value": False}
 
         def _build_end(end_time: float) -> "KVTierLoadEndEvent":
             return KVTierLoadEndEvent(
@@ -98,14 +113,21 @@ class KVTierLoadStartEvent(BaseEvent):
                 start_time=self.time,
                 background=self._background,
                 load_size_bytes=self._load_size_bytes,
+                raw_load_latency_sec=self._raw_load_latency_sec,
+                layerwise_hidden_sec=self._layerwise_hidden_sec,
+                blocked_by_gc=blocked_by_gc["value"],
+                gds_enabled=self._gds_enabled,
+                batch_release_barrier=self._batch_release_barrier,
             )
 
         # Phase 3 GC: ask the SSD whether this IO queues behind a GC pass.
         if self._ssd_tier is not None and self._ssd_tier.enable_gc:
             enqueued, end_time, _gc_events = self._ssd_tier.plan_io(
                 self.time, self._load_latency_sec, _build_end,
+                dp_id=self._dp_id,
             )
             if enqueued:
+                blocked_by_gc["value"] = True
                 # Queued: the End will be emitted by GCEnd.release_io_queue.
                 return []
             assert end_time is not None
@@ -162,6 +184,11 @@ class KVTierLoadEndEvent(BaseEvent):
         start_time: float = 0.0,
         background: bool = False,
         load_size_bytes: int = 0,
+        raw_load_latency_sec: float = 0.0,
+        layerwise_hidden_sec: float = 0.0,
+        blocked_by_gc: bool = False,
+        gds_enabled: bool = False,
+        batch_release_barrier: Optional[dict] = None,
     ) -> None:
         super().__init__(time, EventType.KV_TIER_LOAD_END)
         self._request = request
@@ -173,6 +200,13 @@ class KVTierLoadEndEvent(BaseEvent):
         self._start_time = float(start_time)
         self._background = bool(background)
         self._load_size_bytes = int(load_size_bytes)
+        self._raw_load_latency_sec = float(
+            raw_load_latency_sec or load_latency_sec
+        )
+        self._layerwise_hidden_sec = float(layerwise_hidden_sec)
+        self._blocked_by_gc = bool(blocked_by_gc)
+        self._gds_enabled = bool(gds_enabled)
+        self._batch_release_barrier = batch_release_barrier
 
     def handle_event(
         self,
@@ -182,10 +216,19 @@ class KVTierLoadEndEvent(BaseEvent):
         # Accrue the load window on the request (feeds TTFT_KV_TIER_LOAD). Use
         # the wall-clock interval so GC queueing wait is folded in (note #3).
         duration = max(0.0, self.time - self._start_time)
-        self._request.on_kv_tier_load_complete(self.time, duration)
+        extra_wait = max(0.0, duration - self._load_latency_sec)
+        gc_blocked = extra_wait if self._blocked_by_gc else 0.0
+        self._request.on_kv_tier_load_complete(
+            self.time,
+            duration,
+            raw_load_time=self._raw_load_latency_sec,
+            layerwise_hidden_time=self._layerwise_hidden_sec,
+            queue_wait_time=extra_wait,
+            gc_blocked_time=gc_blocked,
+        )
 
         # Emit KV load trace event.
-        gc_queue_wait_ms = max(0.0, (duration - self._load_latency_sec) * 1000.0)
+        gc_queue_wait_ms = gc_blocked * 1000.0
         bw_latency_ms = self._load_latency_sec * 1000.0
         metrics_store.emit_kv_load_trace(
             ts_start=self._start_time,
@@ -199,7 +242,7 @@ class KVTierLoadEndEvent(BaseEvent):
             replica_id=self._replica_id,
             dp_id=self._dp_id,
             cluster_type=self._cluster_type,
-            gds_enabled=False,
+            gds_enabled=self._gds_enabled,
         )
 
         # Token-skip model: the request was already admitted to running; the
@@ -215,9 +258,30 @@ class KVTierLoadEndEvent(BaseEvent):
         )
         kv_cache_manager = getattr(replica_scheduler, "_kv_cache_manager", None)
         if kv_cache_manager is not None:
-            kv_cache_manager.on_load_complete(self._request, self._load_hashes)
+            kv_cache_manager.on_load_complete(
+                self._request, self._load_hashes, dp_id=self._dp_id
+            )
 
-        return []  # GlobalBatchEndEvent gate handles schedule deferral
+        # The effective load latency already accounts for analytical layer-wise
+        # compute overlap.  Do not run the whole batch concurrently a second
+        # time: ReplicaScheduleEvent defers BatchStageArrivalEvent behind this
+        # barrier, and the final load completion releases it.
+        if self._batch_release_barrier is not None:
+            self._batch_release_barrier["remaining"] -= 1
+            if self._batch_release_barrier["remaining"] == 0:
+                batch_event = self._batch_release_barrier["event"]
+                # The event was constructed at schedule time but deliberately
+                # withheld from the DES heap.  Stamp its actual release time;
+                # otherwise reinserting it here would create a past-dated event
+                # and erase the load delay from TTFT.
+                batch_event._time = self.time
+                batch_event._priority_number = (
+                    batch_event._time,
+                    batch_event._id,
+                    batch_event.event_type,
+                )
+                return [batch_event]
+        return []
 
     def get_target_cluster(self) -> ClusterType:
         return self._cluster_type
@@ -430,6 +494,7 @@ class KVTierStoreStage1EndEvent(BaseEvent):
         if self._ssd_tier is not None and self._ssd_tier.enable_gc:
             enqueued, end_time, _gc = self._ssd_tier.plan_io(
                 self.time, self._stage2_latency_sec, _build_stage2_end,
+                dp_id=self._dp_id,
             )
             if enqueued:
                 # Stage 2 queued behind GC; GCEnd.release_io_queue emits End.

@@ -70,11 +70,15 @@ class SSDTier:
         *,
         enable_gc: bool = False,
         gc_op_factor: float = 1.0,
+        gc_trigger_write_bytes: int = 0,
         gc_lognormal_mu: float = math.log(5.0),
         gc_lognormal_sigma: float = 1.0,
         gc_random_seed: Optional[int] = None,
         gc_service_policy_type: str = "full_block",
         gc_degraded_bandwidth_ratio: float = 0.0,
+        serialize_io: bool = False,
+        drive_id: int = 0,
+        gc_initial_phase: float = 0.0,
     ) -> None:
         if capacity_blocks <= 0:
             raise ValueError(
@@ -86,6 +90,9 @@ class SSDTier:
             )
         self._capacity_blocks = int(capacity_blocks)
         self._bytes_per_block = int(bytes_per_block)
+        self._serialize_io = bool(serialize_io)
+        self._io_free_at = float("-inf")
+        self._drive_id = int(drive_id)
         # OrderedDict preserves insertion / access order; front = LRU.
         # The value is unused; only ordering and membership matter.
         self._store: "OrderedDict[Hashable, None]" = OrderedDict()
@@ -93,6 +100,12 @@ class SSDTier:
         # --- Phase 3 GC state machine (K1 / B1 / B2 / B4 / B5 / B6 / B7) ---
         self._enable_gc: bool = bool(enable_gc)
         self._gc_op_factor: float = float(gc_op_factor)
+        self._gc_trigger_write_bytes: int = int(gc_trigger_write_bytes)
+        if self._gc_trigger_write_bytes < 0:
+            raise ValueError(
+                "gc_trigger_write_bytes must be >= 0, got "
+                f"{gc_trigger_write_bytes}"
+            )
         self._gc_lognormal_mu: float = float(gc_lognormal_mu)
         self._gc_lognormal_sigma: float = float(gc_lognormal_sigma)
         # gc_random_seed=None -> fixed default 42 so runs are reproducible even
@@ -138,6 +151,14 @@ class SSDTier:
 
         self._np = np
         self._rng = np.random.default_rng(self._gc_seed)
+        if not 0.0 <= float(gc_initial_phase) < 1.0:
+            raise ValueError("gc_initial_phase must be in [0, 1)")
+        # Stagger otherwise-identical drives so periodic write-driven GC does
+        # not unrealistically start on every SSD in the same DES instant.
+        if self._enable_gc:
+            self._gc_write_counter = int(
+                self.gc_threshold_bytes * float(gc_initial_phase)
+            )
 
     # ------------------------------------------------------------------
     # Basic properties
@@ -163,26 +184,35 @@ class SSDTier:
         return self._enable_gc
 
     @property
+    def drive_id(self) -> int:
+        return self._drive_id
+
+    @property
     def gc_write_counter(self) -> int:
         """Cumulative bytes-written counter (B2); never reset. Test/diagnostic."""
         return self._gc_write_counter
 
     @property
     def gc_threshold_bytes(self) -> int:
-        """Write threshold = capacity_bytes * gc_op_factor (B3)."""
+        """Configured host-write interval between GC passes."""
+        if self._gc_trigger_write_bytes > 0:
+            return self._gc_trigger_write_bytes
         return int(self.capacity_bytes * self._gc_op_factor)
 
-    def contains(self, block_hash: Hashable) -> bool:
+    def contains(
+        self, block_hash: Hashable, dp_id: Optional[int] = None
+    ) -> bool:
         """Membership check **without** touching LRU order (read-only probe).
 
         Below-hit admission probes with :meth:`contains` so a failed admission
         (request not yet allocated) does not silently promote the probed hash
         to most-recently-used.
         """
+        del dp_id
         return block_hash in self._store
 
     def store_blocks(
-        self, block_hashes: Iterable[Hashable]
+        self, block_hashes: Iterable[Hashable], dp_id: Optional[int] = None
     ) -> Tuple[List[Hashable], List[Hashable]]:
         """Insert hashes, evicting LRU entries as needed.
 
@@ -210,7 +240,9 @@ class SSDTier:
             newly_inserted.append(h)
         return newly_inserted, evicted
 
-    def load_blocks(self, block_hashes: Iterable[Hashable]) -> List[Hashable]:
+    def load_blocks(
+        self, block_hashes: Iterable[Hashable], dp_id: Optional[int] = None
+    ) -> List[Hashable]:
         """Lookup hashes, **refreshing** LRU order for hits.
 
         ``load`` models a real SSD read: a successful lookup promotes the entry
@@ -279,6 +311,7 @@ class SSDTier:
         emit_at: float,
         bw_latency: float,
         build_end_event: "SSDTier.EndEventFactory",
+        dp_id: Optional[int] = None,
     ) -> Tuple[bool, Optional[float], List[object]]:
         """Plan a transport IO's End event time against the GC state (B5 / B6).
 
@@ -304,7 +337,12 @@ class SSDTier:
             # Idle (or GC disabled): direct phase-2 end time. _gc_free_at is
             # -inf unless a prior GC freed the SSD in the same instant, in which
             # case the release path already drained the queue.
-            end_time = float(emit_at) + float(bw_latency)
+            start_time = float(emit_at)
+            if self._serialize_io:
+                start_time = max(start_time, self._io_free_at)
+            end_time = start_time + float(bw_latency)
+            if self._serialize_io:
+                self._io_free_at = end_time
             return False, end_time, []
         # Busy: delegate to the service policy (B6). full_block policy enqueues
         # (on_io_arrive_during_gc -> True); degraded_bandwidth (phase 5) stub
@@ -328,7 +366,7 @@ class SSDTier:
         return False, end_time, []
 
     def record_write(
-        self, now: float, write_bytes: int
+        self, now: float, write_bytes: int, dp_id: Optional[int] = None
     ) -> List[object]:
         """Accrue completed-write bytes and fire GC if the threshold is crossed.
 
@@ -353,6 +391,14 @@ class SSDTier:
             return []
         if write_bytes > 0:
             self._gc_write_counter += int(write_bytes)
+        # ``_gc_write_counter`` is cumulative for diagnostics, while threshold
+        # crossing is measured from the previous fire. Without this gate, every
+        # write after the first GC would fire another pass because the raw
+        # cumulative counter remains permanently above the threshold.
+        if (
+            self._gc_write_counter - self._gc_counter_at_last_fire
+        ) < self.gc_threshold_bytes:
+            return []
         # P3.1 fire condition: threshold crossed AND idle. A write that crosses
         # while busy is left for the GCEnd consecutive-fire probe.
         return self.maybe_fire_gc(now)
@@ -473,9 +519,156 @@ class SSDTier:
             return []
         released: List[object] = []
         floor = float(gc_end_time)
+        if self._serialize_io:
+            floor = max(floor, self._io_free_at)
         while self._io_queue:
             emit_at, bw_latency, build_end_event = self._io_queue.popleft()
             eff_bw = self._gc_policy.io_effective_latency(bw_latency)
             end_time = max(float(emit_at), floor) + eff_bw
-            released.append(build_end_event(end_time))
+            event = build_end_event(end_time)
+            if event is not None:
+                released.append(event)
+            if self._serialize_io:
+                floor = end_time
+                self._io_free_at = end_time
         return released
+
+
+class StripedSSDTier:
+    """A logical KV tier striped across independent physical SSDs.
+
+    Each logical hash has one shard on every accelerator. ``shards_per_drive``
+    accelerator shards share a physical SSD, so one logical store contributes
+    ``logical_bytes * shards_per_drive`` host-write bytes to every drive. I/O
+    completes only after all drives finish; GC and media queues are independent
+    per drive.
+    """
+
+    def __init__(
+        self,
+        *,
+        num_drives: int,
+        shards_per_drive: int,
+        drives_per_group: Optional[int] = None,
+        capacity_blocks: int,
+        bytes_per_block: int,
+        gc_random_seed: Optional[int] = None,
+        **drive_kwargs,
+    ) -> None:
+        if num_drives < 1 or shards_per_drive < 1:
+            raise ValueError("num_drives and shards_per_drive must be >= 1")
+        self._shards_per_drive = int(shards_per_drive)
+        self._drives_per_group = int(drives_per_group or num_drives)
+        if int(num_drives) % self._drives_per_group != 0:
+            raise ValueError("num_drives must be divisible by drives_per_group")
+        seed = 42 if gc_random_seed is None else int(gc_random_seed)
+        self._drives = [
+            SSDTier(
+                capacity_blocks,
+                bytes_per_block * self._shards_per_drive,
+                gc_random_seed=seed + drive_id,
+                drive_id=drive_id,
+                gc_initial_phase=(drive_id * 0.6180339887498949) % 1.0,
+                **drive_kwargs,
+            )
+            for drive_id in range(int(num_drives))
+        ]
+
+    @property
+    def drives(self) -> tuple[SSDTier, ...]:
+        return tuple(self._drives)
+
+    @property
+    def capacity_blocks(self) -> int:
+        return min(d.capacity_blocks for d in self._drives)
+
+    @property
+    def bytes_per_block(self) -> int:
+        return self._drives[0].bytes_per_block // self._shards_per_drive
+
+    @property
+    def capacity_bytes(self) -> int:
+        return sum(d.capacity_bytes for d in self._drives)
+
+    @property
+    def num_stored_blocks(self) -> int:
+        return min(d.num_stored_blocks for d in self._drives)
+
+    @property
+    def enable_gc(self) -> bool:
+        return any(d.enable_gc for d in self._drives)
+
+    @property
+    def io_queue_depth(self) -> int:
+        return sum(d.io_queue_depth for d in self._drives)
+
+    @property
+    def gc_write_counter(self) -> int:
+        return sum(d.gc_write_counter for d in self._drives)
+
+    @property
+    def gc_threshold_bytes(self) -> int:
+        return self._drives[0].gc_threshold_bytes
+
+    def _select_drives(self, dp_id: Optional[int]) -> list[SSDTier]:
+        if dp_id is None:
+            return self._drives
+        num_groups = len(self._drives) // self._drives_per_group
+        group = int(dp_id) % num_groups
+        start = group * self._drives_per_group
+        return self._drives[start : start + self._drives_per_group]
+
+    def contains(self, block_hash: Hashable, dp_id: Optional[int] = None) -> bool:
+        return all(d.contains(block_hash) for d in self._select_drives(dp_id))
+
+    def store_blocks(self, block_hashes, dp_id: Optional[int] = None):
+        hashes = list(block_hashes)
+        results = [d.store_blocks(hashes) for d in self._select_drives(dp_id)]
+        return results[0]
+
+    def load_blocks(self, block_hashes, dp_id: Optional[int] = None):
+        hashes = list(block_hashes)
+        results = [d.load_blocks(hashes) for d in self._select_drives(dp_id)]
+        return results[0]
+
+    def reset(self) -> None:
+        for drive in self._drives:
+            drive.reset()
+
+    def record_write(
+        self, now: float, write_bytes: int, dp_id: Optional[int] = None
+    ) -> List[object]:
+        events: List[object] = []
+        physical_bytes = int(write_bytes) * self._shards_per_drive
+        for drive in self._select_drives(dp_id):
+            events.extend(drive.record_write(now, physical_bytes))
+        return events
+
+    def plan_io(self, emit_at, bw_latency, build_end_event, dp_id=None):
+        """Fan out one logical transfer and emit one End event at the barrier."""
+        pending = {"count": 0, "max_end": float(emit_at)}
+
+        def partial_factory(end_time):
+            pending["count"] -= 1
+            pending["max_end"] = max(pending["max_end"], float(end_time))
+            if pending["count"] == 0:
+                return build_end_event(pending["max_end"])
+            return None
+
+        queued_drives = []
+        direct_ends = []
+        gc_events: List[object] = []
+        for drive in self._select_drives(dp_id):
+            enqueued, end_time, events = drive.plan_io(
+                emit_at, bw_latency, partial_factory
+            )
+            gc_events.extend(events)
+            if enqueued:
+                queued_drives.append(drive)
+            else:
+                direct_ends.append(float(end_time))
+        if not queued_drives:
+            return False, max(direct_ends), gc_events
+        pending["count"] = len(queued_drives)
+        pending["max_end"] = max(direct_ends, default=float(emit_at))
+        return True, None, gc_events

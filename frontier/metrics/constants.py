@@ -170,6 +170,12 @@ class RequestMetricsTimeDistributions(enum.Enum):
     # during a below-hit admit-defer (P2.2). Adds into the TTFT breakdown so
     # ttft_decode_first_token = ttft - prefill - kv_transfer - kv_tier_load.
     TTFT_KV_TIER_LOAD = "ttft_kv_tier_load"
+    TTFT_KV_TIER_LOAD_RAW = "ttft_kv_tier_load_raw"
+    TTFT_KV_TIER_LOAD_LAYERWISE_HIDDEN = (
+        "ttft_kv_tier_load_layerwise_hidden"
+    )
+    TTFT_KV_TIER_LOAD_QUEUE_WAIT = "ttft_kv_tier_load_queue_wait"
+    TTFT_KV_TIER_LOAD_GC_BLOCKED = "ttft_kv_tier_load_gc_blocked"
 
     # =========================================================================
     # TPOT (TIME PER OUTPUT TOKEN) METRICS

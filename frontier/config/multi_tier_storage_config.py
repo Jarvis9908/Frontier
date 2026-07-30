@@ -78,6 +78,14 @@ class MultiTierStorageConfig:
                           "aligns with vLLM offload. Larger chunk reduces bookkeeping but coarsens "
                           "lookup/GC write granularity."},
     )
+    kv_cache_dtype_size_bytes: int = field(
+        default=2,
+        metadata={
+            "help": "KV-cache element width used to size HBM/SSD logical blocks. "
+            "Use 2 for BF16/FP16 KV and 1 for FP8 KV. This is independent of "
+            "the model weight quantization format."
+        },
+    )
 
     # --- Per-tier capacity (C2) ---
     dram_capacity_gb: float = field(
@@ -147,6 +155,32 @@ class MultiTierStorageConfig:
         metadata={"help": "Write-threshold factor: threshold = ssd_capacity_gb * gc_op_factor (B3). "
                           "Mitigation knob (a) (P5.3): higher -> lower GC trigger frequency. Phase 0: "
                           "placeholder (controlled via phase3 switches)."},
+    )
+    ssd_num_devices: int = field(
+        default=1,
+        metadata={"help": "Number of independent physical SSDs represented by the logical tier."},
+    )
+    npu_shards_per_ssd: int = field(
+        default=1,
+        metadata={"help": "Number of accelerator KV shards sharing each physical SSD."},
+    )
+    ssd_devices_per_dp_group: int = field(
+        default=1,
+        metadata={"help": "Physical SSDs local to one data-parallel group/node."},
+    )
+    serialize_ssd_io: bool = field(
+        default=False,
+        metadata={"help": "Serialize transfers through each SSD's shared media bandwidth."},
+    )
+    gc_trigger_write_gb: float = field(
+        default=0.0,
+        metadata={
+            "help": "Optional absolute host-write interval between GC passes, in GB. "
+            "When >0 this overrides capacity*gc_op_factor. Use this for large "
+            "production SSDs where a short simulation cannot write a meaningful "
+            "fraction of physical capacity. Must be calibrated from device traces; "
+            "0 keeps the legacy capacity-relative threshold."
+        },
     )
     gc_lognormal_mu: float = field(
         default=_math.log(5.0),
@@ -250,13 +284,26 @@ class MultiTierStorageConfig:
             )
         # Non-negative checks
         _require_non_negative(self.blocks_per_chunk, "blocks_per_chunk")  # 0 = no offload
+        _require_positive(
+            self.kv_cache_dtype_size_bytes, "kv_cache_dtype_size_bytes"
+        )
         _require_non_negative(self.dram_capacity_gb, "dram_capacity_gb")
         _require_non_negative(self.ssd_capacity_gb, "ssd_capacity_gb")
+        _require_positive(self.ssd_num_devices, "ssd_num_devices")
+        _require_positive(self.npu_shards_per_ssd, "npu_shards_per_ssd")
+        _require_positive(
+            self.ssd_devices_per_dp_group, "ssd_devices_per_dp_group"
+        )
+        if self.ssd_num_devices % self.ssd_devices_per_dp_group != 0:
+            raise ValueError(
+                "ssd_num_devices must be divisible by ssd_devices_per_dp_group"
+            )
         _require_non_negative(self.dram_to_ssd_write_bandwidth_gbps, "dram_to_ssd_write_bandwidth_gbps")
         _require_non_negative(self.dram_to_ssd_read_bandwidth_gbps, "dram_to_ssd_read_bandwidth_gbps")
         _require_non_negative(self.host_link_bandwidth_gbps_override, "host_link_bandwidth_gbps_override")
         _require_non_negative(self.ssd_direct_bandwidth_gbps, "ssd_direct_bandwidth_gbps")
         _require_non_negative(self.gc_op_factor, "gc_op_factor")
+        _require_non_negative(self.gc_trigger_write_gb, "gc_trigger_write_gb")
         _require_non_negative(self.gc_lognormal_sigma, "gc_lognormal_sigma")
         _require_non_negative(self.gc_degraded_bandwidth_ratio, "gc_degraded_bandwidth_ratio")
         _require_optional_non_negative(self.gc_random_seed, "gc_random_seed")

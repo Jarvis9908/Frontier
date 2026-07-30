@@ -3260,6 +3260,18 @@ class MetricsStore:
                 self._request_metrics_time_distributions[
                     RequestMetricsTimeDistributions.TTFT_KV_TIER_LOAD
                 ].put(request.id, kv_tier_load_time)
+                self._request_metrics_time_distributions[
+                    RequestMetricsTimeDistributions.TTFT_KV_TIER_LOAD_RAW
+                ].put(request.id, request.kv_tier_load_raw_time)
+                self._request_metrics_time_distributions[
+                    RequestMetricsTimeDistributions.TTFT_KV_TIER_LOAD_LAYERWISE_HIDDEN
+                ].put(request.id, request.kv_tier_load_layerwise_hidden_time)
+                self._request_metrics_time_distributions[
+                    RequestMetricsTimeDistributions.TTFT_KV_TIER_LOAD_QUEUE_WAIT
+                ].put(request.id, request.kv_tier_load_queue_wait_time)
+                self._request_metrics_time_distributions[
+                    RequestMetricsTimeDistributions.TTFT_KV_TIER_LOAD_GC_BLOCKED
+                ].put(request.id, request.kv_tier_load_gc_blocked_time)
 
                 # Legacy TTFT residual kept for backward-compatible reporting.
                 # This is no longer the canonical first pure decode latency.

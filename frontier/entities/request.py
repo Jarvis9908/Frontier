@@ -158,6 +158,10 @@ class Request(BaseEntity):
         # TPOT (batch-end store blocking). These are event-interval-derived
         # (not ExecutionTimePredictor) so they never perturb op latency.
         self._kv_tier_load_time: float = 0.0
+        self._kv_tier_load_raw_time: float = 0.0
+        self._kv_tier_load_layerwise_hidden_time: float = 0.0
+        self._kv_tier_load_queue_wait_time: float = 0.0
+        self._kv_tier_load_gc_blocked_time: float = 0.0
         self._kv_tier_load_start_time: Optional[float] = None
         self._kv_tier_load_end_time: Optional[float] = None
         self._kv_tier_store_time: float = 0.0
@@ -853,6 +857,22 @@ class Request(BaseEntity):
         return self._kv_tier_load_start_time
 
     @property
+    def kv_tier_load_raw_time(self) -> float:
+        return self._kv_tier_load_raw_time
+
+    @property
+    def kv_tier_load_layerwise_hidden_time(self) -> float:
+        return self._kv_tier_load_layerwise_hidden_time
+
+    @property
+    def kv_tier_load_queue_wait_time(self) -> float:
+        return self._kv_tier_load_queue_wait_time
+
+    @property
+    def kv_tier_load_gc_blocked_time(self) -> float:
+        return self._kv_tier_load_gc_blocked_time
+
+    @property
     def kv_tier_load_end_time(self) -> Optional[float]:
         return self._kv_tier_load_end_time
 
@@ -997,7 +1017,14 @@ class Request(BaseEntity):
             )
 
     def on_kv_tier_load_complete(
-        self, load_end_time: float, load_time: float
+        self,
+        load_end_time: float,
+        load_time: float,
+        *,
+        raw_load_time: float = 0.0,
+        layerwise_hidden_time: float = 0.0,
+        queue_wait_time: float = 0.0,
+        gc_blocked_time: float = 0.0,
     ) -> None:
         """Accrue an SSD->GPU load window end + duration (seconds)."""
         end_time = float(load_end_time)
@@ -1006,6 +1033,12 @@ class Request(BaseEntity):
         else:
             self._kv_tier_load_end_time = max(self._kv_tier_load_end_time, end_time)
         self._kv_tier_load_time += float(load_time)
+        self._kv_tier_load_raw_time += float(raw_load_time)
+        self._kv_tier_load_layerwise_hidden_time += float(
+            layerwise_hidden_time
+        )
+        self._kv_tier_load_queue_wait_time += float(queue_wait_time)
+        self._kv_tier_load_gc_blocked_time += float(gc_blocked_time)
 
     def on_kv_tier_store_start(self, store_start_time: float) -> None:
         """Record the start of a GPU->SSD store window for this request."""
@@ -1894,6 +1927,16 @@ class Request(BaseEntity):
             "kv_cache_transfer_end_time": self._kv_cache_transfer_end_time,
             # Phase 2 multi-tier KV transport time (seconds).
             "kv_tier_load_time": self._kv_tier_load_time,
+            "kv_tier_load_raw_time": self._kv_tier_load_raw_time,
+            "kv_tier_load_layerwise_hidden_time": (
+                self._kv_tier_load_layerwise_hidden_time
+            ),
+            "kv_tier_load_queue_wait_time": (
+                self._kv_tier_load_queue_wait_time
+            ),
+            "kv_tier_load_gc_blocked_time": (
+                self._kv_tier_load_gc_blocked_time
+            ),
             "kv_tier_store_time": self._kv_tier_store_time,
             # Decode-attn cluster ping-pong pipeline state
             "current_decode_token_index": self._current_decode_token_index,
@@ -1961,6 +2004,10 @@ class Request(BaseEntity):
         # request after KV-loss recovery, so accrued tier times are no longer
         # valid and must be cleared (the KV will be re-loaded on re-admit).
         self._kv_tier_load_time = 0.0
+        self._kv_tier_load_raw_time = 0.0
+        self._kv_tier_load_layerwise_hidden_time = 0.0
+        self._kv_tier_load_queue_wait_time = 0.0
+        self._kv_tier_load_gc_blocked_time = 0.0
         self._kv_tier_load_start_time = None
         self._kv_tier_load_end_time = None
         self._kv_tier_store_time = 0.0
@@ -2081,6 +2128,10 @@ class Request(BaseEntity):
         self._m2n_transfer_time_ffn_to_attn = 0.0
         # Phase 2 multi-tier KV transport time reset.
         self._kv_tier_load_time = 0.0
+        self._kv_tier_load_raw_time = 0.0
+        self._kv_tier_load_layerwise_hidden_time = 0.0
+        self._kv_tier_load_queue_wait_time = 0.0
+        self._kv_tier_load_gc_blocked_time = 0.0
         self._kv_tier_load_start_time = None
         self._kv_tier_load_end_time = None
         self._kv_tier_store_time = 0.0

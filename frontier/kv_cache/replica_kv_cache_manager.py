@@ -124,7 +124,9 @@ class ReplicaKVCacheManager(KVCacheManager):
     # ------------------------------------------------------------------
     # Below-hit admission probe (修订点1)
     # ------------------------------------------------------------------
-    def get_below_hit_blocks(self, request: Request) -> tuple[list[int], int]:
+    def get_below_hit_blocks(
+        self, request: Request, dp_id: Optional[int] = None
+    ) -> tuple[list[int], int]:
         """Probe SSD for prefix hashes not currently cached in HBM.
 
         Returns ``(below_hit_hashes, below_hit_tokens)`` for the contiguous
@@ -139,7 +141,7 @@ class ReplicaKVCacheManager(KVCacheManager):
         for h in block_hashes:
             if self.block_pool.get_cached_block(h) is not None:
                 break
-            if self._ssd_tier.contains(h):
+            if self._ssd_tier.contains(h, dp_id=dp_id):
                 below_hashes.append(int(h))
                 continue
             break
@@ -230,6 +232,7 @@ class ReplicaKVCacheManager(KVCacheManager):
         self, request: Request, below_hit_hashes: list[int],
         num_layers: int = 0,
         per_layer_compute_sec: float = 0.0,
+        dp_id: Optional[int] = None,
     ) -> "tuple[float, int, list[int]]":
         """Plan the SSD->GPU load for a below-hit admission (token-skip model).
 
@@ -245,10 +248,37 @@ class ReplicaKVCacheManager(KVCacheManager):
             (latency_sec, total_bytes, hashes) — latency is 0 when inactive or
             when there are no below-hit blocks.
         """
+        latency, total_bytes, hashes, _raw_latency, _hidden_latency = (
+            self.plan_load_for_admission_breakdown(
+                request,
+                below_hit_hashes,
+                num_layers=num_layers,
+                per_layer_compute_sec=per_layer_compute_sec,
+                dp_id=dp_id,
+            )
+        )
+        return latency, total_bytes, hashes
+
+    def plan_load_for_admission_breakdown(
+        self, request: Request, below_hit_hashes: list[int],
+        num_layers: int = 0,
+        per_layer_compute_sec: float = 0.0,
+        dp_id: Optional[int] = None,
+    ) -> "tuple[float, int, list[int], float, float]":
+        """Return effective load plus raw/hidden layer-wise I/O components.
+
+        The first three elements preserve :meth:`plan_load_for_admission`.
+        ``raw_latency`` is the bandwidth/path time before compute overlap and
+        ``hidden_latency`` is the portion hidden by the analytical layer-wise
+        pipeline. GC/media queue delay is injected later by ``SSDTier.plan_io``
+        and is therefore not included in either value.
+        """
+        del request, dp_id
         if not below_hit_hashes or self._ssd_tier is None:
-            return 0.0, 0, []
+            return 0.0, 0, [], 0.0, 0.0
         bytes_per_block = self._ssd_tier.bytes_per_block
         total_bytes = len(below_hit_hashes) * int(bytes_per_block)
+        raw_latency = self._tier_latency.load_latency(total_bytes)
         if (
             self._enable_layerwise_load
             and num_layers > 1
@@ -260,10 +290,22 @@ class ReplicaKVCacheManager(KVCacheManager):
                 efficiency=self._layerwise_overlap_efficiency,
             )
         else:
-            latency = self._tier_latency.load_latency(total_bytes)
-        return latency, total_bytes, list(below_hit_hashes)
+            latency = raw_latency
+        hidden_latency = max(0.0, raw_latency - latency)
+        return (
+            latency,
+            total_bytes,
+            list(below_hit_hashes),
+            raw_latency,
+            hidden_latency,
+        )
 
-    def on_load_complete(self, request: Request, load_hashes: list[int]) -> None:
+    def on_load_complete(
+        self,
+        request: Request,
+        load_hashes: list[int],
+        dp_id: Optional[int] = None,
+    ) -> None:
         """SSD->GPU load completion: touch LRU for the loaded hashes (design).
 
         Phase 2: the SSD physical read is modeled purely as a latency interval
@@ -274,7 +316,7 @@ class ReplicaKVCacheManager(KVCacheManager):
         """
         if self._ssd_tier is None or not load_hashes:
             return
-        self._ssd_tier.load_blocks(load_hashes)
+        self._ssd_tier.load_blocks(load_hashes, dp_id=dp_id)
 
     def plan_store_for_batch(
         self,
@@ -282,6 +324,7 @@ class ReplicaKVCacheManager(KVCacheManager):
         *,
         is_decode_batch: bool = False,
         now: float = 0.0,
+        dp_id: Optional[int] = None,
     ) -> "tuple[float, int, list[Request], list]":
         """Plan the GPU->SSD store for a completed batch boundary (F1.1).
 
@@ -312,7 +355,7 @@ class ReplicaKVCacheManager(KVCacheManager):
         write_bytes_for_gc = 0
         for request in requests:
             newly_bytes, gc_write_bytes = self._store_completed_chunks_instant(
-                request
+                request, dp_id=dp_id
             )
             if newly_bytes > 0:
                 total_bytes += newly_bytes
@@ -322,7 +365,9 @@ class ReplicaKVCacheManager(KVCacheManager):
         # crossed (B2 / P3.1). record_write is a no-op when enable_gc=False.
         gc_events: list = []
         if write_bytes_for_gc > 0:
-            gc_events = self._ssd_tier.record_write(now, write_bytes_for_gc)
+            gc_events = self._ssd_tier.record_write(
+                now, write_bytes_for_gc, dp_id=dp_id
+            )
         # Phase 5: num_chunks for parallel disk IO modelling.
         bytes_per_block = int(self._ssd_tier.bytes_per_block)
         num_chunks = max(1, total_bytes // bytes_per_block) if total_bytes > 0 else 1
@@ -335,6 +380,7 @@ class ReplicaKVCacheManager(KVCacheManager):
         *,
         is_decode_batch: bool = False,
         now: float = 0.0,
+        dp_id: Optional[int] = None,
     ) -> "tuple[float, float, int, list[Request], list]":
         """Plan the GPU->SSD store with explicit two-stage latencies (Phase 6).
 
@@ -358,7 +404,7 @@ class ReplicaKVCacheManager(KVCacheManager):
         write_bytes_for_gc = 0
         for request in requests:
             newly_bytes, gc_write_bytes = self._store_completed_chunks_instant(
-                request
+                request, dp_id=dp_id
             )
             if newly_bytes > 0:
                 total_bytes += newly_bytes
@@ -368,7 +414,9 @@ class ReplicaKVCacheManager(KVCacheManager):
         # crossed (B2 / P3.1). record_write is a no-op when enable_gc=False.
         gc_events: list = []
         if write_bytes_for_gc > 0:
-            gc_events = self._ssd_tier.record_write(now, write_bytes_for_gc)
+            gc_events = self._ssd_tier.record_write(
+                now, write_bytes_for_gc, dp_id=dp_id
+            )
         stage1 = self._tier_latency.store_stage1_latency(total_bytes)
         stage2 = self._tier_latency.store_stage2_latency(total_bytes)
         return stage1, stage2, total_bytes, touched, gc_events
@@ -377,7 +425,7 @@ class ReplicaKVCacheManager(KVCacheManager):
     # Incremental SSD store (修订点3) — now batch-boundary driven
     # ------------------------------------------------------------------
     def _store_completed_chunks_instant(
-        self, request: Request
+        self, request: Request, dp_id: Optional[int] = None
     ) -> "tuple[int, int]":
         """Fan out newly-completed full HBM blocks to SSD, return bytes stored.
 
@@ -424,7 +472,9 @@ class ReplicaKVCacheManager(KVCacheManager):
         # carry a transport latency charge (D2); BOTH newly-inserted and
         # evicted are real physical writes that accrue to the GC counter (B2).
         if to_store:
-            newly_inserted, evicted = self._ssd_tier.store_blocks(to_store)
+            newly_inserted, evicted = self._ssd_tier.store_blocks(
+                to_store, dp_id=dp_id
+            )
         else:
             newly_inserted, evicted = [], []
         newly_bytes = len(newly_inserted) * bytes_per_block

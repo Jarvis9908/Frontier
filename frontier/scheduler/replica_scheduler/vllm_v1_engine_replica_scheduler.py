@@ -1224,7 +1224,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             return
         self.free(request_id)
 
-    def _resolve_multi_tier_bytes_per_gpu_block(self) -> int:
+    def _resolve_multi_tier_bytes_per_gpu_block(self, mts_cfg=None) -> int:
         """Derive bytes_per_gpu_block for the SSD tier (design §9.2 injection).
 
         Uses the established attention-layout path
@@ -1247,8 +1247,13 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         family = bind_attention_family(model_config).family
         num_kv_heads = model_config.get_runtime_num_kv_heads()
         head_dim = model_config.get_runtime_head_size()
+        explicit_dtype_bytes = int(
+            getattr(mts_cfg, "kv_cache_dtype_size_bytes", 2)
+        )
         bytes_per_element = int(
-            get_kv_cache_transfer_bytes_per_element(explicit_dtype_bytes=2)
+            get_kv_cache_transfer_bytes_per_element(
+                explicit_dtype_bytes=explicit_dtype_bytes
+            )
         )
         layout = get_attention_runtime_kv_layout(
             family,
@@ -1295,7 +1300,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         ssd_capacity_gb = float(getattr(mts_cfg, "ssd_capacity_gb", 0.0))
         if ssd_capacity_gb <= 0.0:
             return None
-        bytes_per_gpu_block = self._resolve_multi_tier_bytes_per_gpu_block()
+        bytes_per_gpu_block = self._resolve_multi_tier_bytes_per_gpu_block(mts_cfg)
         capacity_bytes = int(ssd_capacity_gb * (1024 ** 3))
         if bytes_per_gpu_block <= 0:
             raise ValueError(
@@ -1312,20 +1317,41 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 ssd_capacity_gb, bytes_per_gpu_block,
             )
             return None
-        return SSDTier(
+        tier_kwargs = dict(
             capacity_blocks=capacity_blocks,
             bytes_per_block=bytes_per_gpu_block,
             enable_gc=bool(getattr(mts_cfg, "enable_gc", False)),
             gc_op_factor=float(getattr(mts_cfg, "gc_op_factor", 1.0)),
+            gc_trigger_write_bytes=int(
+                float(getattr(mts_cfg, "gc_trigger_write_gb", 0.0))
+                * (1024 ** 3)
+            ),
             gc_lognormal_mu=float(getattr(mts_cfg, "gc_lognormal_mu", 0.0)),
             gc_lognormal_sigma=float(getattr(mts_cfg, "gc_lognormal_sigma", 1.0)),
-            gc_random_seed=getattr(mts_cfg, "gc_random_seed", None),
             gc_service_policy_type=str(
                 getattr(mts_cfg, "gc_service_policy_type", "full_block")
             ),
             gc_degraded_bandwidth_ratio=float(
                 getattr(mts_cfg, "gc_degraded_bandwidth_ratio", 0.0)
             ),
+            serialize_io=bool(getattr(mts_cfg, "serialize_ssd_io", False)),
+        )
+        num_drives = int(getattr(mts_cfg, "ssd_num_devices", 1))
+        if num_drives == 1:
+            return SSDTier(
+                gc_random_seed=getattr(mts_cfg, "gc_random_seed", None),
+                **tier_kwargs,
+            )
+        from frontier.kv_cache.multi_tier_storage.ssd_tier import StripedSSDTier
+
+        return StripedSSDTier(
+            num_drives=num_drives,
+            shards_per_drive=int(getattr(mts_cfg, "npu_shards_per_ssd", 1)),
+            drives_per_group=int(
+                getattr(mts_cfg, "ssd_devices_per_dp_group", num_drives)
+            ),
+            gc_random_seed=getattr(mts_cfg, "gc_random_seed", None),
+            **tier_kwargs,
         )
 
     def _build_tier_latency(self, mts_cfg, ssd_active: bool):
@@ -1403,7 +1429,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         # prefix_cache_stats.hits; below hits are recorded separately in
         # prefix_cache_stats.below_hits (修订点5: hits stays HBM-only).
         below_hit_blocks, below_hit_tokens = (
-            self._kv_cache_manager.get_below_hit_blocks(request)
+            self._kv_cache_manager.get_below_hit_blocks(
+                request, dp_id=self._dp_id
+            )
         )
         computed_blocks, hbm_computed_tokens = (
             self._kv_cache_manager.get_computed_blocks(request)
@@ -3401,21 +3429,32 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             load_latency = 0.0
             load_hashes: list = []
             _load_bytes = 0
+            _raw_load_latency = 0.0
+            _layerwise_hidden_latency = 0.0
             if (
                 self._cluster_type == ClusterType.MONOLITHIC
                 and self._kv_cache_manager is not None
             ):
                 below_hit_hashes, _below_tokens = (
-                    self._kv_cache_manager.get_below_hit_blocks(request)
+                    self._kv_cache_manager.get_below_hit_blocks(
+                        request, dp_id=self._dp_id
+                    )
                 )
                 if below_hit_hashes:
-                    load_latency, _load_bytes, load_hashes = (
-                        self._kv_cache_manager.plan_load_for_admission(
+                    (
+                        load_latency,
+                        _load_bytes,
+                        load_hashes,
+                        _raw_load_latency,
+                        _layerwise_hidden_latency,
+                    ) = (
+                        self._kv_cache_manager.plan_load_for_admission_breakdown(
                             request, below_hit_hashes,
                             num_layers=getattr(self, "_layerwise_num_layers", 0),
                             per_layer_compute_sec=getattr(
                                 self, "_layerwise_per_layer_compute_sec", 0.0
                             ),
+                            dp_id=self._dp_id,
                         )
                     )
 
@@ -3468,6 +3507,15 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         ssd_tier=self._kv_cache_manager.ssd_tier,
                         background=True,
                         load_size_bytes=_load_bytes,
+                        raw_load_latency_sec=_raw_load_latency,
+                        layerwise_hidden_sec=_layerwise_hidden_latency,
+                        gds_enabled=bool(
+                            getattr(
+                                self._kv_cache_manager.tier_latency,
+                                "_gds_enabled",
+                                False,
+                            )
+                        ),
                     )
                 )
 

@@ -177,7 +177,7 @@ class ReplicaScheduleEvent(BaseEvent):
                             f"requests={[req.id for req in batch.requests]}")
             raise
 
-        return pending_transport_events + [
+        batch_arrival_events = [
             BatchStageArrivalEvent(
                 self.time,
                 self._replica_id,
@@ -188,6 +188,36 @@ class ReplicaScheduleEvent(BaseEvent):
             )
             for batch in self._batches
         ]
+        # A below-hit load's latency is already the *exposed* residue after
+        # layer-wise compute/I/O overlap.  Defer the corresponding compute
+        # batch until all its SSD loads finish; otherwise the simulator runs
+        # that residue in parallel with the entire batch and hides it twice.
+        from frontier.events.kv_tier_transfer_events import KVTierLoadStartEvent
+
+        immediate_batch_arrivals = []
+        load_events = [
+            event
+            for event in pending_transport_events
+            if isinstance(event, KVTierLoadStartEvent)
+        ]
+        for batch, arrival_event in zip(self._batches, batch_arrival_events):
+            request_ids = {request.id for request in batch.requests}
+            batch_loads = [
+                event
+                for event in load_events
+                if event._request.id in request_ids
+            ]
+            if not batch_loads:
+                immediate_batch_arrivals.append(arrival_event)
+                continue
+            barrier = {
+                "remaining": len(batch_loads),
+                "event": arrival_event,
+            }
+            for load_event in batch_loads:
+                load_event.attach_batch_release_barrier(barrier)
+
+        return pending_transport_events + immediate_batch_arrivals
 
     def to_dict(self):
         return {
