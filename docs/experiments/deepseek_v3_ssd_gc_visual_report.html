@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DeepSeek-V3 KV Cache / SSD GC 实验可视化报告</title>
+  <style>
+    :root { --ink:#eaf2ff; --muted:#9eb0c8; --bg:#07111f; --panel:#0b1b2f; --line:#27425f; --a:#2de2b7; --b:#ffb454; --hot:#ff6174; --blue:#69a9ff; }
+    * { box-sizing:border-box; }
+    body { margin:0; color:var(--ink); background:radial-gradient(circle at 80% 0,#163b63 0,transparent 33rem),var(--bg); font-family:Inter,"Microsoft YaHei",sans-serif; line-height:1.55; }
+    main { max-width:1180px; margin:auto; padding:30px 20px 64px; }
+    .eyebrow { color:var(--a); font:600 12px/1.1 ui-monospace,Consolas,monospace; letter-spacing:.13em; text-transform:uppercase; }
+    h1 { max-width:900px; margin:12px 0 10px; font-size:clamp(32px,6vw,68px); letter-spacing:-.05em; line-height:1.03; }
+    h2 { margin:0 0 14px; font-size:22px; letter-spacing:-.02em; }
+    h3 { margin:0 0 8px; font-size:15px; }
+    p { margin:0 0 12px; color:#d3e0ee; }
+    .lead { max-width:790px; font-size:18px; color:#d9e9fa; }
+    .rule { margin:30px 0; border:0; border-top:1px solid var(--line); }
+    .grid { display:grid; gap:16px; }
+    .grid-3 { grid-template-columns:repeat(3,1fr); }
+    .grid-2 { grid-template-columns:repeat(2,1fr); }
+    .card { border:1px solid var(--line); background:linear-gradient(145deg,rgba(18,44,73,.86),rgba(9,24,42,.94)); border-radius:14px; padding:18px; }
+    .metric { font-size:34px; line-height:1; letter-spacing:-.05em; font-weight:650; margin:7px 0; }
+    .metric small { font-size:13px; letter-spacing:0; color:var(--muted); font-weight:500; }
+    .a { color:var(--a); } .b { color:var(--b); } .hot { color:var(--hot); } .muted { color:var(--muted); }
+    .flow { display:grid; grid-template-columns:repeat(6,1fr); align-items:stretch; gap:8px; }
+    .step { position:relative; min-height:145px; padding:16px 13px; border-top:2px solid var(--blue); background:rgba(12,32,53,.72); }
+    .step:not(:last-child)::after { content:"→"; position:absolute; right:-15px; top:53px; z-index:1; color:var(--a); font-size:23px; }
+    .step span { display:block; color:var(--muted); font:11px ui-monospace,Consolas,monospace; margin-bottom:18px; }
+    .step strong { display:block; margin-bottom:7px; }
+    .chart-wrap { position:relative; min-height:335px; }
+    svg { width:100%; height:auto; overflow:visible; }
+    .axis { stroke:#607b99; stroke-width:1; } .gridline { stroke:#27425f; stroke-width:1; stroke-dasharray:3 5; }
+    .tick { fill:#aabed4; font-size:11px; } .bar-a { fill:var(--a); } .bar-b { fill:var(--b); } .bar-hot { fill:var(--hot); }
+    .legend { display:flex; gap:18px; flex-wrap:wrap; color:var(--muted); font-size:13px; margin:4px 0 8px; }
+    .dot { width:10px; height:10px; display:inline-block; border-radius:50%; margin-right:6px; }
+    .control { display:flex; gap:8px; flex-wrap:wrap; margin:0 0 15px; }
+    button { cursor:pointer; border:1px solid var(--line); background:#112b48; color:var(--ink); padding:8px 12px; border-radius:7px; font:inherit; }
+    button[aria-pressed="true"] { background:var(--a); color:#052016; border-color:var(--a); font-weight:700; }
+    table { width:100%; border-collapse:collapse; font-size:14px; } th,td { text-align:left; padding:10px 8px; border-bottom:1px solid var(--line); } th { color:var(--muted); font-weight:500; } td.num { text-align:right; font-variant-numeric:tabular-nums; }
+    .callout { border-left:3px solid var(--a); padding:12px 15px; background:rgba(45,226,183,.08); }
+    .warning { border-left-color:var(--hot); background:rgba(255,97,116,.09); }
+    .reading { border-left:3px solid var(--blue); padding:14px 16px; margin-top:18px; background:rgba(105,169,255,.08); }
+    .reading ol { margin:8px 0 0; padding-left:20px; color:#d3e0ee; }
+    .reading li { margin:5px 0; }
+    .explain { display:grid; grid-template-columns:120px 1fr; gap:14px; padding:14px 0; border-bottom:1px solid var(--line); }
+    .explain:last-child { border-bottom:0; } .explain .tag { color:var(--a); font:600 12px ui-monospace,Consolas,monospace; padding-top:3px; }
+    .explain p { margin:0; }
+    code { color:#d7f5ff; background:#102942; padding:2px 5px; border-radius:4px; }
+    footer { margin-top:34px; color:var(--muted); font-size:13px; }
+    @media (max-width:800px) { .grid-3,.grid-2 { grid-template-columns:1fr; } .flow { grid-template-columns:repeat(2,1fr); } .step:not(:last-child)::after { display:none; } h1 { letter-spacing:-.035em; } main { padding:20px 14px 44px; } .card { padding:15px; } }
+  </style>
+</head>
+<body>
+<main>
+  <div class="eyebrow">Theory-only conditional · 2026-07-31 · DeepSeek-V3</div>
+  <h1>KV Cache 从 SSD 回读时，<br>GC 会在何处击穿 Layer-wise？</h1>
+  <p class="lead">这是一个面向 8 节点 × 8 NPU、HBM/SSD 多级 KV Cache 的服务级实验。它不是硬件实测：所有 NPU、fabric、CPU staging 与 GC 数据均由给定峰值参数和显式假设推导。页面的任务是把“假设 → 时延 → 服务指标 → 结论”的证据链完整展开。</p>
+  <div class="reading"><strong>建议阅读顺序</strong><ol><li>先看下一行的三个大数字：它回答“在当前假设下 A 和 B 的服务差多少”。</li><li>再看“时延如何进入 TTFT”：理解 Layer-wise 能掩盖什么、不能掩盖什么。</li><li>接着看柱状图，点击 <em>Native GC</em> 与 <em>Severe-GC</em> 对比：前者是主假设，后者是压力边界，不是设备实测。</li><li>最后看“最终结论与使用边界”，区分哪些是数据支持的结论，哪些仍需真实硬件 trace。</li></ol></div>
+
+  <hr class="rule">
+  <section class="grid grid-3" aria-label="核心结论">
+    <article class="card"><div class="eyebrow">Native · 12 QPS · LW on</div><div class="metric"><span class="a">1,422</span><small> ms</small></div><p>SSD-A TTFT p99；达到 11.92 req/s。</p></article>
+    <article class="card"><div class="eyebrow">Native · 12 QPS · LW on</div><div class="metric"><span class="b">14,922</span><small> ms</small></div><p>SSD-B TTFT p99；达到 11.10 req/s。</p></article>
+    <article class="card"><div class="eyebrow">Matched-seed result</div><div class="metric">10.43<span class="muted">×</span></div><p>B/A p99 比；95% CI 为 [9.75×, 11.37×]。</p></article>
+  </section>
+  <p class="muted" style="margin-top:12px">如何读这三个数字：<strong>TTFT p99</strong> 表示最慢 1% 请求的“用户发请求到看到第一个 token”时延；数值越低越好。<strong>req/s</strong> 表示服务完成请求的速率；越接近 offered QPS，说明越没有排队。<strong>B/A p99 比</strong> 是同一负载下两者尾延迟的相对差异。</p>
+
+  <hr class="rule">
+  <section aria-labelledby="flow-title">
+    <h2 id="flow-title">实验从设计到结论的证据链</h2>
+    <div class="flow">
+      <article class="step"><span>01 / INPUT</span><strong>硬件与模型约束</strong><p>64 NPU、4 SSD/节点、56 GB/s link、DeepSeek-V3 MLA/MoE。</p></article>
+      <article class="step"><span>02 / MODEL</span><strong>理论时延模型</strong><p>Roofline：算力、HBM、TP/EP fabric 与 SSD/host 两段传输。</p></article>
+      <article class="step"><span>03 / CACHE</span><strong>逐层 KV 流水</strong><p><code>load(l+1)</code> 与 <code>compute(l)</code> 并行；超窗部分进入关键路径。</p></article>
+      <article class="step"><span>04 / CONTENTION</span><strong>异步写回与 GC</strong><p>4 块独立串行盘；写完成后触发 full-block GC，读请求进入 FIFO。</p></article>
+      <article class="step"><span>05 / MATRIX</span><strong>高并发因子实验</strong><p>媒体 × GDS × GC profile × Layer-wise × QPS × matched seed。</p></article>
+      <article class="step"><span>06 / DECISION</span><strong>条件性结论</strong><p>报告 p99、吞吐、GC blocked、掩盖失败率和效率包络，而不夸大为实测。</p></article>
+    </div>
+  </section>
+
+  <section class="card" style="margin-top:16px" aria-labelledby="detail-title">
+    <h2 id="detail-title">这六步分别做了什么？</h2>
+    <div class="explain"><div class="tag">01 · 设计问题</div><p><strong>要验证什么：</strong>某个请求的 KV Cache 已不在 HBM、但仍在 SSD 时，系统必须从 SSD 读回来。Layer-wise 会把第 <em>l+1</em> 层的读取放到第 <em>l</em> 层计算期间，希望用户感觉不到这段读盘时间。问题是：GC 会不会让读盘排队，等到计算结束还没读完？</p></div>
+    <div class="explain"><div class="tag">02 · 时延输入</div><p><strong>已给定：</strong>SSD-A 的有效逻辑读带宽为 20 GB/s 且可直连 NPU；SSD-B 为 7 GB/s，且还要经过 host staging。<strong>推导：</strong>模型用 DeepSeek-V3 的 61 层 MLA KV 大小、NPU 峰值算力、HBM 和 fabric 带宽，计算每层大约有多少时间可用于掩盖下一层 IO。</p></div>
+    <div class="explain"><div class="tag">03 · 请求过程</div><p><strong>每个请求：</strong>按 Poisson 到达，50% 概率需要 SSD below-hit；cached prefix 从 4K、64K、256K 中混合选择。请求进入 8 个 DP group 的其中一个，每个 group 有 4 块独立 SSD。这样不会把全部带宽错误地当成一块“无限快逻辑盘”。</p></div>
+    <div class="explain"><div class="tag">04 · GC 过程</div><p><strong>异步 store：</strong>prefill 完成后把新增 KV 写回 SSD，不阻塞 NPU 继续处理下一个请求；但写完成后累计到 GC 阈值会启动 GC。GC 期间，后续读写在该盘的 FIFO 队列中等待；这段等待就是可能暴露到 TTFT 的长尾来源。</p></div>
+    <div class="explain"><div class="tag">05 · 统计过程</div><p><strong>怎么比较：</strong>每个条件使用相同 seed 的到达序列，分别改变媒体、GDS、GC profile、Layer-wise 和 QPS。这样 B/A 的差异不是因为恰好抽到不同请求。最后对三个 seed 的差异做 bootstrap 95% 置信区间。</p></div>
+    <div class="explain"><div class="tag">06 · 输出过程</div><p><strong>重点看四项：</strong>TTFT p99（用户尾体验）、吞吐（服务能力）、GC blocked time（GC 真正造成的等待）和 mask failure rate（多少层的 IO 没有被计算掩盖）。四者一起才能区分“盘慢”“GC 慢”和“系统已经排队”。</p></div>
+  </section>
+
+  <hr class="rule">
+  <section class="grid grid-2">
+    <article class="card">
+      <h2>时延如何进入 TTFT</h2>
+      <svg viewBox="0 0 550 235" role="img" aria-labelledby="timeline-title timeline-desc">
+        <title id="timeline-title">Layer-wise 计算与 IO 的时间线</title><desc id="timeline-desc">正常 IO 可被前一层计算重叠；GC 等待超过计算窗口时，下一层被阻塞。</desc>
+        <text x="5" y="38" class="tick">Layer l compute</text><rect x="133" y="21" width="205" height="28" fill="#69a9ff" opacity=".78"/><text x="200" y="40" fill="#07111f" font-size="12">compute l</text>
+        <text x="5" y="94" class="tick">Load layer l+1</text><rect x="133" y="76" width="130" height="28" fill="#2de2b7" opacity=".82"/><text x="158" y="95" fill="#07111f" font-size="12">normal IO</text>
+        <text x="5" y="150" class="tick">GC window</text><rect x="263" y="132" width="135" height="28" fill="#ff6174" opacity=".82"/><text x="284" y="151" fill="#fff" font-size="12">GC queue</text>
+        <text x="5" y="207" class="tick">Layer l+1 start</text><line x1="398" y1="180" x2="398" y2="215" stroke="#ff6174" stroke-width="3"/><text x="408" y="202" fill="#ffb454" font-size="12">exposed IO → TTFT</text>
+        <line x1="133" y1="180" x2="500" y2="180" class="axis"/><text x="133" y="228" class="tick">t₀</text><text x="330" y="228" class="tick">compute window end</text>
+      </svg>
+      <p class="muted">关键变量：<code>T_exposed = max(0, T_IO − T_overlap)</code>。带宽传输可被 compute 掩盖；GC/FIFO queue wait 可能不可掩盖。</p>
+      <p><strong>举例：</strong>如果下一层的正常 IO 只需 5 ms，而本层计算要 12 ms，IO 在计算结束前完成，用户不额外等待。如果 GC 让这次 IO 多等 30 ms，那么计算结束后仍有约 23 ms 没完成，这 23 ms 会推迟下一层和最终 TTFT。</p>
+    </article>
+    <article class="card">
+      <h2>参数准备：已知与假设</h2>
+      <table><thead><tr><th>类型</th><th>输入</th><th>在实验中的用途</th></tr></thead><tbody>
+        <tr><td class="a">已知</td><td>SSD-A 20/10 GB/s，GDS；SSD-B 7/5 GB/s，host staging</td><td>读写服务时间</td></tr>
+        <tr><td class="a">已知</td><td>945 FP16 TFLOPS、1890 FP8 TFLOPS、8 TB/s HBM、56 GB/s fabric</td><td>roofline 计算窗口</td></tr>
+        <tr><td class="hot">假设</td><td>pessimistic / base / optimistic efficiency</td><td>效率包络，不把峰值当实测</td></tr>
+        <tr><td class="hot">假设</td><td>GC 写入间隔、lognormal median / sigma、full-block policy</td><td>native 与 severe-GC 敏感度</td></tr>
+      </tbody></table>
+    </article>
+  </section>
+
+  <hr class="rule">
+  <section aria-labelledby="chart-title">
+    <h2 id="chart-title">高并发服务结果：native GC 与 severe-GC 包络</h2>
+    <div class="control" aria-label="选择 GC 假设">
+      <button type="button" data-mode="native" aria-pressed="true">Native GC 假设</button>
+      <button type="button" data-mode="severe" aria-pressed="false">Severe-GC 包络</button>
+    </div>
+    <div class="grid grid-2">
+      <article class="card">
+        <div class="legend"><span><i class="dot" style="background:var(--a)"></i>SSD-A</span><span><i class="dot" style="background:var(--b)"></i>SSD-B</span></div>
+        <div class="chart-wrap"><svg id="p99-chart" viewBox="0 0 540 330" role="img" aria-label="SSD-A 与 SSD-B 的 TTFT p99 对比"></svg></div>
+        <p class="muted">如何读图：横轴是 offered QPS，纵轴是 TTFT p99。柱越高表示最慢 1% 请求越慢。native 图的纵轴最大 16,000 ms；severe 图改用 1,000,000 ms，避免 B 的压力结果把 A 压成看不见的细线。</p>
+      </article>
+      <article class="card">
+        <h3 id="mode-heading">Native GC：带宽和 GDS 是主导因素</h3>
+        <div class="grid grid-2">
+          <div><div class="eyebrow">12 QPS / A throughput</div><div class="metric a" id="a-tps">11.92 <small>req/s</small></div></div>
+          <div><div class="eyebrow">12 QPS / B throughput</div><div class="metric b" id="b-tps">11.10 <small>req/s</small></div></div>
+        </div>
+        <p id="mode-copy">在 native 假设中，B 的 GC on-minus-off p99 增量为 362.5 ms；A 为 0.4 ms。A 的优势主要来自媒体带宽与 GDS，而不是把 native GC 视为不存在。</p>
+        <div class="callout" id="mode-callout"><strong>数据判读：</strong>Layer-wise 同时降低两者的 p99，但没有抹平 SSD-B 的排队与慢盘服务时间。</div>
+        <p class="muted" style="margin-top:12px">切换说明：<strong>Native GC</strong> 使用当前实验为 A/B 设置的毫秒级 GC 参数，是主结果；<strong>Severe-GC</strong> 只用于回答“如果 GC 足够频繁且足够长，机制会发生什么”，不能当作已观测到的设备行为。</p>
+      </article>
+    </div>
+  </section>
+
+  <hr class="rule">
+  <section class="grid grid-2">
+    <article class="card">
+      <h2>实验矩阵与输出</h2>
+      <table><thead><tr><th>矩阵</th><th>规模</th><th>输出</th></tr></thead><tbody>
+        <tr><td>Factorial</td><td>192 runs</td><td>媒体/GDS/GC profile 反事实；8/12 QPS；3 seeds</td></tr>
+        <tr><td>Efficiency envelope</td><td>72 runs</td><td>pessimistic/base/optimistic 下的 native A/B</td></tr>
+        <tr><td>Severe GC</td><td>24 runs</td><td>GC 频率 ×10、median stall ×100 的压力条件</td></tr>
+        <tr><td>统计</td><td>matched seeds</td><td>p99 ratio、吞吐 ratio、bootstrap 95% CI</td></tr>
+      </tbody></table>
+    </article>
+    <article class="card">
+      <h2>效率包络：12 QPS、GC on、Layer-wise on</h2>
+      <table><thead><tr><th>效率档</th><th class="num">B/A TTFT p99</th><th class="num">结论</th></tr></thead><tbody>
+        <tr><td>optimistic</td><td class="num">7.45×</td><td class="num a">方向不反转</td></tr>
+        <tr><td>base</td><td class="num">10.43×</td><td class="num a">方向不反转</td></tr>
+        <tr><td>pessimistic</td><td class="num">19.85×</td><td class="num a">方向不反转</td></tr>
+      </tbody></table>
+      <p class="muted">这证明了给定模型范围内的方向稳健性；它不替代真实 operator/fabric/SSD trace 的校准。</p>
+    </article>
+  </section>
+
+  <hr class="rule">
+  <section>
+    <h2>最终结论与使用边界</h2>
+    <div class="callout"><strong>可支持的结论：</strong>在给定带宽、GDS 路径与效率包络中，SSD-A 对高并发推理服务有稳定的条件性收益。native GC 下，媒体与 GDS 是主导收益来源；在频繁长暂停 GC 条件下，GC 缓解可以决定服务是否发生排队崩塌。</div>
+    <div class="callout warning" style="margin-top:12px"><strong>不能支持的结论：</strong>不能把页面中的毫秒值或倍率当作目标集群的实测性能，不能宣称真实 SSD-B 必然出现 severe-GC，也不能用当前样本报告 p999。</div>
+  </section>
+  <footer>数据来源：<code>outputs/deepseek_v3_theoretical_service_*</code>；详细方法与复现命令见 <code>docs/experiments/deepseek_v3_theoretical_service_results.md</code>。</footer>
+</main>
+<script>
+  const modes = {
+    native: {
+      title: 'Native GC：带宽和 GDS 是主导因素',
+      copy: '在 native 假设中，B 的 GC on-minus-off p99 增量为 362.5 ms；A 为 0.4 ms。A 的优势主要来自媒体带宽与 GDS，而不是把 native GC 视为不存在。',
+      callout: '数据判读：Layer-wise 同时降低两者的 p99，但没有抹平 SSD-B 的排队与慢盘服务时间。',
+      aTps: '11.92', bTps: '11.10', max: 16000,
+      points: [{q:'8 QPS',a:1332.6,b:8517.4},{q:'12 QPS',a:1422.4,b:14921.9}]
+    },
+    severe: {
+      title: 'Severe-GC：GC queue 使 SSD-B 进入服务崩塌区',
+      copy: '此压力包络仅改变理论 GC 参数：写入间隔缩小到 10%，median stall 放大 100 倍。它用于寻找机制临界区，不能解释为真实设备观测。',
+      callout: '数据判读：Layer-wise 仍能帮助正常 IO，却无法覆盖持续 GC/FIFO 等待；B 的吞吐降至约 1.34 req/s。',
+      aTps: '11.91', bTps: '1.34', max: 1000000,
+      points: [{q:'8 QPS',a:1332.6,b:863284.6},{q:'12 QPS',a:1538.5,b:921586.0}]
+    }
+  };
+  function format(v){ return v >= 100000 ? (v/1000).toFixed(0)+'k' : Math.round(v).toLocaleString('en-US'); }
+  function draw(mode){
+    const d=modes[mode], svg=document.getElementById('p99-chart');
+    const w=540,h=330,l=63,r=18,t=30,b=48,ph=h-t-b,pw=w-l-r;
+    let s='<title>TTFT p99 comparison</title><desc>'+d.title+'</desc>';
+    [0,.25,.5,.75,1].forEach(x=>{ const y=t+ph*(1-x); s+=`<line x1="${l}" y1="${y}" x2="${w-r}" y2="${y}" class="gridline"/><text x="${l-8}" y="${y+4}" text-anchor="end" class="tick">${format(d.max*x)}</text>`; });
+    d.points.forEach((p,i)=>{ const gx=l+pw*(i+.25)/d.points.length, bw=58, gap=12; [['a',p.a],['b',p.b]].forEach((pair,j)=>{ const height=Math.max(2,pair[1]/d.max*ph), x=gx+j*(bw+gap), y=t+ph-height; s+=`<rect x="${x}" y="${y}" width="${bw}" height="${height}" class="bar-${pair[0]}" rx="3"/><text x="${x+bw/2}" y="${Math.max(18,y-7)}" text-anchor="middle" class="tick">${format(pair[1])}</text>`; }); s+=`<text x="${gx+64}" y="${h-18}" text-anchor="middle" class="tick">${p.q}</text>`; });
+    s+=`<line x1="${l}" y1="${t+ph}" x2="${w-r}" y2="${t+ph}" class="axis"/><text x="${l}" y="16" class="tick">TTFT p99 (ms)</text>`;
+    svg.innerHTML=s;
+    document.getElementById('mode-heading').textContent=d.title; document.getElementById('mode-copy').textContent=d.copy; document.getElementById('mode-callout').textContent=d.callout;
+    document.getElementById('a-tps').innerHTML=d.aTps+' <small>req/s</small>'; document.getElementById('b-tps').innerHTML=d.bTps+' <small>req/s</small>';
+  }
+  document.querySelectorAll('[data-mode]').forEach(btn=>btn.addEventListener('click',()=>{ document.querySelectorAll('[data-mode]').forEach(x=>x.setAttribute('aria-pressed','false')); btn.setAttribute('aria-pressed','true'); draw(btn.dataset.mode); }));
+  draw('native');
+</script>
+</body>
+</html>
