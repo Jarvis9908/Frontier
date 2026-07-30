@@ -92,6 +92,7 @@ def _manager(*, block_size: int = 16, num_gpu_blocks: int = 64,
              host_link_gbps: float = 0.0, ssd_read_gbps: float = 0.0,
              ssd_write_gbps: float = 0.0, ssd_direct_gbps: float = 0.0,
              gds_enabled: bool = False, offload_prompt_only: bool = True,
+             enable_gc: bool = False, gc_trigger_write_bytes: int = 0,
              ) -> ReplicaKVCacheManager:
     """Construct a ReplicaKVCacheManager with an optional SSD tier + latency calc.
 
@@ -105,6 +106,10 @@ def _manager(*, block_size: int = 16, num_gpu_blocks: int = 64,
         ssd_tier = SSDTier(
             capacity_blocks=ssd_capacity_blocks,
             bytes_per_block=bytes_per_block,
+            enable_gc=enable_gc,
+            gc_trigger_write_bytes=gc_trigger_write_bytes,
+            gc_lognormal_mu=0.0,
+            gc_lognormal_sigma=0.0,
         )
         ssd_active = True
     tier_latency = TierLatencyCalculator(
@@ -124,6 +129,7 @@ def _manager(*, block_size: int = 16, num_gpu_blocks: int = 64,
         ssd_tier=ssd_tier,
         offload_prompt_only=offload_prompt_only,
         blocks_per_chunk=blocks_per_chunk,
+        enable_gc=enable_gc,
         tier_latency=tier_latency,
     )
 
@@ -356,6 +362,78 @@ def test_store_blocks_batch_to_next() -> None:
     assert req._kv_tier_store_time == pytest.approx(0.0), "stage2=0, total store time=0"
 
 
+def test_staged_store_records_gc_only_at_stage2_completion() -> None:
+    """An async SSD write cannot accrue GC bytes before its stage-2 End."""
+    from frontier.events.gc_events import GCStartEvent
+    from frontier.events.kv_tier_transfer_events import (
+        KVTierStoreEndEvent,
+        KVTierStoreStartEvent,
+    )
+    from frontier.types import ClusterType
+
+    block_bytes = 65536
+    mgr = _manager(
+        block_size=16,
+        num_gpu_blocks=16,
+        ssd_capacity_blocks=32,
+        bytes_per_block=block_bytes,
+        host_link_gbps=10.0,
+        ssd_write_gbps=1.0,
+        enable_gc=True,
+        gc_trigger_write_bytes=block_bytes,
+    )
+    req = _req(202, num_prefill_tokens=16, block_hash_ids=[801])
+    mgr.allocate_slots(req, num_tokens=16, new_computed_blocks=[])
+    (
+        stage1,
+        stage2,
+        total_bytes,
+        gc_write_bytes,
+        touched,
+        gc_events,
+    ) = mgr.plan_store_staged([req], now=1.0)
+    assert gc_events == []
+    assert gc_write_bytes == block_bytes
+    assert mgr.ssd_tier.gc_write_counter == 0
+
+    req._kv_tier_store_start_time = None
+    req.on_kv_tier_store_start = lambda t: setattr(
+        req, "_kv_tier_store_start_time", t
+    )
+    req.on_kv_tier_store_stage1_complete = lambda *_: None
+    req.on_kv_tier_store_complete = lambda *_: None
+
+    class _Metrics:
+        def emit_kv_store_trace(self, **kwargs):
+            pass
+
+    start = KVTierStoreStartEvent(
+        1.0,
+        stage1 + stage2,
+        touched,
+        total_bytes,
+        replica_id=0,
+        dp_id=0,
+        cluster_type=ClusterType.MONOLITHIC,
+        ssd_tier=mgr.ssd_tier,
+        stage1_latency_sec=stage1,
+        stage2_latency_sec=stage2,
+        gc_write_bytes=gc_write_bytes,
+    )
+    stage1_end = start.handle_event(None, _Metrics())[0]
+    stage2_events = stage1_end.handle_event(None, _Metrics())
+    store_end = next(
+        event for event in stage2_events if isinstance(event, KVTierStoreEndEvent)
+    )
+    assert mgr.ssd_tier.gc_write_counter == 0
+    assert store_end.time == pytest.approx(1.0 + stage1 + stage2)
+
+    completion_events = store_end.handle_event(None, _Metrics())
+    assert mgr.ssd_tier.gc_write_counter == block_bytes
+    assert any(isinstance(event, GCStartEvent) for event in completion_events)
+    assert completion_events[0].time == pytest.approx(store_end.time)
+
+
 # ======================================================================
 # 6: incremental store cursor (D2) monotonic, no re-store
 # ======================================================================
@@ -542,7 +620,7 @@ def _mts_flags(*, ssd_gb: float, ssd_read_gbps: float = 0.0,
 
 
 def test_phase2_load_latency_matches_handcalc(tmp_path: Path) -> None:
-    """Determinism + byte-inertness of the SSD load path (self-consistency).
+    """Determinism + decomposition stability of the SSD load path.
 
     Runs a baseline (no SSD) and an SSD-enabled run on the shared-session prefix
     trace. The trace repeats a 2-block prefix; whether a request below-hits SSD
@@ -553,11 +631,11 @@ def test_phase2_load_latency_matches_handcalc(tmp_path: Path) -> None:
         auto-build, metrics_store.py:227-234),
       - it is all-zero on the baseline (no SSD -> no load),
       - it is non-negative on the SSD run,
-      - identical SSD config run twice -> byte-identical tier-load column
-        (determinism; the load latency is a pure bandwidth-bound formula),
-      - when no below-hit fires (the common case on this trace), the SSD run's
-        request metrics are byte-identical to the baseline (the SSD path is
-        inert unless a below-hit actually defers a request).
+      - identical SSD config run twice -> byte-identical request metrics,
+      - when no below-hit fires (the common case on this trace), aggregate
+        request metrics stay unchanged while asynchronous store latency is
+        allowed to move time from ``tpot_computation`` into
+        ``tpot_kv_tier_store``.
 
     The exact load-latency hand-calc (size/ssd_read_bw + size/host_link_bw for
     no-GDS, size/ssd_direct_bw for GDS) is covered deterministically at the unit
@@ -589,26 +667,51 @@ def test_phase2_load_latency_matches_handcalc(tmp_path: Path) -> None:
         "ttft_kv_tier_load must never be negative"
     )
 
-    # Determinism: same SSD config run twice -> identical tier-load column.
+    # Determinism: same SSD config run twice -> identical request metrics.
     ssd_csv_2 = pd.read_csv(_run(
         tmp_path, "p2_ssd_2",
         *_mts_flags(ssd_gb=4.0, gds=True, ssd_direct_gbps=ssd_direct),
     ))
-    assert list(ssd_csv[load_col].fillna(0.0)) == list(
-        ssd_csv_2[load_col].fillna(0.0)
-    ), "phase-2 tier-load column must be deterministic across identical runs"
+    deterministic_drop = [c for c in ssd_csv.columns if c == "run_id"]
+    first = (
+        ssd_csv.drop(columns=deterministic_drop, errors="ignore")
+        .fillna("__NA__")
+        .astype(str)
+    )
+    second = (
+        ssd_csv_2.drop(columns=deterministic_drop, errors="ignore")
+        .fillna("__NA__")
+        .astype(str)
+    )
+    assert first.equals(second), (
+        "phase-2 metrics must be deterministic across identical runs\n"
+        + _first_diff(first, second)
+    )
 
     # When no below-hit fires on this trace (the all-zero case), the SSD run is
-    # byte-inert vs the baseline: the SSD path short-circuits unless a below-hit
-    # actually defers a request, so metrics must match.
+    # aggregate-inert vs the baseline. Async store accounting intentionally
+    # transfers time from tpot_computation to tpot_kv_tier_store, so compare all
+    # other fields byte-for-byte and assert the decomposition sum is conserved.
     if (ssd_csv[load_col].fillna(0.0).astype(float) == 0.0).all():
-        drop = [c for c in base_csv.columns if c == "run_id"]
+        decomposition = ["tpot_computation", "tpot_kv_tier_store"]
+        drop = [c for c in base_csv.columns if c == "run_id"] + decomposition
         b = base_csv.drop(columns=drop, errors="ignore").fillna("__NA__").astype(str)
         w = ssd_csv.drop(columns=drop, errors="ignore").fillna("__NA__").astype(str)
         assert b.equals(w), (
-            "SSD run with no below-hit must be byte-inert vs baseline\n"
+            "SSD run with no below-hit changed non-store request metrics\n"
             + _first_diff(b, w)
         )
+        baseline_accounted_tpot = (
+            base_csv["tpot_computation"].fillna(0.0).astype(float)
+            + base_csv["tpot_kv_tier_store"].fillna(0.0).astype(float)
+        )
+        ssd_accounted_tpot = (
+            ssd_csv["tpot_computation"].fillna(0.0).astype(float)
+            + ssd_csv["tpot_kv_tier_store"].fillna(0.0).astype(float)
+        )
+        assert list(ssd_accounted_tpot) == pytest.approx(
+            list(baseline_accounted_tpot), abs=1e-9
+        ), "async store must preserve computation + store TPOT accounting"
 
 
 def test_phase2_byte_level_regression_cap0(tmp_path: Path) -> None:

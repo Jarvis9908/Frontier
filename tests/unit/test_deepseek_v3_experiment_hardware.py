@@ -5,6 +5,7 @@ from frontier.config.node_sku_config import BaseNodeSKUConfig
 from frontier.config.multi_tier_storage_config import MultiTierStorageConfig
 from frontier.kv_cache.multi_tier_storage import SSDTier
 from frontier.kv_cache.multi_tier_storage.ssd_tier import StripedSSDTier
+from scripts.deepseek_v3_ssd_gc_experiment import scenarios
 
 
 def test_deepseek_v3_config_loads_as_fp8_mla_moe() -> None:
@@ -20,6 +21,29 @@ def test_deepseek_v3_config_loads_as_fp8_mla_moe() -> None:
     assert model.get_model_architecture_profile().profile_id == "deepseek_v3"
     assert model.quantization_config.quant_method == "fp8"
     assert model.quantization_config.is_checkpoint_fp8_serialized is True
+
+
+def test_storage_scenarios_form_complete_three_factor_cube() -> None:
+    profiles = scenarios()
+    assert len(profiles) == 8
+    combinations = {
+        (
+            "A" if profile.read_gbps_per_gpu == 20.0 else "B",
+            profile.gds,
+            (
+                "A"
+                if (
+                    profile.gc_trigger_write_gb,
+                    profile.gc_mu_ms,
+                    profile.gc_sigma,
+                )
+                == (4.0, 1.0, 0.5)
+                else "B"
+            ),
+        )
+        for profile in profiles.values()
+    }
+    assert len(combinations) == 8
 
 
 def test_theoretical_288g_device_and_node_metadata() -> None:

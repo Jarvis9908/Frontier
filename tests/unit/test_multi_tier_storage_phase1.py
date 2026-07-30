@@ -290,7 +290,7 @@ def test_store_chunk_increment() -> None:
 # 修订点1: below-hit full admit (core hard gate)
 # ----------------------------------------------------------------------
 def test_below_hit_full_admit() -> None:
-    """Token-skip model: below-hit tokens counted in num_computed_tokens.
+    """Below-hit KV is loaded into real HBM carry blocks.
 
     Setup: SSD contains the request's prefix hashes; HBM has them evicted. The
     new request must:
@@ -298,8 +298,7 @@ def test_below_hit_full_admit() -> None:
       this is a pure query with no side effects.
     - After the drop-one fixup (the all-on-SSD branch), num_new_tokens = block_size > 0,
       so admission doesn't short-circuit at the num_new_tokens <= 0 guard.
-    - allocate_slots succeeds WITHOUT carry blocks -- the below-hit tokens are
-      counted in num_computed_tokens and require no separate HBM allocation.
+    - allocate_slots succeeds with one carry block per loaded SSD block.
     """
     bs = 16
     # SSD capacity > num_gpu_blocks(64) + len(hashes)(3) so the padding store
@@ -318,21 +317,28 @@ def test_below_hit_full_admit() -> None:
     below_hashes2, _ = mgr.get_below_hit_blocks(req)
     assert below_hashes2 == below_hashes, "get_below_hit_blocks must be idempotent"
 
-    # Token-skip: below-hit tokens are in num_computed_tokens.  After drop-one
-    # fixup, num_new_tokens = block_size = 16.  Allocate only for those new
-    # tokens -- NO carry blocks needed.
-    allocated = mgr.allocate_slots(req, num_tokens=bs, new_computed_blocks=[])
+    # The scheduler's all-on-SSD drop-one fixup would pass two below-hit blocks
+    # and compute the final block. Verify that both loaded blocks occupy HBM.
+    admitted_below = below_hashes[:-1]
+    allocated = mgr.allocate_slots(
+        req,
+        num_tokens=bs,
+        new_computed_blocks=[],
+        below_hit_hashes=admitted_below,
+    )
     assert allocated is not None, "below-hit full admit must allocate"
-    # In token-skip model, we allocate only for num_new_tokens (1 block + prealloc).
-    assert len(allocated) >= 1, f"expected at least 1 new block, got {len(allocated)}"
+    assert len(mgr.req_to_blocks[req.id]) >= len(admitted_below) + 1
+    assert mgr.num_used_blocks >= len(admitted_below) + 1
+    for block_hash in admitted_below:
+        assert mgr.block_pool.get_cached_block(block_hash) is not None
 
 
 def test_below_hit_no_double_incr() -> None:
-    """Token-skip model: allocated blocks free'd -> ref_cnt back to 0, no leak.
+    """Below-hit carry blocks free to ref_cnt zero without leaking.
 
     get_new_blocks already incr_ref once; allocate_slots must NOT add a second
-    incr_ref loop. After free(), all allocated blocks must have ref_cnt==0 and
-    be back in the free queue (no leak). No separate carry blocks in token-skip.
+    incr_ref loop. After free(), all carry/new blocks must have ref_cnt==0 and
+    be back in the free queue.
     """
     bs = 16
     # SSD capacity > num_gpu_blocks(64) + len(hashes)(2) so the padding store
@@ -346,20 +352,21 @@ def test_below_hit_no_double_incr() -> None:
     req = _req(21, num_prefill_tokens=32, block_hash_ids=hashes)
     below_hashes, _ = mgr.get_below_hit_blocks(req)
     assert below_hashes == hashes
-    # Token-skip: below-hit tokens are in num_computed_tokens, so allocate only
-    # for num_new_tokens (bs=16). No carry blocks.
-    allocated = mgr.allocate_slots(req, num_tokens=bs, new_computed_blocks=[])
+    allocated = mgr.allocate_slots(
+        req,
+        num_tokens=bs,
+        new_computed_blocks=[],
+        below_hit_hashes=below_hashes,
+    )
     assert allocated is not None
     # All allocated blocks must have ref_cnt == 1.
     for b in allocated:
         assert b.ref_cnt == 1, f"block ref_cnt should be 1, got {b.ref_cnt}"
 
-    # For a 32-prefill request with 2 below-hit (num_computed) + 16 new tokens:
-    # num_full_blocks = (2*16+16)/16 = 3, current cached = 0 ->
-    # num_new_blocks = 3 - 0 - 0 = 3. Plus preallocate.
+    # Two carry blocks plus one newly computed block must consume at least 3.
     free_after_alloc = mgr.block_pool.get_num_free_blocks()
     consumed = free_before - free_after_alloc
-    assert consumed >= 1, f"expected at least 1 block consumed, got {consumed}"
+    assert consumed >= 3, f"expected at least 3 blocks consumed, got {consumed}"
 
     # Free the request: all blocks must return to ref_cnt==0 and re-enter the
     # free queue (no leak from a double incr).
