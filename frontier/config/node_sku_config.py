@@ -10,6 +10,8 @@ logger = init_logger(__name__)
 @dataclass
 class BaseNodeSKUConfig(BaseFixedConfig):
     num_devices_per_node: int
+    gpu_peer_link_bandwidth_gbps: float = 0.0
+    inter_node_injection_bandwidth_gbps: float = 0.0
 
 
 @dataclass
@@ -100,3 +102,17 @@ class H20DgxNodeSKUConfig(BaseNodeSKUConfig):
     @staticmethod
     def get_type():
         return NodeSKUType.H20_DGX
+
+
+@dataclass
+class Theoretical8GpuNodeSKUConfig(BaseNodeSKUConfig):
+    """Eight-GPU node paired with :class:`Theoretical288GDeviceSKUConfig`."""
+
+    device_sku_type: DeviceSKUType = DeviceSKUType.THEORETICAL_288G
+    num_devices_per_node: int = 8
+    gpu_peer_link_bandwidth_gbps: float = 56.0
+    inter_node_injection_bandwidth_gbps: float = 56.0
+
+    @staticmethod
+    def get_type():
+        return NodeSKUType.THEORETICAL_8GPU

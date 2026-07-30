@@ -232,6 +232,37 @@ class ModelArchitectureProfile:
             match=match or _matches_step3_text,
         )
 
+    @classmethod
+    def deepseek_v3(
+        cls,
+        profile_id: str = "deepseek_v3",
+        match: ArchitectureMatcher | None = None,
+    ) -> "ModelArchitectureProfile":
+        """DeepSeek-V3 MLA + DeepSeekMoE runtime semantics."""
+
+        return cls(
+            profile_id=profile_id,
+            display_name="DeepSeek-V3 MLA MoE",
+            linear_attention=LinearAttentionProfile(
+                sharded_impl=LinearAttentionImplementation.GENERIC,
+                sharded_ops=(
+                    "attn_pre_proj",
+                    "attn_rope",
+                    "attn_post_proj",
+                ),
+            ),
+            expert_parallel_collective=ExpertParallelCollective.ALLTOALL,
+            attention_shape_log_kind="mla",
+            always_supports_share_expert=True,
+            counts_share_expert_param_memory=True,
+            structural_requirements=_moe_share_expert_requirements(),
+            match=match
+            or (
+                lambda config: _normalized_attr(config, "model_type")
+                == "deepseek_v3"
+            ),
+        )
+
     def validate_structural_requirements(self, config: Any) -> None:
         """Validate profile-owned structural requirements against a config."""
 
@@ -415,6 +446,7 @@ MODEL_ARCHITECTURE_REGISTRY = ModelArchitectureRegistry()
 for _profile in (
     ModelArchitectureProfile.step3_text(),
     ModelArchitectureProfile.step2_mini(),
+    ModelArchitectureProfile.deepseek_v3(),
     ModelArchitectureProfile.generic(),
 ):
     MODEL_ARCHITECTURE_REGISTRY.register(_profile)

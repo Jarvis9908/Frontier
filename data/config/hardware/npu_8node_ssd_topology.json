@@ -1,0 +1,74 @@
+{
+  "cluster": {
+    "nodes": 8,
+    "node_interconnect": "l1_switch",
+    "switch_link_lanes_per_npu": 4,
+    "switch_link_bandwidth_gbyte_s_one_way": 56.0,
+    "switch_oversubscription": "uncharacterized"
+  },
+  "node": {
+    "npus": 8,
+    "cpus": 2,
+    "ssds": 4,
+    "lane_rate_gbit_s": 112.0,
+    "lanes_per_link": 4,
+    "link_bandwidth_gbyte_s_one_way": 56.0,
+    "npu_full_mesh": true,
+    "npu_peer_link_lanes": 4,
+    "numa_domains": [
+      {
+        "cpu": "CPU0",
+        "npus": ["NPU0", "NPU1", "NPU2", "NPU3"],
+        "ssds": [
+          {
+            "id": "SSD0",
+            "serves_npus": ["NPU0", "NPU1"],
+            "ssd_a_gds_links": [
+              {"target": "NPU0", "exclusive": true, "lanes": 4},
+              {"target": "NPU1", "exclusive": true, "lanes": 4}
+            ],
+            "ssd_b_path": ["SSD0", "CPU0", "NPU"]
+          },
+          {
+            "id": "SSD1",
+            "serves_npus": ["NPU2", "NPU3"],
+            "ssd_a_gds_links": [
+              {"target": "NPU2", "exclusive": true, "lanes": 4},
+              {"target": "NPU3", "exclusive": true, "lanes": 4}
+            ],
+            "ssd_b_path": ["SSD1", "CPU0", "NPU"]
+          }
+        ]
+      },
+      {
+        "cpu": "CPU1",
+        "npus": ["NPU4", "NPU5", "NPU6", "NPU7"],
+        "ssds": [
+          {
+            "id": "SSD2",
+            "serves_npus": ["NPU4", "NPU5"],
+            "ssd_a_gds_links": [
+              {"target": "NPU4", "exclusive": true, "lanes": 4},
+              {"target": "NPU5", "exclusive": true, "lanes": 4}
+            ],
+            "ssd_b_path": ["SSD2", "CPU1", "NPU"]
+          },
+          {
+            "id": "SSD3",
+            "serves_npus": ["NPU6", "NPU7"],
+            "ssd_a_gds_links": [
+              {"target": "NPU6", "exclusive": true, "lanes": 4},
+              {"target": "NPU7", "exclusive": true, "lanes": 4}
+            ],
+            "ssd_b_path": ["SSD3", "CPU1", "NPU"]
+          }
+        ]
+      }
+    ],
+    "cpu_interconnect": {
+      "endpoints": ["CPU0", "CPU1"],
+      "bandwidth": "uncharacterized",
+      "latency": "uncharacterized"
+    }
+  }
+}

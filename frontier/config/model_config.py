@@ -223,6 +223,13 @@ def _infer_share_expert_dim_from_hf_config(
     if raw_value is None:
         raw_value = cfg.get("shared_expert_intermediate_size")
     if raw_value is None:
+        # DeepSeek-style configs express the shared FFN as a count of shared
+        # experts, each with the routed expert intermediate width.
+        shared_expert_count = int(cfg.get("n_shared_experts", 0) or 0)
+        moe_intermediate_size = int(cfg.get("moe_intermediate_size", 0) or 0)
+        if shared_expert_count > 0 and moe_intermediate_size > 0:
+            raw_value = shared_expert_count * moe_intermediate_size
+    if raw_value is None:
         return None
 
     share_expert_dim = int(raw_value)
@@ -559,6 +566,13 @@ class BaseModelConfig(BaseFixedConfig):
         with open(file_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
 
+        # Normalize common HuggingFace MoE aliases before validation. DeepSeek
+        # uses ``n_routed_experts`` while several other families use
+        # ``num_experts``.
+        num_experts = int(
+            cfg.get("num_experts", cfg.get("n_routed_experts", 0)) or 0
+        )
+
         # Required fields (fail fast)
         required = [
             ("num_hidden_layers", int),
@@ -573,14 +587,14 @@ class BaseModelConfig(BaseFixedConfig):
         for k, _t in required:
             if k not in cfg:
                 # For MoE models, intermediate_size may be absent but moe_intermediate_size required instead.
-                if k == "intermediate_size" and ("num_experts" in cfg and isinstance(cfg["num_experts"], int) and cfg["num_experts"] > 1):
+                if k == "intermediate_size" and num_experts > 1:
                     if "moe_intermediate_size" not in cfg:
                         raise ValueError(f"Missing required key 'moe_intermediate_size' in {file_path} for MoE model")
                     continue
                 raise ValueError(f"Missing required key '{k}' in {file_path}")
 
         # Detect MoE
-        is_moe = int(cfg.get("num_experts", 0)) > 1
+        is_moe = num_experts > 1
         model_type_lower = str(cfg.get("model_type", "")).lower()
 
         # Map common fields
@@ -690,6 +704,19 @@ class BaseModelConfig(BaseFixedConfig):
         quantization_config = QuantizationConfig.from_dict(quant_config_dict)
         fused_add_norm_capability = cls._resolve_fused_add_norm_capability(cfg)
 
+        moe_layers_enum = cfg.get("moe_layers_enum")
+        if (
+            moe_layers_enum is None
+            and is_moe
+            and int(cfg.get("first_k_dense_replace", 0) or 0) > 0
+        ):
+            first_moe_layer = int(cfg["first_k_dense_replace"])
+            moe_layer_freq = int(cfg.get("moe_layer_freq", 1) or 1)
+            moe_layers_enum = ",".join(
+                str(layer_id)
+                for layer_id in range(first_moe_layer, num_layers, moe_layer_freq)
+            )
+
         base_kwargs = dict(
             num_layers=num_layers,
             num_q_heads=num_q_heads,
@@ -726,11 +753,10 @@ class BaseModelConfig(BaseFixedConfig):
             torch_dtype=torch_dtype,
             quantization_config=quantization_config,
             fused_add_norm_capability=fused_add_norm_capability,
-            moe_layers_enum=cfg.get("moe_layers_enum"),
+            moe_layers_enum=moe_layers_enum,
         )
 
         if is_moe:
-            num_experts = int(cfg["num_experts"])  # already validated
             num_experts_per_tok = int(cfg.get("num_experts_per_tok", 0))
             return MoEModelConfig(
                 **base_kwargs,

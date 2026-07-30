@@ -172,9 +172,16 @@ class SklearnMoEExecutionTimePredictor(SklearnExecutionTimePredictor):
             getattr(self, "_moe_routing_mode", "simulation")
         )
 
-    def _get_dummy_execution_time(self, batch: Batch, pipeline_stage: int) -> ExecutionTime:
+    def _get_dummy_execution_time(
+        self,
+        batch: Batch,
+        pipeline_stage: int,
+        *,
+        is_moe_override: Optional[bool] = None,
+    ) -> ExecutionTime:
         """Return fixed dummy ExecutionTime object with MoE-aware fields."""
         base_time = self._dummy_execution_time
+        include_moe = True if is_moe_override is None else bool(is_moe_override)
         architecture_profile = self._get_model_architecture_profile()
         share_expert_enabled = self._model_config.supports_share_expert()
 
@@ -184,9 +191,13 @@ class SklearnMoEExecutionTimePredictor(SklearnExecutionTimePredictor):
 
         # COMM_SKIP: TP all-reduce not needed when tp_size <= 1 (no tensor sharding)
         attn_tp_allreduce_time = base_time if attn_tp_size > 1 else 0.0
-        moe_tp_allreduce_time = base_time if moe_tp_size > 1 else 0.0
+        moe_tp_allreduce_time = (
+            base_time if include_moe and moe_tp_size > 1 else 0.0
+        )
         # COMM_SKIP: EP all-to-all not needed when ep_size <= 1 (experts co-located)
-        expert_parallel_comm_time = base_time if moe_ep_size > 1 else 0.0
+        expert_parallel_comm_time = (
+            base_time if include_moe and moe_ep_size > 1 else 0.0
+        )
 
         # COMM_SKIP: DP allreduce not needed when dp_size <= 1 (no cross-DP communication)
         dp_size = getattr(self._replica_config, "data_parallel_size", 1)
@@ -194,7 +205,7 @@ class SklearnMoEExecutionTimePredictor(SklearnExecutionTimePredictor):
         dp_input_allreduce_time = 0.0
         dp_output_allreduce_time = 0.0
         if (
-            self._model_config.is_moe
+            include_moe
             and cluster_type in (ClusterType.PREFILL, ClusterType.MONOLITHIC)
             and dp_size > 1
         ):
@@ -203,7 +214,11 @@ class SklearnMoEExecutionTimePredictor(SklearnExecutionTimePredictor):
 
         ffn_tp_allgather_time = 0.0
         share_expert_tp_allreduce_time = 0.0
-        if architecture_profile.moe_tensor_parallel_allgather_op and moe_tp_size > 1:
+        if (
+            include_moe
+            and architecture_profile.moe_tensor_parallel_allgather_op
+            and moe_tp_size > 1
+        ):
             ffn_tp_allgather_time = base_time
             if (
                 share_expert_enabled
@@ -219,7 +234,9 @@ class SklearnMoEExecutionTimePredictor(SklearnExecutionTimePredictor):
             add_ffn_residual_time = base_time
             add_time = 0.0
 
-        share_expert_time = base_time if share_expert_enabled else 0.0
+        share_expert_time = (
+            base_time if include_moe and share_expert_enabled else 0.0
+        )
         pp_stage_boundary_handoff_time = (
             base_time
             if pipeline_stage < self._replica_config.num_pipeline_stages - 1
@@ -252,11 +269,11 @@ class SklearnMoEExecutionTimePredictor(SklearnExecutionTimePredictor):
             process_model_outputs_time=base_time,
             ray_comm_time=base_time,
             pp_stage_boundary_handoff_time=pp_stage_boundary_handoff_time,
-            is_moe=True,
-            mlp_layer_up_proj_execution_time=0.0,
-            mlp_layer_down_proj_execution_time=0.0,
-            mlp_layer_act_execution_time=0.0,
-            moe_grouped_gemm_time=base_time,
+            is_moe=include_moe,
+            mlp_layer_up_proj_execution_time=0.0 if include_moe else base_time,
+            mlp_layer_down_proj_execution_time=0.0 if include_moe else base_time,
+            mlp_layer_act_execution_time=0.0 if include_moe else base_time,
+            moe_grouped_gemm_time=base_time if include_moe else 0.0,
             share_expert_up_proj_time=share_expert_time,
             share_expert_down_proj_time=share_expert_time,
             share_expert_act_time=share_expert_time,
@@ -264,16 +281,20 @@ class SklearnMoEExecutionTimePredictor(SklearnExecutionTimePredictor):
             share_expert_tensor_parallel_allreduce_time=share_expert_tp_allreduce_time,
             dp_input_allreduce_time=dp_input_allreduce_time,
             dp_output_allreduce_time=dp_output_allreduce_time,
-            moe_operator_times=_build_moe_operator_times(
-                mlp_norm_time=base_time,
-                moe_gating_linear_time=base_time * 0.5,
-                moe_gating_routing_topk_time=base_time * 0.5,
-                moe_shuffling_time=base_time,
-                moe_grouped_gemm_time=base_time,
-                share_expert_up_proj_time=share_expert_time,
-                share_expert_act_time=share_expert_time,
-                share_expert_down_proj_time=share_expert_time,
-                include_share_expert=share_expert_enabled,
+            moe_operator_times=(
+                _build_moe_operator_times(
+                    mlp_norm_time=base_time,
+                    moe_gating_linear_time=base_time * 0.5,
+                    moe_gating_routing_topk_time=base_time * 0.5,
+                    moe_shuffling_time=base_time,
+                    moe_grouped_gemm_time=base_time,
+                    share_expert_up_proj_time=share_expert_time,
+                    share_expert_act_time=share_expert_time,
+                    share_expert_down_proj_time=share_expert_time,
+                    include_share_expert=share_expert_enabled,
+                )
+                if include_moe
+                else None
             ),
         )
 
@@ -2588,7 +2609,12 @@ class SklearnMoEExecutionTimePredictor(SklearnExecutionTimePredictor):
         per-layer components.
         """
         if self._enable_dummy_mode:
-            return self._get_dummy_execution_time(batch, stage_id)
+            is_moe_layer = True
+            if num_layers == 1:
+                is_moe_layer = self._model_config.is_moe_layer(layer_id)
+            return self._get_dummy_execution_time(
+                batch, stage_id, is_moe_override=is_moe_layer
+            )
 
         logger.debug(
             "[EXEC_TIME_PREDICT_MOE] stage_id=%s, cluster_type=%s, num_layers=%s, "

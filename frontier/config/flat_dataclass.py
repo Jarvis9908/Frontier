@@ -177,11 +177,14 @@ def create_from_cli_args(cls) -> Any:
         elif is_bool(field.type):
             action = BooleanOptionalAction
 
-        arg_params = {
-            "type": field_type,
-            "action": action,
-            "help": help_text,
-        }
+        arg_params = {"help": help_text}
+        if action is not None:
+            # argparse actions own their value conversion. Passing ``type`` to
+            # BooleanOptionalAction is invalid (and fails strictly on newer
+            # Python releases).
+            arg_params["action"] = action
+        else:
+            arg_params["type"] = field_type
 
         # handle cases with default and default factory args
         if field.default is not MISSING:

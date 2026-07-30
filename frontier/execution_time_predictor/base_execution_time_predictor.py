@@ -67,7 +67,13 @@ class BaseExecutionTimePredictor(ABC):
         """Initialize normal mode - to be implemented by subclasses."""
         pass
 
-    def _get_dummy_execution_time(self, batch: Batch, pipeline_stage: int) -> ExecutionTime:
+    def _get_dummy_execution_time(
+        self,
+        batch: Batch,
+        pipeline_stage: int,
+        *,
+        is_moe_override: Optional[bool] = None,
+    ) -> ExecutionTime:
         """Return fixed dummy ExecutionTime object."""
         base_time = self._dummy_execution_time
 
@@ -95,7 +101,11 @@ class BaseExecutionTimePredictor(ABC):
             pp_producer_send_path_runtime_time=base_time,
             pp_prefill_consumer_active_runtime_time=base_time,
             pp_stage_boundary_handoff_time=base_time,
-            is_moe=batch.is_moe if hasattr(batch, 'is_moe') else False,
+            is_moe=(
+                bool(is_moe_override)
+                if is_moe_override is not None
+                else (batch.is_moe if hasattr(batch, "is_moe") else False)
+            ),
             mlp_layer_up_proj_execution_time=base_time,
             mlp_layer_down_proj_execution_time=base_time,
             mlp_layer_act_execution_time=base_time,
