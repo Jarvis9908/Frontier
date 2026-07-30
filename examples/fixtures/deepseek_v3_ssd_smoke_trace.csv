@@ -1,0 +1,4 @@
+arrived_at,num_prefill_tokens,num_decode_tokens,session_id,block_hash_ids
+0.0,64,2,1,9000|9001|9002|9003
+10.0,64,2,2,9100|9101|9102|9103
+20.0,64,2,1,9000|9001|9002|9003
