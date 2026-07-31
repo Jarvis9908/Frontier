@@ -1,0 +1,12 @@
+{
+  "status": "theory-only-capacity-envelope",
+  "input": "C:\\code\\Frontier\\outputs\\deepseek_v3_shared_ep_load_sweep\\service_summary.csv",
+  "runs": 144,
+  "matched_seeds": [
+    1,
+    2,
+    3
+  ],
+  "method": "matched-seed comparison of independent DP-local compute and one arrival-ordered FCFS server for aggregate EP64 expert demand",
+  "boundary": "shared_fcfs is a capacity envelope, not a cycle-accurate cross-DP/EP layer scheduler"
+}
