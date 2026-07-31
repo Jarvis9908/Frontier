@@ -17,8 +17,15 @@ import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.validate_deepseek_v3_op_chrome_trace import (
+    validate_op_chrome_trace,
+    write_validation_report,
+)
+from frontier.utils.output_paths import validate_run_id
 
 
 @dataclass(frozen=True)
@@ -80,11 +87,15 @@ def build_command(
     gc_enabled: bool,
     num_blocks: int,
     dummy_execution_ms: float,
+    execution_model: str = "dummy",
+    layerwise_per_layer_compute_ms: float = 1.0,
     gc_trigger_scale: float = 1.0,
+    run_id: str | None = None,
 ) -> list[str]:
-    run_id = (
-        f"{scenario_name}__gc{int(gc_enabled)}__lw{int(layerwise)}__seed{seed}"
-    )
+    if run_id is None:
+        run_id = (
+            f"{scenario_name}__gc{int(gc_enabled)}__lw{int(layerwise)}__seed{seed}"
+        )
     cmd = [
         sys.executable,
         "-m",
@@ -95,6 +106,22 @@ def build_command(
         "co-location",
         "--cc_backend_config_type",
         "analytical",
+        # 56 GB/s raw link with a 70% effective transport efficiency.
+        "--analytical_cc_backend_config_network_bandwidth_gbps",
+        "313.6",
+        "--analytical_cc_backend_config_intra_node_bandwidth_gbps",
+        "313.6",
+        # Inter-node latency is not measured; 5 us is an explicit hypothesis.
+        "--analytical_cc_backend_config_network_latency_us",
+        "5.0",
+        "--random_forrest_execution_time_predictor_config_analytical_matmul_efficiency",
+        "0.45",
+        "--random_forrest_execution_time_predictor_config_analytical_vector_efficiency",
+        "0.35",
+        "--random_forrest_execution_time_predictor_config_analytical_hbm_efficiency",
+        "0.65",
+        "--random_forrest_execution_time_predictor_config_analytical_kernel_launch_us",
+        "5.0",
         "--cluster_config_num_replicas",
         "1",
         "--cluster_scheduler_config_type",
@@ -185,12 +212,9 @@ def build_command(
         "61",
         # Placeholder sensitivity point. Replace with profiled per-layer prefill.
         "--multi_tier_storage_config_layerwise_per_layer_compute_ms",
-        "1.0",
+        str(layerwise_per_layer_compute_ms),
         "--multi_tier_storage_config_layerwise_overlap_efficiency",
         "0.8",
-        "--random_forrest_execution_time_predictor_config_enable_dummy_mode",
-        "--random_forrest_execution_time_predictor_config_dummy_execution_time_ms",
-        str(dummy_execution_ms),
         "--metrics_config_output_dir",
         str(output_root),
         "--metrics_config_run_id",
@@ -199,9 +223,24 @@ def build_command(
         "--metrics_config_store_request_metrics",
         "--metrics_config_store_batch_metrics",
         "--no-metrics_config_store_plots",
-        "--no-metrics_config_enable_chrome_trace",
+        "--metrics_config_enable_chrome_trace",
+        "--metrics_config_enable_op_level_tracing",
         "--no-metrics_config_write_json_trace",
     ]
+    if execution_model == "analytical":
+        cmd.append(
+            "--random_forrest_execution_time_predictor_config_enable_analytical_npu_model"
+        )
+    elif execution_model == "dummy":
+        cmd.extend(
+            [
+                "--random_forrest_execution_time_predictor_config_enable_dummy_mode",
+                "--random_forrest_execution_time_predictor_config_dummy_execution_time_ms",
+                str(dummy_execution_ms),
+            ]
+        )
+    else:
+        raise ValueError(f"unsupported execution_model={execution_model!r}")
     cmd.extend(
         bool_flag("--multi_tier_storage_config_gds_enabled", profile.gds)
     )
@@ -262,6 +301,26 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Acknowledge that compute/network and GC inputs are uncalibrated.",
     )
+    parser.add_argument(
+        "--trace-required-categories",
+        default="COMPUTE,KV_STORE",
+        help=(
+            "Base op_chrome_trace categories required after every executed run. "
+            "GC is added automatically for GC-on runs."
+        ),
+    )
+    parser.add_argument(
+        "--require-gc-event-for-gc-runs",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Fail a GC-on run when its op_chrome_trace contains no GC event.",
+    )
+    parser.add_argument(
+        "--require-kv-load-event",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Require KV_LOAD in every run (use for below-hit/replay experiments).",
+    )
     return parser.parse_args()
 
 
@@ -283,6 +342,13 @@ def main() -> int:
         raise SystemExit("--gc-mu-ms-override must be > 0")
     if args.gc_sigma_override is not None and args.gc_sigma_override < 0:
         raise SystemExit("--gc-sigma-override must be >= 0")
+    base_trace_categories = {
+        value.strip().upper()
+        for value in args.trace_required_categories.split(",")
+        if value.strip()
+    }
+    if not base_trace_categories:
+        raise SystemExit("--trace-required-categories must not be empty")
     selected_names = {
         value.strip() for value in args.scenarios.split(",") if value.strip()
     }
@@ -321,6 +387,10 @@ def main() -> int:
                             "gc_enabled": gc_enabled,
                             "layerwise": layerwise,
                             "seed": seed,
+                            "run_id": (
+                                f"{scenario_name}__gc{int(gc_enabled)}"
+                                f"__lw{int(layerwise)}__seed{seed}"
+                            ),
                             "command": cmd,
                         }
                     )
@@ -369,6 +439,14 @@ def main() -> int:
             "GC trigger and lognormal parameters are hypotheses pending SSD traces.",
             "Each DP scheduler models four local independent SSDs; eight DP groups give 32 cluster-wide.",
         ],
+        "validation_standard": {
+            "required_output": "op_chrome_trace.json",
+            "base_required_categories": sorted(base_trace_categories),
+            "require_gc_event_for_gc_runs": args.require_gc_event_for_gc_runs,
+            "require_kv_load_event": args.require_kv_load_event,
+            "per_run_report": "op_chrome_trace_validation.json",
+            "aggregate_report": "op_chrome_trace_validation_summary.json",
+        },
         "runs": entries,
     }
     manifest_path = output_root / "command_manifest.json"
@@ -387,6 +465,7 @@ def main() -> int:
         "WANDB_DISABLED": "true",
         "VIDUR_DISABLE_WANDB": "1",
     }
+    validation_reports: list[dict[str, object]] = []
     for index, entry in enumerate(entries, start=1):
         print(
             f"[{index}/{len(entries)}] {entry['scenario']} "
@@ -399,6 +478,54 @@ def main() -> int:
             env=env,
             check=True,
         )
+        run_dir = (
+            output_root
+            / "deepseek_v3"
+            / "online_serving"
+            / validate_run_id(str(entry["run_id"]))
+        )
+        required_categories = set(base_trace_categories)
+        if args.require_gc_event_for_gc_runs and entry["gc_enabled"]:
+            required_categories.add("GC")
+        if args.require_kv_load_event:
+            required_categories.add("KV_LOAD")
+        trace_path = run_dir / "op_chrome_trace.json"
+        report = validate_op_chrome_trace(trace_path, required_categories)
+        report.update(
+            {
+                "scenario": entry["scenario"],
+                "gc_enabled": entry["gc_enabled"],
+                "layerwise": entry["layerwise"],
+                "seed": entry["seed"],
+            }
+        )
+        write_validation_report(
+            report, run_dir / "op_chrome_trace_validation.json"
+        )
+        validation_reports.append(report)
+        if report["status"] != "pass":
+            summary_path = output_root / "op_chrome_trace_validation_summary.json"
+            write_validation_report(
+                {
+                    "status": "fail",
+                    "completed_runs": len(validation_reports),
+                    "reports": validation_reports,
+                },
+                summary_path,
+            )
+            raise SystemExit(
+                f"op_chrome_trace validation failed for {entry['run_id']}: "
+                f"{report['errors']}"
+            )
+
+    write_validation_report(
+        {
+            "status": "pass",
+            "completed_runs": len(validation_reports),
+            "reports": validation_reports,
+        },
+        output_root / "op_chrome_trace_validation_summary.json",
+    )
     return 0
 
 

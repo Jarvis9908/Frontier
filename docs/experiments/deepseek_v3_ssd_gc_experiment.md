@@ -206,6 +206,10 @@ python scripts/deepseek_v3_ssd_gc_experiment.py \
 清单位于 `outputs/deepseek_v3_ssd_gc/command_manifest.json`，并明确带有
 `mechanism-only-uncalibrated` 状态，避免把 dummy 结果误写成硬件结论。
 
+每个实际执行的 run 还必须生成并通过 `op_chrome_trace.json` 自动校验。
+完整的机器验收、人工 Perfetto 复核和输出归档要求见
+`docs/experiments/deepseek_v3_experiment_validation_standard.md`。
+
 ## 后续开发门
 
 在开展最终实验前按顺序补齐：

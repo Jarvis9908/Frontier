@@ -12,6 +12,8 @@
 - 多 SSD 条带化、逐盘 I/O 排队与逐盘 GC；
 - GC 阻塞、正常 load、layer-wise 隐藏量和 TTFT 的请求级归因；
 - 确定性微实验和完整 DES 端到端 A/B 实验。
+- 每个正式 run 的 `op_chrome_trace.json` 输出、自动验收和 Perfetto 人工
+  时间线复核。
 
 因此，当前代码已经足以进入“参数敏感性与负载矩阵”阶段，但还不足以给出
 两款真实 SSD 的定量优劣结论。缺口不再是主流程功能，而是 SSD-B 基线参数、
@@ -95,14 +97,16 @@ GC-on 组使用 30 秒、sigma=0 的故障注入窗口。这不是 SSD 参数估
 下一步不再调整并行配置，按以下顺序推进：
 
 1. 固化当前实现和回归基线，不再改变核心事件语义；
-2. 用假设区间而非单点扫描 GC 频率与尾延迟烈度；
-3. 使用 Poisson 到达，先测无 GC 饱和 QPS，再取
+2. 按 `deepseek_v3_experiment_validation_standard.md` 验收每个 run 的
+   op Chrome trace，验证流程合理后再纳入统计；
+3. 用假设区间而非单点扫描 GC 频率与尾延迟烈度；
+4. 使用 Poisson 到达，先测无 GC 饱和 QPS，再取
    30%/50%/70%/85%/95%/110% 负载；
-4. 扫描输入长度、Prefix 复用率和多 seed；
-5. 分别报告 GDS 主效应、GC 缓解主效应及其与 layerwise、负载的交互；
-6. 输出 TTFT P50/P95/P99、吞吐、SSD queue wait、GC blocked time 和
+5. 扫描输入长度、Prefix 复用率和多 seed；
+6. 分别报告 GDS 主效应、GC 缓解主效应及其与 layerwise、负载的交互；
+7. 输出 TTFT P50/P95/P99、吞吐、SSD queue wait、GC blocked time 和
    layer-wise hidden ratio；
-7. 获得 SSD 数据后替换假设分布并重新运行正式矩阵。
+8. 获得 SSD 数据后替换假设分布并重新运行正式矩阵。
 
 下一阶段开始前最有价值的新数据是：普通企业级 SSD-B 在目标块大小和队列
 深度下的读/写延迟分位数、稳态随机写下的 GC 间隔与暂停分布，以及 SSD-A

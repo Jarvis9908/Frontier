@@ -1894,7 +1894,9 @@ class MetricsStore:
 
     # Minimum Chrome trace event duration in microseconds so short events
     # (e.g. sub-ms KV loads on fast SSDs) remain visible at timeline scale.
-    _MIN_CHROME_DUR_US: float = 100.0  # 0.1 ms
+    # Preserve analytical sub-0.1ms operator predictions in Chrome Trace.
+    # Positive zero-length protection remains at one nanosecond.
+    _MIN_CHROME_DUR_US: float = 0.001
 
     def _trace_event_to_chrome(self, event) -> dict:
         """Convert a TraceEvent to a Chrome Trace compatible dict.
@@ -2078,8 +2080,17 @@ class MetricsStore:
         if not self._config.enable_chrome_trace or not self._op_chrome_trace_events:
             return
         path = os.path.join(self._config.output_dir, "op_chrome_trace.json")
+        ordered_events = sorted(
+            self._op_chrome_trace_events,
+            key=lambda event: (
+                float(event.get("ts", 0.0)),
+                int(event.get("pid", 0)),
+                int(event.get("tid", 0)),
+                str(event.get("name", "")),
+            ),
+        )
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"traceEvents": self._op_chrome_trace_events}, f)
+            json.dump({"traceEvents": ordered_events}, f)
 
     def _write_op_precision_metadata(self) -> None:
         from frontier.logger import init_logger
