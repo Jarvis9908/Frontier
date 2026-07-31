@@ -19,6 +19,10 @@ from frontier.entities.time_components import (
 from frontier.execution_time_predictor.sklearn_execution_time_predictor import (
     SklearnExecutionTimePredictor,
 )
+from frontier.execution_time_predictor.analytical_npu_model import (
+    AnalyticalNPUParameters,
+    DeepSeekV3AnalyticalNPUModel,
+)
 from frontier.logger import init_logger
 from frontier.model_architectures import ModelArchitectureProfile, ResidualAddPolicy
 from frontier.moe_gating_runtime import (
@@ -167,6 +171,110 @@ def _validate_moe_columns(moe_df: pd.DataFrame) -> None:
 
 
 class SklearnMoEExecutionTimePredictor(SklearnExecutionTimePredictor):
+    def _get_analytical_npu_execution_time(
+        self,
+        batch: Batch,
+        *,
+        num_layers: int,
+        layer_id: int,
+    ) -> ExecutionTime:
+        device = self._replica_config.device_config
+        parameters = AnalyticalNPUParameters(
+            fp8_matmul_tflops=float(device.fp8_matmul_tflops),
+            fp16_vector_tflops=float(device.fp16_vector_tflops),
+            hbm_bandwidth_gbyte_s=float(device.hbm_bandwidth_gbps),
+            matmul_efficiency=float(self._config.analytical_matmul_efficiency),
+            vector_efficiency=float(self._config.analytical_vector_efficiency),
+            hbm_efficiency=float(self._config.analytical_hbm_efficiency),
+            kernel_launch_us=float(self._config.analytical_kernel_launch_us),
+        )
+        model = DeepSeekV3AnalyticalNPUModel(
+            parameters,
+            attention_tp=int(self._replica_config.attn_tensor_parallel_size),
+            expert_parallel=int(self._replica_config.moe_expert_parallel_size),
+        )
+        token_counts = [int(value) for value in batch.num_tokens]
+        processed_tokens = [
+            int(getattr(request, "num_processed_tokens", 0))
+            for request in batch.requests
+        ]
+        effective_tokens = int(
+            batch.get_effective_total_tokens_rounded(self._cluster_type)
+        )
+        is_moe_layer = True
+        if num_layers == 1:
+            is_moe_layer = self._model_config.is_moe_layer(layer_id)
+        op_times = model.attention_operator_times_ms(
+            token_counts=token_counts,
+            processed_tokens=processed_tokens,
+        )
+        num_prefill_tokens = int(getattr(batch, "num_prefill_tokens", 0))
+        num_decode_tokens = int(getattr(batch, "num_decode_tokens", 0))
+        if num_prefill_tokens <= 0:
+            op_times["attn_mla_prefill_kv_up_proj"] = 0.0
+            op_times["attn_mla_prefill"] = 0.0
+        if num_decode_tokens <= 0:
+            op_times["attn_mla_decode_q_latent_proj"] = 0.0
+            op_times["attn_mla_decode"] = 0.0
+            op_times["attn_mla_v_up_proj"] = 0.0
+        op_times.update(
+            model.moe_operator_times_ms(
+                tokens=effective_tokens,
+                is_moe_layer=is_moe_layer,
+            )
+        )
+        if self._cc_backend is None:
+            raise RuntimeError("analytical NPU model requires a CC backend")
+        hidden_bytes = (
+            effective_tokens * int(self._model_config.embedding_dim) * 2
+        )
+        attn_tp = int(self._replica_config.attn_tensor_parallel_size)
+        if attn_tp > 1:
+            op_times["attn_tensor_parallel_allreduce"] = (
+                self._cc_backend.predict_allreduce(
+                    data_size_bytes=hidden_bytes,
+                    num_devices=attn_tp,
+                    cluster_type=self._cluster_type,
+                    comm_domain="ATTN_TP",
+                )
+            )
+        moe_ep = int(self._replica_config.moe_expert_parallel_size)
+        if is_moe_layer and moe_ep > 1:
+            routed_bytes = hidden_bytes * int(self._router_topk)
+            alltoall = self._cc_backend.predict_all_to_all(
+                data_size_bytes=routed_bytes,
+                num_devices=moe_ep,
+                cluster_type=self._cluster_type,
+                comm_domain="EP",
+            )
+            op_times["expert_parallel_alltoall"] = alltoall
+            op_times["expert_parallel_alltoall_combine"] = alltoall
+        zero = 0.0
+        return ExecutionTime(
+            num_layers_per_pipeline_stage=num_layers,
+            attention_rope_execution_time=zero,
+            attention_kv_cache_save_execution_time=zero,
+            attention_decode_execution_time=zero,
+            attention_prefill_execution_time=zero,
+            attention_layer_pre_proj_execution_time=zero,
+            attention_layer_post_proj_execution_time=zero,
+            attn_norm_time=zero,
+            mlp_norm_time=zero,
+            add_time=zero,
+            tensor_parallel_communication_time=zero,
+            pipeline_parallel_communication_time=zero,
+            expert_parallel_communication_time=zero,
+            moe_gating_time=zero,
+            moe_shuffling_time=zero,
+            schedule_time=zero,
+            sampler_e2e_time=zero,
+            prepare_inputs_e2e_time=zero,
+            process_model_outputs_time=zero,
+            ray_comm_time=zero,
+            is_moe=is_moe_layer,
+            op_times=op_times,
+        )
+
     def _get_requested_moe_gating_routing_runtime_path(self) -> str:
         return resolve_moe_gating_routing_runtime_path(
             getattr(self, "_moe_routing_mode", "simulation")
@@ -2608,6 +2716,12 @@ class SklearnMoEExecutionTimePredictor(SklearnExecutionTimePredictor):
         Therefore, changing ``num_layers`` must update only the layer count, not rescale
         per-layer components.
         """
+        if self._enable_analytical_npu_model:
+            return self._get_analytical_npu_execution_time(
+                batch,
+                num_layers=num_layers,
+                layer_id=layer_id,
+            )
         if self._enable_dummy_mode:
             is_moe_layer = True
             if num_layers == 1:

@@ -72,6 +72,7 @@ class AnalyticalCCBackend(BaseCCBackend):
         data_size_bytes: int,
         num_devices: int,
         is_intra_node: bool = True,
+        latency_multiplier: int = 1,
     ) -> float:
         """
         Calculate communication time using analytical formula.
@@ -97,7 +98,7 @@ class AnalyticalCCBackend(BaseCCBackend):
         bandwidth_bytes_per_ms = (bandwidth_gbps * 1e9) / (8 * 1000)
 
         # Convert latency from us to ms
-        latency_ms = self._latency_us / 1000
+        latency_ms = self._latency_us / 1000 * max(1, latency_multiplier)
 
         # time = latency + (data_size / bandwidth)
         time_ms = latency_ms + (data_size_bytes / bandwidth_bytes_per_ms)
@@ -109,6 +110,19 @@ class AnalyticalCCBackend(BaseCCBackend):
         )
 
         return max(0.0, time_ms)
+
+    @staticmethod
+    def _is_intra_node_domain(
+        comm_domain: Optional[str],
+        num_devices: int,
+    ) -> bool:
+        """Map explicit parallel domains onto the target's link class."""
+        domain = str(comm_domain or "").upper()
+        if domain in {"EP", "DP", "PP"}:
+            return False
+        if domain in {"ATTN_TP", "MOE_TP", "TP"}:
+            return num_devices <= 8
+        return num_devices <= 8
 
     def predict_allreduce(
         self,
@@ -145,7 +159,12 @@ class AnalyticalCCBackend(BaseCCBackend):
         # Ring all-reduce data volume: 2 * (n-1) / n * data_size
         effective_data_size = 2 * (num_devices - 1) / num_devices * data_size_bytes
 
-        result = self._calculate_time(effective_data_size, num_devices)
+        result = self._calculate_time(
+            effective_data_size,
+            num_devices,
+            self._is_intra_node_domain(comm_domain, num_devices),
+            latency_multiplier=2 * (num_devices - 1),
+        )
 
         logger.debug(
             f"predict_allreduce: data_size={data_size_bytes}, num_devices={num_devices}, "
@@ -192,7 +211,12 @@ class AnalyticalCCBackend(BaseCCBackend):
         # Ring all-gather data volume: (n-1) / n * total_data_size
         effective_data_size = (num_devices - 1) / num_devices * total_data_size
 
-        result = self._calculate_time(effective_data_size, num_devices)
+        result = self._calculate_time(
+            effective_data_size,
+            num_devices,
+            self._is_intra_node_domain(comm_domain, num_devices),
+            latency_multiplier=num_devices - 1,
+        )
 
         logger.debug(
             f"predict_allgather: data_size={data_size_bytes}, num_devices={num_devices}, "
@@ -237,7 +261,11 @@ class AnalyticalCCBackend(BaseCCBackend):
         num_steps = math.ceil(math.log2(num_devices))
 
         # Each step is a point-to-point transfer
-        single_step_time = self._calculate_time(data_size_bytes, 2)
+        single_step_time = self._calculate_time(
+            data_size_bytes,
+            2,
+            self._is_intra_node_domain(comm_domain, num_devices),
+        )
         result = num_steps * single_step_time
 
         logger.debug(
@@ -270,7 +298,11 @@ class AnalyticalCCBackend(BaseCCBackend):
         """
         self._validate_data_size(data_size_bytes)
 
-        result = self._calculate_time(data_size_bytes, 2)
+        result = self._calculate_time(
+            data_size_bytes,
+            2,
+            self._is_intra_node_domain(comm_domain, 2),
+        )
 
         logger.debug(
             f"predict_send_recv: data_size={data_size_bytes}, result={result:.6f} ms"
@@ -313,7 +345,12 @@ class AnalyticalCCBackend(BaseCCBackend):
         # Ring reduce-scatter data volume: (n-1) / n * data_size
         effective_data_size = (num_devices - 1) / num_devices * data_size_bytes
 
-        result = self._calculate_time(effective_data_size, num_devices)
+        result = self._calculate_time(
+            effective_data_size,
+            num_devices,
+            self._is_intra_node_domain(comm_domain, num_devices),
+            latency_multiplier=num_devices - 1,
+        )
 
         logger.debug(
             f"predict_reduce_scatter: data_size={data_size_bytes}, num_devices={num_devices}, "
@@ -359,7 +396,12 @@ class AnalyticalCCBackend(BaseCCBackend):
         data_per_device = data_size_bytes // num_devices
         effective_data_size = (num_devices - 1) * data_per_device
 
-        result = self._calculate_time(effective_data_size, num_devices)
+        result = self._calculate_time(
+            effective_data_size,
+            num_devices,
+            self._is_intra_node_domain(comm_domain, num_devices),
+            latency_multiplier=num_devices - 1,
+        )
 
         logger.debug(
             f"predict_all_to_all: data_size={data_size_bytes}, num_devices={num_devices}, "

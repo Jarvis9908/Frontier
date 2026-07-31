@@ -2603,8 +2603,46 @@ class BaseExecutionTimePredictorConfig(BasePolyConfig):
             "help": "Fixed execution time in milliseconds to return in dummy mode."
         },
     )
+    enable_analytical_npu_model: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Use the uncalibrated roofline-style target-NPU model instead "
+                "of fixed dummy operator times. This skips ML predictor training."
+            )
+        },
+    )
+    analytical_matmul_efficiency: float = field(
+        default=0.45,
+        metadata={"help": "Effective fraction of peak matmul throughput."},
+    )
+    analytical_vector_efficiency: float = field(
+        default=0.35,
+        metadata={"help": "Effective fraction of peak vector throughput."},
+    )
+    analytical_hbm_efficiency: float = field(
+        default=0.65,
+        metadata={"help": "Effective fraction of peak HBM bandwidth."},
+    )
+    analytical_kernel_launch_us: float = field(
+        default=5.0,
+        metadata={"help": "Fixed launch/dispatch overhead per analytical op in us."},
+    )
 
     def __post_init__(self) -> None:
+        for field_name in (
+            "analytical_matmul_efficiency",
+            "analytical_vector_efficiency",
+            "analytical_hbm_efficiency",
+        ):
+            value = float(getattr(self, field_name))
+            if not 0.0 < value <= 1.0:
+                raise ValueError(
+                    f"{self.__class__.__name__}.{field_name} must be in (0, 1], "
+                    f"got={value!r}"
+                )
+        if float(self.analytical_kernel_launch_us) <= 0.0:
+            raise ValueError("analytical_kernel_launch_us must be > 0")
         for field_name in (
             "attn_pre_proj_calibration_scale",
             "prefill_phase_attn_pre_proj_calibration_scale",

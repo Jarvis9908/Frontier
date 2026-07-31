@@ -39,10 +39,28 @@ class BaseExecutionTimePredictor(ABC):
         )
 
         # Dummy mode configuration
-        self._enable_dummy_mode = predictor_config.enable_dummy_mode
+        self._enable_analytical_npu_model = bool(
+            getattr(predictor_config, "enable_analytical_npu_model", False)
+        )
+        # The analytical model deliberately reuses dummy mode's no-training
+        # initialization path, but predict_stage_execution_time dispatches to
+        # the roofline model before the fixed-time branch.
+        self._enable_dummy_mode = (
+            predictor_config.enable_dummy_mode
+            or self._enable_analytical_npu_model
+        )
         self._dummy_execution_time = predictor_config.dummy_execution_time_ms
 
-        if self._enable_dummy_mode:
+        if self._enable_analytical_npu_model:
+            logger.info(
+                "ExecutionTimePredictor running in analytical target-NPU mode"
+            )
+            logger.warning(
+                "Analytical target-NPU mode is efficiency-assumption based and "
+                "not device calibrated"
+            )
+            self._initialize_dummy_mode()
+        elif self._enable_dummy_mode:
             self._validate_dummy_mode_config()
             logger.info("ExecutionTimePredictor running in DUMMY mode")
             logger.info(f"Using fixed execution time: {self._dummy_execution_time}ms")

@@ -2080,6 +2080,7 @@ class BaseClusterScheduler(ABC):
             mtp_terminal_overshoot_time=(
                 original_execution_time._mtp_terminal_overshoot_time
             ),
+            op_times=original_execution_time.op_times,
         )
 
         return corrected_execution_time
