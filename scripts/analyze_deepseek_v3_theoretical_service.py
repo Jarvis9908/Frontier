@@ -32,6 +32,10 @@ def read_summary(root: Path) -> pd.DataFrame:
     frame = pd.read_csv(path)
     if frame.empty:
         raise ValueError(f"empty service summary: {path}")
+    if "ep_capacity_mode" not in frame.columns:
+        frame["ep_capacity_mode"] = "independent"
+    if "mean_ep_queue_ms" not in frame.columns:
+        frame["mean_ep_queue_ms"] = 0.0
     return frame
 
 
@@ -42,8 +46,21 @@ def paired_contrast(
     right_scenario: str,
     label: str,
 ) -> pd.DataFrame:
-    keys = ["efficiency_case", "gc_enabled", "layerwise", "qps", "seed"]
-    metrics = ["ttft_p99_ms", "throughput_requests_per_second", "mean_gc_blocked_ms", "mask_failure_layer_rate"]
+    keys = [
+        "efficiency_case",
+        "ep_capacity_mode",
+        "gc_enabled",
+        "layerwise",
+        "qps",
+        "seed",
+    ]
+    metrics = [
+        "ttft_p99_ms",
+        "throughput_requests_per_second",
+        "mean_ep_queue_ms",
+        "mean_gc_blocked_ms",
+        "mask_failure_layer_rate",
+    ]
     left = frame[frame["scenario"] == left_scenario][keys + metrics].copy()
     right = frame[frame["scenario"] == right_scenario][keys + metrics].copy()
     joined = left.merge(right, on=keys, suffixes=("_left", "_right"))
@@ -67,7 +84,14 @@ def paired_contrast(
 
 
 def gc_effect(frame: pd.DataFrame) -> pd.DataFrame:
-    keys = ["efficiency_case", "scenario", "layerwise", "qps", "seed"]
+    keys = [
+        "efficiency_case",
+        "ep_capacity_mode",
+        "scenario",
+        "layerwise",
+        "qps",
+        "seed",
+    ]
     metrics = ["ttft_p99_ms", "throughput_requests_per_second", "mean_gc_blocked_ms"]
     off = frame[frame["gc_enabled"] == 0][keys + metrics]
     on = frame[frame["gc_enabled"] == 1][keys + metrics]
@@ -89,7 +113,15 @@ def gc_effect(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def severe_gc_effect(normal: pd.DataFrame, severe: pd.DataFrame) -> pd.DataFrame:
-    keys = ["efficiency_case", "scenario", "gc_enabled", "layerwise", "qps", "seed"]
+    keys = [
+        "efficiency_case",
+        "ep_capacity_mode",
+        "scenario",
+        "gc_enabled",
+        "layerwise",
+        "qps",
+        "seed",
+    ]
     metrics = ["ttft_p99_ms", "throughput_requests_per_second"]
     normal = normal[normal["gc_enabled"] == 1]
     severe = severe[severe["gc_enabled"] == 1]

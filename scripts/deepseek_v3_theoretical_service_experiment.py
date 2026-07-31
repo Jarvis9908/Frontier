@@ -50,6 +50,8 @@ EFFICIENCIES = {
     "optimistic": Efficiency("optimistic", 0.70, 0.80, 0.70, 0.90, 0.70),
 }
 
+EP_CAPACITY_MODES = ("independent", "shared_fcfs")
+
 
 @dataclass(frozen=True)
 class StorageProfile:
@@ -182,6 +184,18 @@ class RooflineDeepSeekV3:
         attn = self.attention_layer_ms(new_tokens, context_tokens)
         return [attn + self.ffn_layer_ms(new_tokens, moe=index >= self.dense_layers) for index in range(self.layers)]
 
+    def shared_ep_service_ms(self, new_tokens: int) -> float:
+        """Aggregate EP64 expert service demand for one request.
+
+        This excludes attention and the first three dense FFN layers.  It is
+        used by the ``shared_fcfs`` capacity envelope to prevent eight
+        attention-DP groups from each consuming a full EP64 domain
+        independently.
+        """
+
+        moe_layers = self.layers - self.dense_layers
+        return moe_layers * self.ffn_layer_ms(new_tokens, moe=True)
+
 
 class Drive:
     """One physical SSD: FIFO media serialization plus post-write GC windows."""
@@ -263,10 +277,27 @@ def generate_workload(*, qps: float, requests: int, seed: int, below_hit_rate: f
     return rows
 
 
-def simulate(*, profile: StorageProfile, efficiency: Efficiency, qps: float, requests: int, seed: int, layerwise: bool, gc_enabled: bool, below_hit_rate: float) -> tuple[pd.DataFrame, dict[str, object]]:
+def simulate(
+    *,
+    profile: StorageProfile,
+    efficiency: Efficiency,
+    qps: float,
+    requests: int,
+    seed: int,
+    layerwise: bool,
+    gc_enabled: bool,
+    below_hit_rate: float,
+    ep_capacity_mode: str = "independent",
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    if ep_capacity_mode not in EP_CAPACITY_MODES:
+        raise ValueError(
+            f"unsupported ep_capacity_mode={ep_capacity_mode!r}; "
+            f"expected one of {EP_CAPACITY_MODES}"
+        )
     model = RooflineDeepSeekV3(efficiency)
     drives = [[Drive(profile, efficiency, seed * 1000 + group * 10 + drive, gc_enabled) for drive in range(4)] for group in range(8)]
     npu_free = [0.0] * 8
+    shared_ep_free_ms = 0.0
     rows: list[dict[str, object]] = []
     for request in generate_workload(qps=qps, requests=requests, seed=seed, below_hit_rate=below_hit_rate):
         group = int(request["dp_group"])
@@ -279,7 +310,19 @@ def simulate(*, profile: StorageProfile, efficiency: Efficiency, qps: float, req
         # maps exactly to the checked-in 20/7 GB/s per-NPU equivalent.
         per_layer_kv = cached * model.kv_bytes_per_token / model.layers
         compute_windows = model.layer_windows_ms(new, cached + new)
-        compute_start = max(arrival, npu_free[group])
+        local_compute_ready = max(arrival, npu_free[group])
+        ep_service_ms = model.shared_ep_service_ms(new)
+        ep_queue_ms = 0.0
+        if ep_capacity_mode == "shared_fcfs":
+            # Capacity envelope, not a cycle-accurate layer scheduler: each
+            # request contributes its aggregate 58-layer expert demand to one
+            # arrival-ordered FCFS EP64 server. Using request arrival as the
+            # queue timestamp avoids reserving future EP slots out of
+            # ready-time order. Attention TP8 work remains DP-local.
+            ep_queue_ms = max(0.0, shared_ep_free_ms - arrival)
+            ep_service_start = arrival + ep_queue_ms
+            shared_ep_free_ms = ep_service_start + ep_service_ms
+        compute_start = local_compute_ready + ep_queue_ms
         cursor = compute_start
         raw_io = queue_wait = exposed = hidden = 0.0
         gc_wait = 0.0
@@ -352,8 +395,11 @@ def simulate(*, profile: StorageProfile, efficiency: Efficiency, qps: float, req
             "efficiency_case": efficiency.name,
             "gc_enabled": int(gc_enabled),
             "layerwise": int(layerwise),
+            "ep_capacity_mode": ep_capacity_mode,
             "ttft_ms": ttft,
-            "npu_queue_ms": max(0.0, compute_start - arrival),
+            "npu_queue_ms": max(0.0, local_compute_ready - arrival),
+            "ep_queue_ms": ep_queue_ms,
+            "ep_service_ms": ep_service_ms,
             "compute_ms": sum(compute_windows),
             "raw_io_ms": raw_io,
             "io_queue_wait_ms": queue_wait,
@@ -369,6 +415,12 @@ def simulate(*, profile: StorageProfile, efficiency: Efficiency, qps: float, req
         "model": {"name": "deepseek-v3", "layers": model.layers, "kv_bytes_per_token_per_npu": model.kv_bytes_per_token},
         "efficiency": asdict(efficiency),
         "storage_profile": asdict(profile),
+        "ep_capacity_mode": ep_capacity_mode,
+        "ep_capacity_model": (
+            "eight independent DP-local compute timelines"
+            if ep_capacity_mode == "independent"
+            else "single FCFS server for aggregate 58-layer EP64 expert demand"
+        ),
         "gc_passes_total": sum(drive.gc_passes for group in drives for drive in group),
     }
     return result, metadata
@@ -383,6 +435,12 @@ def summarize(frame: pd.DataFrame) -> dict[str, object]:
         "ttft_p99_ms": percentile(frame["ttft_ms"], 0.99),
         "ttft_p999_ms": percentile(frame["ttft_ms"], 0.999),
         "throughput_requests_per_second": len(frame) / max(duration_ms / 1000.0, 1e-9),
+        "mean_ep_queue_ms": float(frame["ep_queue_ms"].mean()),
+        "mean_ep_service_ms": float(frame["ep_service_ms"].mean()),
+        "shared_ep_capacity_requests_per_second": (
+            1000.0 / max(float(frame["ep_service_ms"].mean()), 1e-9)
+        ),
+        "ep_queue_request_rate": float((frame["ep_queue_ms"] > 0.0).mean()),
         "mean_exposed_io_ms": float(frame["exposed_io_ms"].mean()),
         "mean_gc_blocked_ms": float(frame["gc_blocked_ms"].mean()),
         "mask_failure_request_rate": float((frame["layerwise_mask_failures"] > 0).mean()),
@@ -400,6 +458,11 @@ def main() -> int:
     parser.add_argument("--scenarios", default="a_native,b_native")
     parser.add_argument("--layerwise-modes", default="0,1")
     parser.add_argument("--gc-modes", default="0,1")
+    parser.add_argument(
+        "--ep-capacity-modes",
+        default="independent",
+        help="Comma-separated capacity envelopes: independent,shared_fcfs.",
+    )
     parser.add_argument("--below-hit-rate", type=float, default=0.50)
     parser.add_argument("--gc-stall-scale", type=float, default=1.0)
     parser.add_argument("--gc-write-interval-scale", type=float, default=1.0)
@@ -425,8 +488,28 @@ def main() -> int:
     ]
     layerwise_modes = [bool(int(value)) for value in args.layerwise_modes.split(",") if value.strip()]
     gc_modes = [bool(int(value)) for value in args.gc_modes.split(",") if value.strip()]
-    if not seeds or not qps_values or not selected_efficiencies or not selected_profiles:
-        raise SystemExit("seeds, qps, efficiencies and scenarios must not be empty")
+    ep_capacity_modes = [
+        value.strip()
+        for value in args.ep_capacity_modes.split(",")
+        if value.strip()
+    ]
+    invalid_ep_modes = sorted(set(ep_capacity_modes) - set(EP_CAPACITY_MODES))
+    if invalid_ep_modes:
+        raise SystemExit(
+            f"unsupported --ep-capacity-modes values: {invalid_ep_modes}; "
+            f"expected {EP_CAPACITY_MODES}"
+        )
+    if (
+        not seeds
+        or not qps_values
+        or not selected_efficiencies
+        or not selected_profiles
+        or not ep_capacity_modes
+    ):
+        raise SystemExit(
+            "seeds, qps, efficiencies, scenarios and ep capacity modes "
+            "must not be empty"
+        )
 
     root = args.output_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -437,26 +520,45 @@ def main() -> int:
                 for layerwise in layerwise_modes:
                     for qps in qps_values:
                         for seed in seeds:
-                            requests_frame, extra = simulate(profile=profile, efficiency=efficiency, qps=qps, requests=args.requests, seed=seed, layerwise=layerwise, gc_enabled=gc_enabled, below_hit_rate=args.below_hit_rate)
-                            run_id = f"{efficiency.name}_{profile.name}_gc{int(gc_enabled)}_lw{int(layerwise)}_qps{qps:g}_seed{seed}"
-                            requests_frame.to_csv(root / f"{run_id}_requests.csv", index=False)
-                            summaries.append({
-                                "run_id": run_id,
-                                "qps": qps,
-                                "seed": seed,
-                                "efficiency_case": efficiency.name,
-                                "scenario": profile.name,
-                                "media": profile.media,
-                                "gds": int(profile.gds),
-                                "gc_enabled": int(gc_enabled),
-                                "layerwise": int(layerwise),
-                                **extra,
-                                **summarize(requests_frame),
-                            })
+                            for ep_capacity_mode in ep_capacity_modes:
+                                requests_frame, extra = simulate(
+                                    profile=profile,
+                                    efficiency=efficiency,
+                                    qps=qps,
+                                    requests=args.requests,
+                                    seed=seed,
+                                    layerwise=layerwise,
+                                    gc_enabled=gc_enabled,
+                                    below_hit_rate=args.below_hit_rate,
+                                    ep_capacity_mode=ep_capacity_mode,
+                                )
+                                run_id = (
+                                    f"{efficiency.name}_{profile.name}_"
+                                    f"ep_{ep_capacity_mode}_gc{int(gc_enabled)}_"
+                                    f"lw{int(layerwise)}_qps{qps:g}_seed{seed}"
+                                )
+                                requests_frame.to_csv(
+                                    root / f"{run_id}_requests.csv", index=False
+                                )
+                                summaries.append({
+                                    "run_id": run_id,
+                                    "qps": qps,
+                                    "seed": seed,
+                                    "efficiency_case": efficiency.name,
+                                    "scenario": profile.name,
+                                    "media": profile.media,
+                                    "gds": int(profile.gds),
+                                    "gc_enabled": int(gc_enabled),
+                                    "layerwise": int(layerwise),
+                                    "ep_capacity_mode": ep_capacity_mode,
+                                    **extra,
+                                    **summarize(requests_frame),
+                                })
     summary = pd.DataFrame(summaries)
     summary.to_csv(root / "service_summary.csv", index=False)
     metadata = {
         "status": "theory-only-conditional",
+        "ep_capacity_modes": ep_capacity_modes,
         "provenance": provenance(),
         "inputs": {"model": {"path": str(MODEL_PATH), "sha256": sha256(MODEL_PATH)}, "topology": {"path": str(TOPOLOGY_PATH), "sha256": sha256(TOPOLOGY_PATH)}},
         "parameters": {"requests": args.requests, "seeds": seeds, "qps": qps_values, "efficiencies": [item.name for item in selected_efficiencies], "scenarios": [item.name for item in selected_profiles], "layerwise": layerwise_modes, "gc": gc_modes, "below_hit_rate": args.below_hit_rate, "gc_stall_scale": args.gc_stall_scale, "gc_write_interval_scale": args.gc_write_interval_scale},
@@ -464,7 +566,27 @@ def main() -> int:
         "artifacts": {"service_summary.csv": sha256(root / "service_summary.csv")},
     }
     (root / "metadata.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(summary.groupby(["efficiency_case", "scenario", "gc_enabled", "layerwise", "qps"], as_index=False)[["ttft_p99_ms", "throughput_requests_per_second", "mask_failure_layer_rate"]].mean().to_string(index=False))
+    print(
+        summary.groupby(
+            [
+                "efficiency_case",
+                "scenario",
+                "ep_capacity_mode",
+                "gc_enabled",
+                "layerwise",
+                "qps",
+            ],
+            as_index=False,
+        )[
+            [
+                "ttft_p99_ms",
+                "throughput_requests_per_second",
+                "mask_failure_layer_rate",
+            ]
+        ]
+        .mean()
+        .to_string(index=False)
+    )
     print(f"Wrote {len(summary)} runs to {root}")
     return 0
 

@@ -50,3 +50,51 @@ def test_gc_write_windows_produce_gc_attributed_wait() -> None:
     )
     assert metadata["gc_passes_total"] > 0
     assert float(result["gc_blocked_ms"].max()) > 0.0
+
+
+def test_shared_ep_capacity_adds_global_queueing_across_dp_groups() -> None:
+    common = dict(
+        profile=SSD_A,
+        efficiency=EFFICIENCIES["base"],
+        qps=12.0,
+        requests=100,
+        seed=11,
+        layerwise=True,
+        gc_enabled=False,
+        below_hit_rate=0.5,
+    )
+    independent, independent_metadata = simulate(
+        **common,
+        ep_capacity_mode="independent",
+    )
+    shared, shared_metadata = simulate(
+        **common,
+        ep_capacity_mode="shared_fcfs",
+    )
+
+    assert independent_metadata["ep_capacity_mode"] == "independent"
+    assert shared_metadata["ep_capacity_mode"] == "shared_fcfs"
+    assert float(independent["ep_queue_ms"].max()) == 0.0
+    assert float(shared["ep_queue_ms"].max()) > 0.0
+    assert summarize(shared)["ttft_p99_ms"] > summarize(independent)["ttft_p99_ms"]
+    assert (
+        summarize(shared)["throughput_requests_per_second"]
+        < summarize(independent)["throughput_requests_per_second"]
+    )
+
+
+def test_unknown_ep_capacity_mode_is_rejected() -> None:
+    import pytest
+
+    with pytest.raises(ValueError, match="unsupported ep_capacity_mode"):
+        simulate(
+            profile=SSD_A,
+            efficiency=EFFICIENCIES["base"],
+            qps=1.0,
+            requests=100,
+            seed=1,
+            layerwise=True,
+            gc_enabled=False,
+            below_hit_rate=0.5,
+            ep_capacity_mode="not-a-mode",
+        )
