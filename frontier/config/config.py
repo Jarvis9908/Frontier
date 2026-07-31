@@ -1148,6 +1148,17 @@ class MetricsConfig:
         default=True,
         metadata={"help": "Whether to store plots."},
     )
+    store_summary_plots: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Whether to store the focused summary plots (combined "
+                "TTFT/TPOT/E2E CDF, latency by arrival order, op-family "
+                "breakdown, and decode batch scaling) under "
+                "<output_dir>/plots/summary/. Requires store_plots=True."
+            )
+        },
+    )
     enable_memory_time_series: bool = field(
         default=False,
         metadata={

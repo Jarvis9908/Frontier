@@ -49,7 +49,9 @@ from frontier.metrics.op_trace_utils import (
     build_parallel_context,
     compute_op_trace_meta,
 )
+from frontier.metrics.summary_plots import SUMMARY_DIR
 from frontier.metrics.wandb_utils import get_wandb, require_wandb
+from frontier.metrics import summary_plots
 from frontier.utils.mfu_calculator import MFUCalculator
 from frontier.types import ClusterType
 
@@ -1915,12 +1917,42 @@ class MetricsStore:
         self._write_system_metrics()
         self._write_op_precision_metadata()
         self._write_frontier_stage_batch_ledger()
+        self._store_summary_plots(dir_plot_path)
 
         # Flush and close TraceStore if active
         if self.trace_store:
             self.trace_store.close()
 
         logger.info("Metrics output completed")
+
+    def _store_summary_plots(self, plot_root: str) -> None:
+        """Write the focused summary plots when enabled and plots are on."""
+        if not (
+            getattr(self._config, "store_summary_plots", False)
+            and getattr(self._config, "store_plots", False)
+        ):
+            return
+
+        series_map = {
+            metric.value: dataseries
+            for metric, dataseries in self._request_metrics_time_distributions.items()
+            if metric
+            in (
+                RequestMetricsTimeDistributions.TTFT,
+                RequestMetricsTimeDistributions.TPOT,
+                RequestMetricsTimeDistributions.REQUEST_E2E_TIME,
+            )
+        }
+        ledger_path = os.path.join(
+            self._config.output_dir, "frontier_stage_batch_ledger.jsonl"
+        )
+        if not getattr(self._config, "store_frontier_stage_batch_ledger", True):
+            ledger_path = None
+        summary_plots.write_summary_plots(
+            series_map,
+            ledger_path,
+            os.path.join(plot_root, SUMMARY_DIR),
+        )
 
     def _write_system_metrics(self) -> None:
         """

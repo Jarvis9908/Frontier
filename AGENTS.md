@@ -523,6 +523,7 @@ Output can include:
 - `system_metrics.json`: aggregate sections such as `simulation_metadata`, `ttft_statistics`, `tpot_statistics`, `request_e2e_time_statistics`, `throughput_metrics`, `spec_decode_statistics`, `preemption_statistics`, and `system_architecture_info`.
 - Batch-level statistics when enabled.
 - Optional plots (Plotly).
+- Focused summary plots under `<run_dir>/plots/summary/` when plots are enabled: a combined TTFT/TPOT/E2E CDF, per-request latency by arrival order, prefill/decode op-family time breakdown (from the stage-batch ledger), and decode per-token time by batch size. These act as a quick "table of contents" for the full per-metric plot surface and are enabled by default via `metrics_config.store_summary_plots` (requires `store_plots=True`).
 - Optional Chrome trace output when enabled.
 - Optional `metrics_ground_truth.jsonl` request instrumentation records when `metrics_config.enable_metrics_ground_truth_trace=True`.
 

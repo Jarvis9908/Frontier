@@ -206,6 +206,7 @@ When dummy mode is disabled, Frontier checks the predictor cache. If a needed mo
 | `--metrics_config_store_token_completion_metrics` | Write token completion metrics. |
 | `--metrics_config_store_utilization_metrics` | Write utilization metrics. |
 | `--no-metrics_config_store_plots` | Skip optional Plotly plot export. |
+| `--metrics_config_store_summary_plots` | Write focused summary plots (combined TTFT/TPOT/E2E CDF, latency by arrival order, op-family breakdown, decode batch scaling) under `<output_dir>/plots/summary/`. Requires `store_plots=True`; enabled by default. |
 | `--no-metrics_config_enable_chrome_trace` | Skip Chrome trace output. |
 | `--no-metrics_config_write_json_trace` | Skip JSON event trace output. |
 
@@ -222,6 +223,7 @@ Common files include:
 - `request_metrics.csv` when request metrics are enabled
 - `<cluster>_batch_metrics.csv` when batch metrics are enabled
 - utilization CSVs when utilization metrics are enabled
+- `plots/summary/summary_*.png` when summary plots are enabled (`store_plots=True` by default)
 
 ## Troubleshooting
 
