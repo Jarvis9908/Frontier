@@ -1,0 +1,129 @@
+{
+  "simulation_metadata": {
+    "total_requests": 161,
+    "completed_requests": 161,
+    "system_architecture": "co-location",
+    "server_count": 8
+  },
+  "quantization_config": {
+    "config_path": "model_config",
+    "default_precision": "BF16",
+    "custom_operation_count": 5,
+    "config_hash": "77bcc1fd7665bdd9c6ebe0cb5ca73bf2373916ee78a6ec7b02e23d705378695e"
+  },
+  "ttft_statistics": {
+    "count": 161,
+    "mean": 8000.139676269193,
+    "median": 2915.424730287384,
+    "std": 17200.688881821497,
+    "min": 1146.999999999899,
+    "max": 85266.00257290254,
+    "p50": 2915.424730287384,
+    "p90": 10162.344057917351,
+    "p95": 61716.99599435621,
+    "p99": 84504.18323301662,
+    "unit": "ms"
+  },
+  "tpot_statistics": {
+    "count": 161,
+    "mean": 2415.4692862099023,
+    "median": 1147.3212434289053,
+    "std": 6416.928307403405,
+    "min": 921.313443793963,
+    "max": 45504.206240732856,
+    "p50": 1147.3212434289053,
+    "p90": 1147.9242331431863,
+    "p95": 6452.566905566528,
+    "p99": 45504.206240732856,
+    "unit": "ms",
+    "note": "TPOT is only computed for requests with num_decode_tokens > 1. Computed from 161 out of 161 requests."
+  },
+  "request_e2e_time_statistics": {
+    "count": 161,
+    "mean": 10415.608962479093,
+    "median": 4062.5853520020028,
+    "std": 19966.7827358922,
+    "min": 2068.7953089370426,
+    "max": 86187.40783877716,
+    "p50": 4062.5853520020028,
+    "p90": 16609.408287336977,
+    "p95": 68169.56289992273,
+    "p99": 85649.57447964525,
+    "unit": "ms"
+  },
+  "throughput_metrics": {
+    "total_duration_ms": 163597.99883877716,
+    "total_duration_seconds": 163.59799883877716,
+    "requests_per_second": 0.9841196172494907,
+    "total_tokens_processed": 82754,
+    "total_decode_tokens_generated": 322,
+    "tokens_per_second": 505.8374832662382,
+    "decode_tokens_per_second": 1.9682392344989814
+  },
+  "spec_decode_statistics": {
+    "total_iterations": 0,
+    "total_accepted_drafts": 0,
+    "total_rejected_drafts": 0,
+    "total_committed_tokens": 0,
+    "acceptance_ratio": 0.0,
+    "avg_committed_tokens_per_iteration": 0.0
+  },
+  "prefix_cache_statistics": {
+    "block_size_tokens": 16,
+    "requests": 161,
+    "requests_with_hits": 128,
+    "total_cached_prefill_tokens": 48784,
+    "mean_cached_prefill_tokens": 303.00621118012424,
+    "total_query_blocks": 5152,
+    "total_hit_blocks": 3049,
+    "hit_ratio": 0.5918090062111802
+  },
+  "preemption_statistics": {
+    "total_preemption_events": 0,
+    "total_preempted_requests": 0,
+    "preemption_rate": 0.0,
+    "by_cluster_type": {}
+  },
+  "model_weight_memory": {
+    "MONOLITHIC": {
+      "total_parameters": 12562464768,
+      "total_memory_bytes": 25124929536,
+      "total_memory_gb": 23.3994140625,
+      "memory_utilization_percent": 8.124796549479168,
+      "breakdown": {
+        "attention_parameters": 1567096832,
+        "attention_memory_bytes": 3134193664,
+        "attention_memory_gb": 2.9189453125,
+        "ffn_parameters": 10995367936,
+        "ffn_memory_bytes": 21990735872,
+        "ffn_memory_gb": 20.48046875
+      },
+      "device_info": {
+        "device_type": "THEORETICAL_288G",
+        "total_device_memory_gb": 288.0,
+        "num_replicas": 1,
+        "expert_parallel_size": 64,
+        "moe_tensor_parallel_size": 1
+      }
+    }
+  },
+  "memory_utilization_percent": {
+    "MONOLITHIC": 8.124796549479168
+  },
+  "system_architecture_info": {
+    "system_architecture": "co-location",
+    "cluster_configurations": {
+      "MONOLITHIC": {
+        "num_replicas": 1,
+        "parallel_parameters": {
+          "PP": 1,
+          "ATTN_TP": 8,
+          "MOE_TP": 1,
+          "MOE_EP": 64
+        },
+        "device_type": "THEORETICAL_288G",
+        "model_name": "deepseek-v3"
+      }
+    }
+  }
+}

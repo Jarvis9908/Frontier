@@ -1,0 +1,737 @@
+
+======================================================================
+CLUSTER CONFIGURATION SUMMARY
+======================================================================
+Simulation mode:  online
+System architecture:  co-location
+======================================================================
+Total Clusters: 1
+Total World Size: 64
+Server count: 8
+
+Cluster Type: MONOLITHIC
+   Cluster World Size: 64
+   Num Replicas (Instances): 1
+   Replica World Size: 64
+   Configuration: PP1 ¡Á (Attn_TP8 x Attn_DP8) | (MoE_TP1 x MoE_EP64)
+   Total Expert Num: 256
+   Local Expert Num: 4
+--------------------------------------------------
+======================================================================
+
+INFO 12:02:43 quantization_manager.py:224] Quantization configured from model config: model=deepseek-v3 default=BF16 quant_method=fp8
+INFO 12:02:43 quantization_manager.py:675] Quantization config summary: source=model_config default=BF16 profiling=BF16 custom_ops=5
+INFO 12:02:43 quantization_manager.py:683] Quantization custom operations: ['attn_post_proj', 'attn_pre_proj', 'mlp_down_proj', 'mlp_up_proj', 'moe_grouped_gemm']
+INFO 12:02:43 simulator.py:99] Cluster event logging disabled - no log directory created
+INFO 12:02:43 simulator.py:101] Simulation mode: online
+INFO 12:02:43 simulator.py:104] Running in co-location (monolithic) mode
+INFO 12:02:43 trace_store.py:93] TraceStore initialized at C:\code\Frontier\outputs\deepseek_v3_formal_sensitivity\deepseek_v3\online_serving\s1_b_native_severe_lw1_load0p85_seed102\op_traces.jsonl
+INFO 12:02:43 simulator.py:129] Op-level tracing enabled
+INFO 12:02:43 trace_replay_request_generator.py:173] Loaded trace file C:\code\Frontier\outputs\deepseek_v3_formal_sensitivity\traces\s1\s1_load0p85_reuse75_seed102.csv with 161 requests
+INFO 12:02:43 cc_backend_factory.py:115] Creating AnalyticalCCBackend for cluster_type=monolithic, device_type=theoretical_288g, network_device=theoretical_8gpu, num_devices=64
+INFO 12:02:43 base_cc_backend.py:77] Initialized AnalyticalCCBackend for cluster_type=monolithic, device_type=theoretical_288g, network_device=theoretical_8gpu, num_devices=64
+INFO 12:02:43 analytical_cc_backend.py:65] AnalyticalCCBackend initialized with bandwidth=100.0 Gbps, latency=1.0 us, intra_node_bandwidth=600.0 Gbps
+INFO 12:02:43 base_execution_time_predictor.py:47] ExecutionTimePredictor running in DUMMY mode
+INFO 12:02:43 base_execution_time_predictor.py:48] Using fixed execution time: 1.0ms
+WARNING 12:02:43 base_execution_time_predictor.py:49] DUMMY mode active - predictions are not realistic!
+INFO 12:02:43 quantization_manager.py:224] Quantization configured from model config: model=deepseek-v3 default=BF16 quant_method=fp8
+INFO 12:02:43 sklearn_execution_time_predictor.py:714] [QUANT] Model quant_signature=method=fp8|act=dynamic|serialized=True|block=128x128 cluster=MONOLITHIC
+INFO 12:02:43 sklearn_execution_time_predictor.py:722] [QUANT] Model quantization_config={"activation_scheme": "dynamic", "ignored_layers": [], "is_checkpoint_fp8_serialized": true, "quant_method": "fp8", "weight_block_size": [128, 128]}
+INFO 12:02:43 sklearn_execution_time_predictor.py:745] [QUANT] Op precision map (cluster=MONOLITHIC): {"add": "BF16", "all_to_all": "BF16", "allgather": "BF16", "allreduce": "BF16", "attn_decode": "BF16", "attn_inter_norm": "BF16", "attn_kv_cache_save": "BF16", "attn_mla_decode": "BF16", "attn_mla_decode_q_latent_proj": "BF16", "attn_mla_kv_cache_save": "BF16", "attn_mla_prefill": "BF16", "attn_mla_prefill_kv_up_proj": "BF16", "attn_mla_v_up_proj": "BF16", "attn_post_proj": "FP8", "attn_pre_proj": "FP8", "attn_prefill": "BF16", "attn_rope": "BF16", "attn_wq_proj": "BF16", "broadcast": "BF16", "emb": "BF16", "expert_parallel_communication": "BF16", "input_layernorm": "BF16", "kv_cache_transfer": "BF16", "lm_head_linear": "BF16", "m2n_transfer": "BF16", "mlp_act": "BF16", "mlp_down_proj": "FP8", "mlp_up_proj": "FP8", "moe_gating": "BF16", "moe_gating_linear": "BF16", "moe_gating_routing_topk": "BF16", "moe_grouped_gemm": "FP8", "moe_shuffling": "BF16", "mtp_fusion_proj": "BF16", "post_attention_layernorm": "BF16", "reduce_scatter": "BF16", "send_recv": "BF16", "share_expert_act": "BF16", "share_expert_down_proj": "BF16", "share_expert_up_proj": "BF16"}
+INFO 12:02:43 sklearn_execution_time_predictor.py:750] [QUANT] Op speedup factors (non-1.0): {}
+INFO 12:02:43 sklearn_execution_time_predictor.py:390] Skipped ML model training and prediction cache generation in dummy mode
+INFO 12:02:43 sklearn_moe_execution_time_predictor.py:362] [MoE Routing] Initialized routing allocations for simulation mode: seed=42, num_layers=61
+INFO 12:02:43 simulator.py:238] Simulator: Finish basic initialization. Starting simulation with 1 clusters
+INFO 12:02:43 simulator.py:244] Cluster MONOLITHIC: 1 replicas, device=theoretical_288g
+INFO 12:02:43 simulator.py:253] Sequential processing mode enabled
+INFO 12:02:43 simulator.py:315] Initializing sequential processing mode
+INFO 12:02:43 simulator.py:339] Sequential cluster event logging DISABLED
+INFO 12:02:43 simulator.py:1278] Generated 161 requests
+INFO 12:02:43 simulator.py:344] Sequential mode initialized
+INFO 12:02:43 request.py:1414] [TOKEN-ROLLOUT] req=0 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:44 request.py:1424] [TOKEN-ROLLOUT] req=0 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:44 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=0 completed_at=2.0687953089371436, total_tokens=514
+INFO 12:02:44 request.py:1414] [TOKEN-ROLLOUT] req=1 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:44 request.py:1424] [TOKEN-ROLLOUT] req=1 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:44 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=1 completed_at=4.068795308937151, total_tokens=514
+INFO 12:02:44 request.py:1414] [TOKEN-ROLLOUT] req=2 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:45 request.py:1424] [TOKEN-ROLLOUT] req=2 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:45 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=2 completed_at=6.0687953089371, total_tokens=514
+INFO 12:02:45 request.py:1414] [TOKEN-ROLLOUT] req=3 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:46 request.py:1424] [TOKEN-ROLLOUT] req=3 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:46 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=3 completed_at=8.068795308937093, total_tokens=514
+INFO 12:02:46 request.py:1414] [TOKEN-ROLLOUT] req=4 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:47 request.py:1424] [TOKEN-ROLLOUT] req=4 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:47 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=4 completed_at=10.068795308937043, total_tokens=514
+INFO 12:02:47 request.py:1414] [TOKEN-ROLLOUT] req=5 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:47 request.py:1424] [TOKEN-ROLLOUT] req=5 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:47 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=5 completed_at=12.068795308937043, total_tokens=514
+INFO 12:02:48 request.py:1414] [TOKEN-ROLLOUT] req=6 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:48 request.py:1424] [TOKEN-ROLLOUT] req=6 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:48 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=6 completed_at=14.068795308937043, total_tokens=514
+INFO 12:02:48 request.py:1414] [TOKEN-ROLLOUT] req=7 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:49 request.py:1424] [TOKEN-ROLLOUT] req=7 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:49 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=7 completed_at=16.068795308937045, total_tokens=514
+INFO 12:02:49 request.py:1414] [TOKEN-ROLLOUT] req=8 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:50 request.py:1424] [TOKEN-ROLLOUT] req=8 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:50 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=8 completed_at=18.068795308937155, total_tokens=514
+INFO 12:02:50 request.py:1414] [TOKEN-ROLLOUT] req=9 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:50 request.py:1424] [TOKEN-ROLLOUT] req=9 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:50 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=9 completed_at=20.068795308937155, total_tokens=514
+INFO 12:02:50 request.py:1414] [TOKEN-ROLLOUT] req=10 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:51 request.py:1424] [TOKEN-ROLLOUT] req=10 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:51 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=10 completed_at=22.068795308937155, total_tokens=514
+INFO 12:02:51 request.py:1414] [TOKEN-ROLLOUT] req=11 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:52 request.py:1424] [TOKEN-ROLLOUT] req=11 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:52 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=11 completed_at=24.068795308937155, total_tokens=514
+INFO 12:02:52 request.py:1414] [TOKEN-ROLLOUT] req=12 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:52 request.py:1424] [TOKEN-ROLLOUT] req=12 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:52 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=12 completed_at=26.068795308937155, total_tokens=514
+INFO 12:02:52 request.py:1414] [TOKEN-ROLLOUT] req=13 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:53 request.py:1424] [TOKEN-ROLLOUT] req=13 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:53 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=13 completed_at=28.068795308937155, total_tokens=514
+INFO 12:02:53 request.py:1414] [TOKEN-ROLLOUT] req=14 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:54 request.py:1424] [TOKEN-ROLLOUT] req=14 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:54 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=14 completed_at=30.068795308937155, total_tokens=514
+INFO 12:02:54 request.py:1414] [TOKEN-ROLLOUT] req=15 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:54 request.py:1424] [TOKEN-ROLLOUT] req=15 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:54 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=15 completed_at=32.06879530893717, total_tokens=514
+INFO 12:02:54 request.py:1414] [TOKEN-ROLLOUT] req=16 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:55 request.py:1424] [TOKEN-ROLLOUT] req=16 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:55 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=16 completed_at=34.068795308937155, total_tokens=514
+INFO 12:02:55 request.py:1414] [TOKEN-ROLLOUT] req=17 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:56 request.py:1424] [TOKEN-ROLLOUT] req=17 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:56 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=17 completed_at=36.068795308937155, total_tokens=514
+INFO 12:02:56 request.py:1414] [TOKEN-ROLLOUT] req=18 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:56 request.py:1424] [TOKEN-ROLLOUT] req=18 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:56 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=18 completed_at=38.068795308937155, total_tokens=514
+INFO 12:02:56 request.py:1414] [TOKEN-ROLLOUT] req=19 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:57 request.py:1424] [TOKEN-ROLLOUT] req=19 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:57 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=19 completed_at=40.068795308937155, total_tokens=514
+INFO 12:02:57 request.py:1414] [TOKEN-ROLLOUT] req=20 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:57 request.py:1424] [TOKEN-ROLLOUT] req=20 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:57 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=20 completed_at=42.068795308937155, total_tokens=514
+INFO 12:02:58 request.py:1414] [TOKEN-ROLLOUT] req=21 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:58 request.py:1424] [TOKEN-ROLLOUT] req=21 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:58 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=21 completed_at=44.068795308937155, total_tokens=514
+INFO 12:02:58 request.py:1414] [TOKEN-ROLLOUT] req=22 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:02:59 request.py:1424] [TOKEN-ROLLOUT] req=22 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:02:59 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=22 completed_at=46.068795308937155, total_tokens=514
+INFO 12:02:59 request.py:1414] [TOKEN-ROLLOUT] req=23 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:00 request.py:1424] [TOKEN-ROLLOUT] req=23 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:00 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=23 completed_at=48.068795308937155, total_tokens=514
+INFO 12:03:00 request.py:1414] [TOKEN-ROLLOUT] req=24 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:00 request.py:1424] [TOKEN-ROLLOUT] req=24 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:00 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=24 completed_at=50.068795308937155, total_tokens=514
+INFO 12:03:00 request.py:1414] [TOKEN-ROLLOUT] req=25 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:01 request.py:1424] [TOKEN-ROLLOUT] req=25 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:01 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=25 completed_at=52.068795308937155, total_tokens=514
+INFO 12:03:01 request.py:1414] [TOKEN-ROLLOUT] req=26 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:02 request.py:1424] [TOKEN-ROLLOUT] req=26 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:02 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=26 completed_at=54.068795308937155, total_tokens=514
+INFO 12:03:02 request.py:1414] [TOKEN-ROLLOUT] req=27 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:02 request.py:1424] [TOKEN-ROLLOUT] req=27 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:02 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=27 completed_at=56.068795308937155, total_tokens=514
+INFO 12:03:03 request.py:1414] [TOKEN-ROLLOUT] req=28 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:03 request.py:1424] [TOKEN-ROLLOUT] req=28 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:03 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=28 completed_at=58.068795308937155, total_tokens=514
+INFO 12:03:03 request.py:1414] [TOKEN-ROLLOUT] req=29 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:04 request.py:1424] [TOKEN-ROLLOUT] req=29 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:04 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=29 completed_at=60.068795308937155, total_tokens=514
+INFO 12:03:04 request.py:1414] [TOKEN-ROLLOUT] req=30 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:04 request.py:1424] [TOKEN-ROLLOUT] req=30 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:04 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=30 completed_at=62.068795308937155, total_tokens=514
+INFO 12:03:05 request.py:1414] [TOKEN-ROLLOUT] req=31 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:05 request.py:1424] [TOKEN-ROLLOUT] req=31 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:05 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=31 completed_at=64.06879530893711, total_tokens=514
+INFO 12:03:05 request.py:1414] [TOKEN-ROLLOUT] req=32 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:06 request.py:1424] [TOKEN-ROLLOUT] req=32 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:06 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=32 completed_at=66.06879530893715, total_tokens=514
+INFO 12:03:07 request.py:1414] [TOKEN-ROLLOUT] req=34 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:07 request.py:1414] [TOKEN-ROLLOUT] req=35 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:07 request.py:1414] [TOKEN-ROLLOUT] req=36 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:07 request.py:1414] [TOKEN-ROLLOUT] req=37 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:07 request.py:1414] [TOKEN-ROLLOUT] req=38 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:07 request.py:1414] [TOKEN-ROLLOUT] req=39 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:07 request.py:1414] [TOKEN-ROLLOUT] req=40 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=42 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=50 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1424] [TOKEN-ROLLOUT] req=34 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:08 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=34 completed_at=73.39077062171495, total_tokens=514
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=43 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=51 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1424] [TOKEN-ROLLOUT] req=35 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:08 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=35 completed_at=73.42428462171495, total_tokens=514
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=44 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=52 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1424] [TOKEN-ROLLOUT] req=36 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:08 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=36 completed_at=73.53179362171495, total_tokens=514
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=45 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=53 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1424] [TOKEN-ROLLOUT] req=37 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:08 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=37 completed_at=73.58198262171496, total_tokens=514
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=46 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=54 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1424] [TOKEN-ROLLOUT] req=38 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:08 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=38 completed_at=73.61318162171496, total_tokens=514
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=47 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=55 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1424] [TOKEN-ROLLOUT] req=39 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:08 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=39 completed_at=73.65160062171495, total_tokens=514
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=48 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1414] [TOKEN-ROLLOUT] req=56 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:08 request.py:1424] [TOKEN-ROLLOUT] req=40 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:08 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=40 completed_at=73.70062362171495, total_tokens=514
+INFO 12:03:09 request.py:1414] [TOKEN-ROLLOUT] req=58 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=42 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=42 completed_at=74.53809186514385, total_tokens=514
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=50 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=50 completed_at=74.53809186514385, total_tokens=514
+INFO 12:03:09 request.py:1414] [TOKEN-ROLLOUT] req=59 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=43 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=43 completed_at=74.57160586514385, total_tokens=514
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=51 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=51 completed_at=74.57160586514385, total_tokens=514
+INFO 12:03:09 request.py:1414] [TOKEN-ROLLOUT] req=60 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=44 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=44 completed_at=74.67911486514386, total_tokens=514
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=52 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=52 completed_at=74.67911486514386, total_tokens=514
+INFO 12:03:09 request.py:1414] [TOKEN-ROLLOUT] req=61 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=45 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=45 completed_at=74.72930386514386, total_tokens=514
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=53 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=53 completed_at=74.72930386514386, total_tokens=514
+INFO 12:03:09 request.py:1414] [TOKEN-ROLLOUT] req=62 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=46 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=46 completed_at=74.76050286514386, total_tokens=514
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=54 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=54 completed_at=74.76050286514386, total_tokens=514
+INFO 12:03:09 request.py:1414] [TOKEN-ROLLOUT] req=63 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=47 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=47 completed_at=74.79892186514385, total_tokens=514
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=55 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=55 completed_at=74.79892186514385, total_tokens=514
+INFO 12:03:09 request.py:1414] [TOKEN-ROLLOUT] req=64 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=48 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=48 completed_at=74.84794486514386, total_tokens=514
+INFO 12:03:09 request.py:1424] [TOKEN-ROLLOUT] req=56 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:09 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=56 completed_at=74.84794486514386, total_tokens=514
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=67 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=75 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1424] [TOKEN-ROLLOUT] req=58 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:10 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=58 completed_at=75.68525248685847, total_tokens=514
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=68 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=76 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1424] [TOKEN-ROLLOUT] req=59 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:10 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=59 completed_at=75.71876648685847, total_tokens=514
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=69 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=77 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1424] [TOKEN-ROLLOUT] req=60 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:10 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=60 completed_at=75.82627548685848, total_tokens=514
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=70 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=78 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1424] [TOKEN-ROLLOUT] req=61 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:10 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=61 completed_at=75.87646448685848, total_tokens=514
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=71 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=79 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1424] [TOKEN-ROLLOUT] req=62 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:10 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=62 completed_at=75.90766348685848, total_tokens=514
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=72 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=80 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1424] [TOKEN-ROLLOUT] req=63 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:10 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=63 completed_at=75.94608248685847, total_tokens=514
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=73 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1414] [TOKEN-ROLLOUT] req=81 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:10 request.py:1424] [TOKEN-ROLLOUT] req=64 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:10 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=64 completed_at=75.99510548685848, total_tokens=514
+INFO 12:03:11 request.py:1414] [TOKEN-ROLLOUT] req=83 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=67 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=67 completed_at=76.83257373028738, total_tokens=514
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=75 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=75 completed_at=76.83257373028738, total_tokens=514
+INFO 12:03:11 request.py:1414] [TOKEN-ROLLOUT] req=84 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=68 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=68 completed_at=76.86608773028738, total_tokens=514
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=76 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=76 completed_at=76.86608773028738, total_tokens=514
+INFO 12:03:11 request.py:1414] [TOKEN-ROLLOUT] req=85 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=69 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=69 completed_at=76.97359673028738, total_tokens=514
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=77 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=77 completed_at=76.97359673028738, total_tokens=514
+INFO 12:03:11 request.py:1414] [TOKEN-ROLLOUT] req=86 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=70 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=70 completed_at=77.02378573028739, total_tokens=514
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=78 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=78 completed_at=77.02378573028739, total_tokens=514
+INFO 12:03:11 request.py:1414] [TOKEN-ROLLOUT] req=87 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=71 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=71 completed_at=77.05498473028739, total_tokens=514
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=79 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=79 completed_at=77.05498473028739, total_tokens=514
+INFO 12:03:11 request.py:1414] [TOKEN-ROLLOUT] req=88 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=72 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=72 completed_at=77.09340373028738, total_tokens=514
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=80 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=80 completed_at=77.09340373028738, total_tokens=514
+INFO 12:03:11 request.py:1414] [TOKEN-ROLLOUT] req=89 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=73 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=73 completed_at=77.14242673028738, total_tokens=514
+INFO 12:03:11 request.py:1424] [TOKEN-ROLLOUT] req=81 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:11 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=81 completed_at=77.14242673028738, total_tokens=514
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=91 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=100 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1424] [TOKEN-ROLLOUT] req=83 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:12 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=83 completed_at=77.979734352002, total_tokens=514
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=92 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=101 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1424] [TOKEN-ROLLOUT] req=84 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:12 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=84 completed_at=78.013248352002, total_tokens=514
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=93 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=102 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1424] [TOKEN-ROLLOUT] req=85 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:12 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=85 completed_at=78.120757352002, total_tokens=514
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=94 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=103 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1424] [TOKEN-ROLLOUT] req=86 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:12 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=86 completed_at=78.170946352002, total_tokens=514
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=95 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=104 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1424] [TOKEN-ROLLOUT] req=87 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:12 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=87 completed_at=78.202145352002, total_tokens=514
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=96 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=105 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1424] [TOKEN-ROLLOUT] req=88 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:12 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=88 completed_at=78.240564352002, total_tokens=514
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=97 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1414] [TOKEN-ROLLOUT] req=106 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:12 request.py:1424] [TOKEN-ROLLOUT] req=89 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:12 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=89 completed_at=78.289587352002, total_tokens=514
+INFO 12:03:13 request.py:1414] [TOKEN-ROLLOUT] req=108 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=91 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=91 completed_at=79.1270555954309, total_tokens=514
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=100 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=100 completed_at=79.1270555954309, total_tokens=514
+INFO 12:03:13 request.py:1414] [TOKEN-ROLLOUT] req=109 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=92 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=92 completed_at=79.1605695954309, total_tokens=514
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=101 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=101 completed_at=79.1605695954309, total_tokens=514
+INFO 12:03:13 request.py:1414] [TOKEN-ROLLOUT] req=110 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=93 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=93 completed_at=79.26807859543091, total_tokens=514
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=102 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=102 completed_at=79.26807859543091, total_tokens=514
+INFO 12:03:13 request.py:1414] [TOKEN-ROLLOUT] req=111 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=94 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=94 completed_at=79.31826759543091, total_tokens=514
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=103 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=103 completed_at=79.31826759543091, total_tokens=514
+INFO 12:03:13 request.py:1414] [TOKEN-ROLLOUT] req=112 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=95 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=95 completed_at=79.34946659543091, total_tokens=514
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=104 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=104 completed_at=79.34946659543091, total_tokens=514
+INFO 12:03:13 request.py:1414] [TOKEN-ROLLOUT] req=113 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=96 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=96 completed_at=79.3878855954309, total_tokens=514
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=105 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=105 completed_at=79.3878855954309, total_tokens=514
+INFO 12:03:13 request.py:1414] [TOKEN-ROLLOUT] req=114 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=97 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=97 completed_at=79.4369085954309, total_tokens=514
+INFO 12:03:13 request.py:1424] [TOKEN-ROLLOUT] req=106 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:13 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=106 completed_at=79.4369085954309, total_tokens=514
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=116 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=124 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1424] [TOKEN-ROLLOUT] req=108 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:14 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=108 completed_at=80.27421621714552, total_tokens=514
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=117 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=125 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1424] [TOKEN-ROLLOUT] req=109 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:14 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=109 completed_at=80.30773021714552, total_tokens=514
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=118 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=126 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1424] [TOKEN-ROLLOUT] req=110 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:14 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=110 completed_at=80.41523921714553, total_tokens=514
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=119 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=127 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1424] [TOKEN-ROLLOUT] req=111 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:14 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=111 completed_at=80.46542821714553, total_tokens=514
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=120 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=128 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1424] [TOKEN-ROLLOUT] req=112 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:14 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=112 completed_at=80.49662721714553, total_tokens=514
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=121 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=129 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1424] [TOKEN-ROLLOUT] req=113 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:14 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=113 completed_at=80.53504621714552, total_tokens=514
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=122 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1414] [TOKEN-ROLLOUT] req=130 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:14 request.py:1424] [TOKEN-ROLLOUT] req=114 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:14 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=114 completed_at=80.58406921714553, total_tokens=514
+INFO 12:03:15 request.py:1414] [TOKEN-ROLLOUT] req=33 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:15 request.py:1414] [TOKEN-ROLLOUT] req=133 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:15 request.py:1424] [TOKEN-ROLLOUT] req=116 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:15 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=116 completed_at=81.42153746057443, total_tokens=514
+INFO 12:03:15 request.py:1424] [TOKEN-ROLLOUT] req=124 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:15 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=124 completed_at=81.42153746057443, total_tokens=514
+INFO 12:03:15 request.py:1414] [TOKEN-ROLLOUT] req=134 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:15 request.py:1424] [TOKEN-ROLLOUT] req=117 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:15 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=117 completed_at=81.45505146057442, total_tokens=514
+INFO 12:03:15 request.py:1424] [TOKEN-ROLLOUT] req=125 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:15 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=125 completed_at=81.45505146057442, total_tokens=514
+INFO 12:03:15 request.py:1414] [TOKEN-ROLLOUT] req=135 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:15 request.py:1424] [TOKEN-ROLLOUT] req=118 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:15 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=118 completed_at=81.56256046057443, total_tokens=514
+INFO 12:03:15 request.py:1424] [TOKEN-ROLLOUT] req=126 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:15 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=126 completed_at=81.56256046057443, total_tokens=514
+INFO 12:03:15 request.py:1414] [TOKEN-ROLLOUT] req=136 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:15 request.py:1424] [TOKEN-ROLLOUT] req=119 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:15 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=119 completed_at=81.61274946057443, total_tokens=514
+INFO 12:03:15 request.py:1424] [TOKEN-ROLLOUT] req=127 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:15 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=127 completed_at=81.61274946057443, total_tokens=514
+INFO 12:03:15 request.py:1414] [TOKEN-ROLLOUT] req=137 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:15 request.py:1424] [TOKEN-ROLLOUT] req=120 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:15 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=120 completed_at=81.64394846057444, total_tokens=514
+INFO 12:03:15 request.py:1424] [TOKEN-ROLLOUT] req=128 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:15 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=128 completed_at=81.64394846057444, total_tokens=514
+INFO 12:03:16 request.py:1414] [TOKEN-ROLLOUT] req=138 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:16 request.py:1424] [TOKEN-ROLLOUT] req=121 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:16 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=121 completed_at=81.68236746057443, total_tokens=514
+INFO 12:03:16 request.py:1424] [TOKEN-ROLLOUT] req=129 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:16 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=129 completed_at=81.68236746057443, total_tokens=514
+INFO 12:03:16 request.py:1414] [TOKEN-ROLLOUT] req=139 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:16 request.py:1424] [TOKEN-ROLLOUT] req=122 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:16 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=122 completed_at=81.73139046057443, total_tokens=514
+INFO 12:03:16 request.py:1424] [TOKEN-ROLLOUT] req=130 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:16 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=130 completed_at=81.73139046057443, total_tokens=514
+INFO 12:03:16 request.py:1414] [TOKEN-ROLLOUT] req=41 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:16 request.py:1414] [TOKEN-ROLLOUT] req=49 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:16 request.py:1414] [TOKEN-ROLLOUT] req=57 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:16 request.py:1424] [TOKEN-ROLLOUT] req=33 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:16 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=33 completed_at=82.05321405791736, total_tokens=514
+INFO 12:03:16 request.py:1414] [TOKEN-ROLLOUT] req=141 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:16 request.py:1414] [TOKEN-ROLLOUT] req=149 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:16 request.py:1424] [TOKEN-ROLLOUT] req=133 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:16 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=133 completed_at=82.56869808228905, total_tokens=514
+INFO 12:03:16 request.py:1414] [TOKEN-ROLLOUT] req=142 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:16 request.py:1414] [TOKEN-ROLLOUT] req=150 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:16 request.py:1424] [TOKEN-ROLLOUT] req=134 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:16 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=134 completed_at=82.60221208228904, total_tokens=514
+INFO 12:03:16 request.py:1414] [TOKEN-ROLLOUT] req=143 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:16 request.py:1414] [TOKEN-ROLLOUT] req=151 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:16 request.py:1424] [TOKEN-ROLLOUT] req=135 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:16 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=135 completed_at=82.70972108228905, total_tokens=514
+INFO 12:03:17 request.py:1414] [TOKEN-ROLLOUT] req=144 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:17 request.py:1414] [TOKEN-ROLLOUT] req=152 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:17 request.py:1424] [TOKEN-ROLLOUT] req=136 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:17 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=136 completed_at=82.75991008228905, total_tokens=514
+INFO 12:03:17 request.py:1414] [TOKEN-ROLLOUT] req=145 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:17 request.py:1414] [TOKEN-ROLLOUT] req=153 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:17 request.py:1424] [TOKEN-ROLLOUT] req=137 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:17 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=137 completed_at=82.79110908228905, total_tokens=514
+INFO 12:03:17 request.py:1414] [TOKEN-ROLLOUT] req=146 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:17 request.py:1414] [TOKEN-ROLLOUT] req=154 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:17 request.py:1424] [TOKEN-ROLLOUT] req=138 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:17 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=138 completed_at=82.82952808228904, total_tokens=514
+INFO 12:03:17 request.py:1414] [TOKEN-ROLLOUT] req=147 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:17 request.py:1414] [TOKEN-ROLLOUT] req=155 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:17 request.py:1424] [TOKEN-ROLLOUT] req=139 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:17 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=139 completed_at=82.87855108228905, total_tokens=514
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=145 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=145 completed_at=83.71267496987711, total_tokens=514
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=153 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=153 completed_at=83.71267496987711, total_tokens=514
+INFO 12:03:18 request.py:1414] [TOKEN-ROLLOUT] req=157 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=141 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=141 completed_at=83.71601932571795, total_tokens=514
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=149 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=149 completed_at=83.71601932571795, total_tokens=514
+INFO 12:03:18 request.py:1414] [TOKEN-ROLLOUT] req=158 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=142 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=142 completed_at=83.74953332571795, total_tokens=514
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=150 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=150 completed_at=83.74953332571795, total_tokens=514
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=146 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=146 completed_at=83.7510939698771, total_tokens=514
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=154 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=154 completed_at=83.7510939698771, total_tokens=514
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=147 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=147 completed_at=83.80011696987711, total_tokens=514
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=155 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=155 completed_at=83.80011696987711, total_tokens=514
+INFO 12:03:18 request.py:1414] [TOKEN-ROLLOUT] req=159 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=143 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=143 completed_at=83.85704232571796, total_tokens=514
+INFO 12:03:18 request.py:1424] [TOKEN-ROLLOUT] req=151 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:18 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=151 completed_at=83.85704232571796, total_tokens=514
+INFO 12:03:19 request.py:1414] [TOKEN-ROLLOUT] req=160 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:19 request.py:1424] [TOKEN-ROLLOUT] req=144 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:19 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=144 completed_at=83.90723132571796, total_tokens=514
+INFO 12:03:19 request.py:1424] [TOKEN-ROLLOUT] req=152 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:19 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=152 completed_at=83.90723132571796, total_tokens=514
+INFO 12:03:20 request.py:1424] [TOKEN-ROLLOUT] req=157 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:20 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=157 completed_at=84.63733276951191, total_tokens=514
+INFO 12:03:20 request.py:1424] [TOKEN-ROLLOUT] req=158 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:20 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=158 completed_at=84.67084676951191, total_tokens=514
+INFO 12:03:20 request.py:1424] [TOKEN-ROLLOUT] req=159 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:20 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=159 completed_at=84.77835576951192, total_tokens=514
+INFO 12:03:20 request.py:1424] [TOKEN-ROLLOUT] req=160 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:20 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=160 completed_at=84.82854476951192, total_tokens=514
+INFO 12:03:20 request.py:1414] [TOKEN-ROLLOUT] req=65 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:20 request.py:1424] [TOKEN-ROLLOUT] req=41 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:20 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=41 completed_at=88.50027828733698, total_tokens=514
+INFO 12:03:20 request.py:1424] [TOKEN-ROLLOUT] req=49 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:20 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=49 completed_at=88.50027828733698, total_tokens=514
+INFO 12:03:20 request.py:1424] [TOKEN-ROLLOUT] req=57 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:20 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=57 completed_at=88.50027828733698, total_tokens=514
+INFO 12:03:20 request.py:1414] [TOKEN-ROLLOUT] req=66 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:20 request.py:1414] [TOKEN-ROLLOUT] req=74 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:20 request.py:1414] [TOKEN-ROLLOUT] req=82 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:20 request.py:1424] [TOKEN-ROLLOUT] req=65 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:20 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=65 completed_at=89.64820252048017, total_tokens=514
+INFO 12:03:20 request.py:1414] [TOKEN-ROLLOUT] req=90 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:20 request.py:1424] [TOKEN-ROLLOUT] req=66 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:20 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=66 completed_at=135.15240876121302, total_tokens=514
+INFO 12:03:20 request.py:1424] [TOKEN-ROLLOUT] req=74 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:20 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=74 completed_at=135.15240876121302, total_tokens=514
+INFO 12:03:20 request.py:1424] [TOKEN-ROLLOUT] req=82 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:20 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=82 completed_at=135.15240876121302, total_tokens=514
+INFO 12:03:21 request.py:1414] [TOKEN-ROLLOUT] req=98 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:21 request.py:1414] [TOKEN-ROLLOUT] req=99 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:21 request.py:1414] [TOKEN-ROLLOUT] req=107 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:21 request.py:1424] [TOKEN-ROLLOUT] req=90 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:21 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=90 completed_at=136.3003329943562, total_tokens=514
+INFO 12:03:21 request.py:1414] [TOKEN-ROLLOUT] req=115 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:21 request.py:1424] [TOKEN-ROLLOUT] req=98 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:21 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=98 completed_at=142.75289989992274, total_tokens=514
+INFO 12:03:21 request.py:1424] [TOKEN-ROLLOUT] req=99 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:21 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=99 completed_at=142.75289989992274, total_tokens=514
+INFO 12:03:21 request.py:1424] [TOKEN-ROLLOUT] req=107 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:21 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=107 completed_at=142.75289989992274, total_tokens=514
+INFO 12:03:21 request.py:1414] [TOKEN-ROLLOUT] req=123 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:21 request.py:1414] [TOKEN-ROLLOUT] req=131 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:21 request.py:1414] [TOKEN-ROLLOUT] req=132 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:21 request.py:1424] [TOKEN-ROLLOUT] req=115 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:21 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=115 completed_at=143.90082413306592, total_tokens=514
+INFO 12:03:21 request.py:1414] [TOKEN-ROLLOUT] req=140 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:21 request.py:1424] [TOKEN-ROLLOUT] req=123 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:21 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=123 completed_at=161.52866933975935, total_tokens=514
+INFO 12:03:21 request.py:1424] [TOKEN-ROLLOUT] req=131 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:21 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=131 completed_at=161.52866933975935, total_tokens=514
+INFO 12:03:21 request.py:1424] [TOKEN-ROLLOUT] req=132 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:21 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=132 completed_at=161.52866933975935, total_tokens=514
+INFO 12:03:21 request.py:1414] [TOKEN-ROLLOUT] req=148 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:21 request.py:1414] [TOKEN-ROLLOUT] req=156 cluster=MONOLITHIC decode_progress=1/2 total_progress=513/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 (first decode token after prefill)
+INFO 12:03:21 request.py:1424] [TOKEN-ROLLOUT] req=140 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:21 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=140 completed_at=162.67659357290253, total_tokens=514
+INFO 12:03:22 request.py:1424] [TOKEN-ROLLOUT] req=148 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:22 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=148 completed_at=163.59799883877716, total_tokens=514
+INFO 12:03:22 request.py:1424] [TOKEN-ROLLOUT] req=156 cluster=MONOLITHIC decode_progress=2/2 total_progress=514/514 committed_tokens=1 num_prefill_tokens=512 num_decode_tokens=2 
+INFO 12:03:22 request.py:1468] [TOKEN-ROLLOUT-COMPLETE] req=156 completed_at=163.59799883877716, total_tokens=514
+INFO 12:03:22 simulator.py:717] Sequential simulation ended at: 187.47855458888375s. Writing output...
+INFO 12:03:22 trace_store.py:132] TraceStore closed. Trace written to C:\code\Frontier\outputs\deepseek_v3_formal_sensitivity\deepseek_v3\online_serving\s1_b_native_severe_lw1_load0p85_seed102\op_traces.jsonl
+INFO 12:03:22 simulator.py:1181] Starting metrics output...
+INFO 12:03:22 simulator.py:1182] Output directory: C:\code\Frontier\outputs\deepseek_v3_formal_sensitivity\deepseek_v3\online_serving\s1_b_native_severe_lw1_load0p85_seed102
+INFO 12:03:22 simulator.py:1183] write_metrics=True
+INFO 12:03:22 simulator.py:1184] store_plots=False
+INFO 12:03:22 simulator.py:1185] enable_chrome_trace=True
+INFO 12:03:22 simulator.py:1198] Writing metrics (CSV only, plots disabled)...
+INFO 12:03:22 metrics_store.py:2113] Writing metrics to C:\code\Frontier\outputs\deepseek_v3_formal_sensitivity\deepseek_v3\online_serving\s1_b_native_severe_lw1_load0p85_seed102
+INFO 12:03:22 metrics_store.py:1456] Saving request_metrics.csv: 90 dataseries
+INFO 12:03:22 metrics_store.py:1485] Skipped 2 empty DataFrames
+INFO 12:03:22 metrics_store.py:1497] Starting merge of 88 DataFrames...
+INFO 12:03:22 metrics_store.py:1500] Initial DataFrame: 161 rows ¡Á 2 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 2/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 2/88 complete: 161 ¡ú 161 rows, 3 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 3/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 3/88 complete: 161 ¡ú 161 rows, 4 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 4/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 4/88 complete: 161 ¡ú 161 rows, 5 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 5/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 5/88 complete: 161 ¡ú 161 rows, 6 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 6/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 6/88 complete: 161 ¡ú 161 rows, 7 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 7/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 7/88 complete: 161 ¡ú 161 rows, 8 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 8/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 8/88 complete: 161 ¡ú 161 rows, 9 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 9/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 9/88 complete: 161 ¡ú 161 rows, 10 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 10/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 10/88 complete: 161 ¡ú 161 rows, 11 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 11/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 11/88 complete: 161 ¡ú 161 rows, 12 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 12/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 12/88 complete: 161 ¡ú 161 rows, 13 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 13/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 13/88 complete: 161 ¡ú 161 rows, 14 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 14/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 14/88 complete: 161 ¡ú 161 rows, 15 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 15/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 15/88 complete: 161 ¡ú 161 rows, 16 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 16/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 16/88 complete: 161 ¡ú 161 rows, 17 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 17/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 17/88 complete: 161 ¡ú 161 rows, 18 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 18/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 18/88 complete: 161 ¡ú 161 rows, 19 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 19/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 19/88 complete: 161 ¡ú 161 rows, 20 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 20/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 20/88 complete: 161 ¡ú 161 rows, 21 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 21/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 21/88 complete: 161 ¡ú 161 rows, 22 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 22/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 22/88 complete: 161 ¡ú 161 rows, 23 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 23/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 23/88 complete: 161 ¡ú 161 rows, 24 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 24/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 24/88 complete: 161 ¡ú 161 rows, 25 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 25/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 25/88 complete: 161 ¡ú 161 rows, 26 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 26/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 26/88 complete: 161 ¡ú 161 rows, 27 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 27/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 27/88 complete: 161 ¡ú 161 rows, 28 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 28/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 28/88 complete: 161 ¡ú 161 rows, 29 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 29/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 29/88 complete: 161 ¡ú 161 rows, 30 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 30/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 30/88 complete: 161 ¡ú 161 rows, 31 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 31/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 31/88 complete: 161 ¡ú 161 rows, 32 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 32/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 32/88 complete: 161 ¡ú 161 rows, 33 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 33/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 33/88 complete: 161 ¡ú 161 rows, 34 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 34/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 34/88 complete: 161 ¡ú 161 rows, 35 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 35/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 35/88 complete: 161 ¡ú 161 rows, 36 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 36/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 36/88 complete: 161 ¡ú 161 rows, 37 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 37/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 37/88 complete: 161 ¡ú 161 rows, 38 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 38/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 38/88 complete: 161 ¡ú 161 rows, 39 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 39/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 39/88 complete: 161 ¡ú 161 rows, 40 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 40/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 40/88 complete: 161 ¡ú 161 rows, 41 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 41/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 41/88 complete: 161 ¡ú 161 rows, 42 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 42/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 42/88 complete: 161 ¡ú 161 rows, 43 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 43/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 43/88 complete: 161 ¡ú 161 rows, 44 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 44/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 44/88 complete: 161 ¡ú 161 rows, 45 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 45/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 45/88 complete: 161 ¡ú 161 rows, 46 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 46/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 46/88 complete: 161 ¡ú 161 rows, 47 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 47/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 47/88 complete: 161 ¡ú 161 rows, 48 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 48/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 48/88 complete: 161 ¡ú 161 rows, 49 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 49/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 49/88 complete: 161 ¡ú 161 rows, 50 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 50/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 50/88 complete: 161 ¡ú 161 rows, 51 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 51/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 51/88 complete: 161 ¡ú 161 rows, 52 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 52/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 52/88 complete: 161 ¡ú 161 rows, 53 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 53/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 53/88 complete: 161 ¡ú 161 rows, 54 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 54/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 54/88 complete: 161 ¡ú 161 rows, 55 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 55/88 (shape: (160, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 55/88 complete: 161 ¡ú 161 rows, 56 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 56/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 56/88 complete: 161 ¡ú 161 rows, 57 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 57/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 57/88 complete: 161 ¡ú 161 rows, 58 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 58/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 58/88 complete: 161 ¡ú 161 rows, 59 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 59/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 59/88 complete: 161 ¡ú 161 rows, 60 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 60/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 60/88 complete: 161 ¡ú 161 rows, 61 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 61/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 61/88 complete: 161 ¡ú 161 rows, 62 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 62/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 62/88 complete: 161 ¡ú 161 rows, 63 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 63/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 63/88 complete: 161 ¡ú 161 rows, 64 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 64/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 64/88 complete: 161 ¡ú 161 rows, 65 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 65/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 65/88 complete: 161 ¡ú 161 rows, 66 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 66/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 66/88 complete: 161 ¡ú 161 rows, 67 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 67/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 67/88 complete: 161 ¡ú 161 rows, 68 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 68/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 68/88 complete: 161 ¡ú 161 rows, 69 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 69/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 69/88 complete: 161 ¡ú 161 rows, 70 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 70/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 70/88 complete: 161 ¡ú 161 rows, 71 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 71/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 71/88 complete: 161 ¡ú 161 rows, 72 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 72/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 72/88 complete: 161 ¡ú 161 rows, 73 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 73/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 73/88 complete: 161 ¡ú 161 rows, 74 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 74/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 74/88 complete: 161 ¡ú 161 rows, 75 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 75/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 75/88 complete: 161 ¡ú 161 rows, 76 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 76/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 76/88 complete: 161 ¡ú 161 rows, 77 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 77/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 77/88 complete: 161 ¡ú 161 rows, 78 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 78/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 78/88 complete: 161 ¡ú 161 rows, 79 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 79/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 79/88 complete: 161 ¡ú 161 rows, 80 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 80/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 80/88 complete: 161 ¡ú 161 rows, 81 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 81/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 81/88 complete: 161 ¡ú 161 rows, 82 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 82/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 82/88 complete: 161 ¡ú 161 rows, 83 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 83/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 83/88 complete: 161 ¡ú 161 rows, 84 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 84/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 84/88 complete: 161 ¡ú 161 rows, 85 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 85/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 85/88 complete: 161 ¡ú 161 rows, 86 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 86/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 86/88 complete: 161 ¡ú 161 rows, 87 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 87/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 87/88 complete: 161 ¡ú 161 rows, 88 columns
+INFO 12:03:22 metrics_store.py:1505] Merging DataFrame 88/88 (shape: (161, 2))...
+INFO 12:03:22 metrics_store.py:1510]   Merge 88/88 complete: 161 ¡ú 161 rows, 89 columns
+INFO 12:03:22 metrics_store.py:1519] All merges complete!
+INFO 12:03:22 metrics_store.py:1525] Computing unique Request Id count...
+INFO 12:03:22 metrics_store.py:1531] Final merged DataFrame: 161 rows ¡Á 89 columns (unique Request Id: 161)
+INFO 12:03:22 metrics_store.py:1551] Saved to C:\code\Frontier\outputs\deepseek_v3_formal_sensitivity\deepseek_v3\online_serving\s1_b_native_severe_lw1_load0p85_seed102/request_metrics.csv
+INFO 12:03:22 metrics_store.py:1737] Skipping plots (store_plots=False)
+INFO 12:03:22 metrics_store.py:1739] Request metrics storage completed
+INFO 12:03:22 metrics_store.py:2145] Computing system-level aggregate metrics...
+INFO 12:03:22 metrics_store.py:2637] System metrics written to C:\code\Frontier\outputs\deepseek_v3_formal_sensitivity\deepseek_v3\online_serving\s1_b_native_severe_lw1_load0p85_seed102/system_metrics.json
+INFO 12:03:22 metrics_store.py:2105] Wrote op precision metadata to C:\code\Frontier\outputs\deepseek_v3_formal_sensitivity\deepseek_v3\online_serving\s1_b_native_severe_lw1_load0p85_seed102\op_precision_metadata.csv
+INFO 12:03:22 trace_store.py:132] TraceStore closed. Trace written to C:\code\Frontier\outputs\deepseek_v3_formal_sensitivity\deepseek_v3\online_serving\s1_b_native_severe_lw1_load0p85_seed102\op_traces.jsonl
+INFO 12:03:22 metrics_store.py:2131] Metrics output completed
+INFO 12:03:22 simulator.py:1200] Metrics output completed
+INFO 12:03:22 trace_store.py:132] TraceStore closed. Trace written to C:\code\Frontier\outputs\deepseek_v3_formal_sensitivity\deepseek_v3\online_serving\s1_b_native_severe_lw1_load0p85_seed102\op_traces.jsonl
+INFO 12:03:22 simulator.py:1228] Chrome event trace written
+INFO 12:03:22 trace_store.py:132] TraceStore closed. Trace written to C:\code\Frontier\outputs\deepseek_v3_formal_sensitivity\deepseek_v3\online_serving\s1_b_native_severe_lw1_load0p85_seed102\op_traces.jsonl
+INFO 12:03:22 simulator.py:1237] Op-level trace store closed and flushed
+INFO 12:03:22 simulator.py:1266] Metrics output completed
