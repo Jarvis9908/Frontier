@@ -77,3 +77,22 @@ architectures and hardware that do not exist in the current stack.
   module that estimates operator runtime from hardware specifications, enabling
   studies of future or hypothetical compute hardware without measured
   profiles.
+
+## Trace Debugging & Visibility (completed)
+
+The dedicated implementation plan
+[trace-debug-visibility-plan.md](./trace-debug-visibility-plan.md) is complete:
+
+- **Phase 0 - Unified trace collection**: `frontier_trace.jsonl` with span
+  trees (request -> batch -> stage -> operator), DES event causality, and
+  request lifecycles.
+- **Phase 1 - Standard-format export**: Perfetto / Speedscope / CSV exporters
+  and the `python -m frontier.trace export` CLI.
+- **Phase 2 - Self-contained HTML report**: implemented, but shelved pending UX
+  rework (Perfetto remains the primary viewing surface).
+- **Phase 3 - query / check / diff CLI**: SQLite-backed read-only SQL, 15
+  invariant checks, run-to-run diffing, plus automatic post-simulation checks
+  and pytest integration.
+
+Phase 4 (dynamic replay / step debugging) is a far-term item and has not
+started.

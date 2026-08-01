@@ -33,6 +33,7 @@ Frontier helps researchers and engineers better understand serving system design
 - **Co-located & Disaggregated Serving**: This branch supports monolithic co-location and PDD serving. AFD support is planned for a later public release.
 - **Modern Runtime Optimizations**: Frontier captures production techniques such as CUDA Graph, speculative decoding / MTP, prefix caching, quantization, chunked prefill, and hierarchical caching as part of the scheduler-batch-engine loop. These optimizations change batch shape, memory state, and per-request progress, so Frontier models them as runtime behavior rather than simple speedup factors.
 - **Fidelity**: Frontier combines calibrated operator, communication, transfer, and KV-cache memory models to make simulation results useful for deployment decisions. This helps users compare configurations under SLA constraints, explore large GPU-scale design spaces ex-situ, and avoid conclusions that would be distorted by coarse average-case models.
+- **Trace Debugging & Visibility**: Every run can emit a unified structured trace (`frontier_trace.jsonl`) covering span trees, DES event causality, and request lifecycles. Export it to Perfetto / Speedscope / CSV, query it via SQLite, validate invariants, and diff two runs — see the [trace visibility plan](docs/roadmap/trace-debug-visibility-plan.md).
 
 > AFD serving architecture is intentionally not included in this release and will be available in a later public release.
 
