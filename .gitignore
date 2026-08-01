@@ -193,6 +193,7 @@ outputs/
 node_modules/
 # npm lockfile is a manifest, not a test artifact
 !tests/jsdom/package-lock.json
+!tests/jsdom/package.json
 wandb
 train.zip
 profiling_outputs

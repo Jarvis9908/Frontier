@@ -1,0 +1,12 @@
+{
+  "name": "frontier-trace-report-jsdom-tests",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Headless jsdom smoke tests for the self-contained HTML trace report.",
+  "scripts": {
+    "verify": "node verify_report.js"
+  },
+  "devDependencies": {
+    "jsdom": "^30.0.1"
+  }
+}
