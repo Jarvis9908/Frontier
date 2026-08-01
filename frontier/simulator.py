@@ -1224,6 +1224,11 @@ class Simulator:
         # Structured trace data is complete once the simulation loop ends;
         # close it before metrics/plot output so trace data is never lost
         # if a later output step raises.
+        structured_trace_path = (
+            self._structured_trace_recorder.path
+            if self._structured_trace_recorder is not None
+            else None
+        )
         self._close_structured_trace_recorder()
 
         logger.info("Starting metrics output...")
@@ -1313,6 +1318,12 @@ class Simulator:
 
         logger.info("Metrics output completed")
 
+        if (
+            structured_trace_path is not None
+            and self._config.metrics_config.enable_structured_trace_check
+        ):
+            self._run_structured_trace_check(structured_trace_path)
+
     def _add_event(self, event: BaseEvent) -> None:
         heapq.heappush(self._event_queue, (event._priority_number, event))
 
@@ -1332,6 +1343,39 @@ class Simulator:
             )
         finally:
             self._structured_trace_recorder = None
+
+    def _run_structured_trace_check(self, trace_path: str) -> None:
+        """Run invariant checks on the finished structured trace (Phase 3).
+
+        The check report is always written; the simulation only fails when
+        ``structured_trace_check_fail_on_error`` is set and rules report
+        errors. Check infrastructure failures never break metrics output.
+        """
+        from frontier.trace.check import checks_failed, write_trace_check_report
+
+        try:
+            payload = write_trace_check_report(trace_path)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.error(
+                f"Structured trace check could not run: {exc}", exc_info=True
+            )
+            return
+        failed = payload["failed"]
+        warned = payload["warned"]
+        logger.info(
+            "Structured trace check written to %s (failed=%s warned=%s)",
+            payload["path"],
+            failed,
+            warned,
+        )
+        if (
+            failed
+            and self._config.metrics_config.structured_trace_check_fail_on_error
+        ):
+            raise RuntimeError(
+                f"Structured trace check failed: {', '.join(failed)}; "
+                f"see {payload['path']}"
+            )
 
     def _init_event_queue(self) -> None:
         with self._profiler.profile("request_generation"):

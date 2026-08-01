@@ -365,3 +365,47 @@ def format_checks(results: List[Dict[str, Any]], show: int = 5) -> str:
         if result["count"] > show:
             lines.append(f"    ... and {result['count'] - show} more")
     return "\n".join(lines)
+
+
+def write_trace_check_report(
+    trace_path: str,
+    output_path: Optional[str] = None,
+    show: int = 10,
+) -> Dict[str, Any]:
+    """Build the trace database, run all checks, and write trace_checks.json.
+
+    Used by the simulator post-run hook and by scripts. Returns the payload
+    dict (including the written path under ``path``).
+    """
+    from frontier.trace.db import connect_database
+
+    run_dir = os.path.dirname(trace_path)
+    conn = connect_database(trace_path)
+    try:
+        results = run_checks(conn, run_dir=run_dir)
+    finally:
+        conn.close()
+
+    if output_path is None:
+        output_path = os.path.join(run_dir, "trace_checks.json")
+    payload = {
+        "path": output_path,
+        "trace": os.path.basename(trace_path),
+        "summary": {result["id"]: result["status"] for result in results},
+        "failed": [result["id"] for result in results if result["status"] == "FAIL"],
+        "warned": [result["id"] for result in results if result["status"] == "WARN"],
+        "results": [
+            {
+                "id": result["id"],
+                "level": result["level"],
+                "name": result["name"],
+                "status": result["status"],
+                "count": result["count"],
+                "violations": result["violations"][:show],
+            }
+            for result in results
+        ],
+    }
+    with open(output_path, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+    return payload

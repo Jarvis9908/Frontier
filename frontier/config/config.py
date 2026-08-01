@@ -1124,6 +1124,24 @@ class MetricsConfig:
         default="frontier_trace.jsonl",
         metadata={"help": "Output filename for the unified structured trace."},
     )
+    enable_structured_trace_check: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Run invariant checks on the structured trace after the "
+                "simulation finishes and write trace_checks.json."
+            )
+        },
+    )
+    structured_trace_check_fail_on_error: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Fail the simulation (non-zero exit) when structured trace "
+                "checks report errors."
+            )
+        },
+    )
     trace_output_file: str = field(
         default="op_traces.jsonl",
         metadata={"help": "Output filename for op-level traces."},
