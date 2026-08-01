@@ -22,6 +22,8 @@ from frontier.events import (
 from frontier.logger import init_logger
 from frontier.metrics import MetricsStore
 from frontier.metrics.trace_store import TraceStore
+from frontier.trace.recorder import TraceRecorder
+from frontier.trace.schema import EventRecord
 from frontier.request_generator import RequestGeneratorRegistry
 from frontier.scheduler.global_scheduler.base_global_scheduler import (
     BaseGlobalScheduler,
@@ -54,6 +56,8 @@ class Simulator:
 
         self._event_trace = []
         self._event_chrome_trace = []
+        self._event_producer_map: Dict[int, Optional[int]] = {}
+        self._structured_trace_recorder: Optional[TraceRecorder] = None
         self._all_requests = []
         self._requests_by_session_id = {}
         self._checkpoint_export_completed = False
@@ -128,10 +132,27 @@ class Simulator:
             )
             logger.info("Op-level tracing enabled")
 
+        # Initialize structured trace recorder if enabled
+        if self._config.metrics_config.enable_structured_trace:
+            self._structured_trace_recorder = TraceRecorder(
+                output_dir=self._config.metrics_config.output_dir,
+                filename=self._config.metrics_config.structured_trace_output_file,
+                enabled=True,
+            )
+            self._structured_trace_recorder.initialize(
+                {
+                    "sys_arch": self._config.sys_arch,
+                    "simulation_mode": self._config.simulation_mode,
+                    "clusters": [c.name for c in self._clusters.keys()],
+                }
+            )
+            logger.info("Structured trace enabled")
+
         self._metric_store = MetricsStore(
             simulation_config=self._config,
             cluster_configs=cluster_configs,
             trace_store=self._trace_store,
+            trace_recorder=self._structured_trace_recorder,
         )
         self._request_generator = RequestGeneratorRegistry.get(
             self._config.request_generator_config.get_type(),
@@ -617,6 +638,10 @@ class Simulator:
                     event_details = self._extract_sequential_event_details(
                         event, log_cluster_type
                     )
+                    if event_details is None:
+                        event_details = {}
+                    event_details["sim_time"] = self._time
+                    event_details["event_time"] = event.time
                     event_logger.log_event_start(
                         event_type_name,
                         str(event.id),
@@ -639,6 +664,25 @@ class Simulator:
                     raise
                 event_duration = time_module.perf_counter() - event_start
                 self._profiler.record_event_processing(event_type_name, event_duration)
+                if self._structured_trace_recorder is not None:
+                    produced_event_ids = [
+                        child.id for child in (new_events or [])
+                    ]
+                    self._structured_trace_recorder.record_event(
+                        EventRecord(
+                            event_id=event.id,
+                            time=event.time,
+                            event_type=event.__class__.__name__,
+                            producer_event_id=self._event_producer_map.get(
+                                event.id
+                            ),
+                            produced_event_ids=produced_event_ids or None,
+                            handle_duration_ms=event_duration * 1000.0,
+                            attrs=event.to_dict(),
+                        )
+                    )
+                    for child in new_events or []:
+                        self._event_producer_map[child.id] = event.id
                 if event_logger is not None:
                     complete_details = dict(event_details or {})
                     complete_details.update(event.to_dict())
@@ -706,6 +750,7 @@ class Simulator:
                     logger_instance.write_summary()
             if self._trace_store:
                 self._trace_store.close()
+            self._close_structured_trace_recorder()
             raise RuntimeError(report)
 
         if self._sequential_event_loggers:
@@ -1176,6 +1221,11 @@ class Simulator:
             logger.info(f"Inter-cluster communication stats: {comm_stats}")
 
     def _write_output(self) -> None:
+        # Structured trace data is complete once the simulation loop ends;
+        # close it before metrics/plot output so trace data is never lost
+        # if a later output step raises.
+        self._close_structured_trace_recorder()
+
         logger.info("Starting metrics output...")
         logger.info(f"Output directory: {self._config.metrics_config.output_dir}")
         logger.info(f"write_metrics={self._config.metrics_config.write_metrics}")
@@ -1269,6 +1319,19 @@ class Simulator:
     def _add_events(self, events: List[BaseEvent]) -> None:
         for event in events:
             self._add_event(event)
+
+    def _close_structured_trace_recorder(self) -> None:
+        """Flush and close the structured trace recorder (idempotent)."""
+        if self._structured_trace_recorder is None:
+            return
+        try:
+            self._structured_trace_recorder.close()
+        except Exception as exc:  # pragma: no cover - defensive cleanup
+            logger.error(
+                f"Error closing structured trace recorder: {exc}", exc_info=True
+            )
+        finally:
+            self._structured_trace_recorder = None
 
     def _init_event_queue(self) -> None:
         with self._profiler.profile("request_generation"):

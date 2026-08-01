@@ -1111,6 +1111,19 @@ class MetricsConfig:
         default=False,
         metadata={"help": "Enable detailed op-level tracing (output to JSONL)."},
     )
+    enable_structured_trace: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Write a unified structured trace (span tree + DES event "
+                "causality + request lifecycle) to a single JSONL file."
+            )
+        },
+    )
+    structured_trace_output_file: str = field(
+        default="frontier_trace.jsonl",
+        metadata={"help": "Output filename for the unified structured trace."},
+    )
     trace_output_file: str = field(
         default="op_traces.jsonl",
         metadata={"help": "Output filename for op-level traces."},
@@ -1233,6 +1246,9 @@ class MetricsConfig:
         self.run_id = validate_run_id(self.run_id)
         self.trace_output_file = validate_output_filename(
             self.trace_output_file, "trace_output_file"
+        )
+        self.structured_trace_output_file = validate_output_filename(
+            self.structured_trace_output_file, "structured_trace_output_file"
         )
         self.metrics_ground_truth_trace_file = validate_output_filename(
             self.metrics_ground_truth_trace_file, "metrics_ground_truth_trace_file"

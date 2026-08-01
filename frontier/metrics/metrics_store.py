@@ -49,6 +49,8 @@ from frontier.metrics.op_trace_utils import (
     build_parallel_context,
     compute_op_trace_meta,
 )
+from frontier.trace.recorder import TraceRecorder
+from frontier.trace.schema import SpanRecord, build_span_id
 from frontier.metrics.summary_plots import SUMMARY_DIR
 from frontier.metrics.wandb_utils import get_wandb, require_wandb
 from frontier.metrics import summary_plots
@@ -209,10 +211,12 @@ class MetricsStore:
         simulation_config: SimulationConfig,
         cluster_configs: Dict[ClusterType, ClusterConfig],
         trace_store: Optional["TraceStore"] = None,
+        trace_recorder: Optional["TraceRecorder"] = None,
     ) -> None:
         self._simulation_config = simulation_config
         self._config = self._simulation_config.metrics_config
         self._trace_store = trace_store
+        self._trace_recorder = trace_recorder
         self._last_request_arrived_at = None
 
         # Completion tracking for termination logic
@@ -474,7 +478,11 @@ class MetricsStore:
             cluster_type: Type of cluster (PREFILL, DECODE_ATTN, DECODE_FFN, etc.)
             request_ids: List of request IDs in the batch (for traceability)
         """
-        if not self._trace_store or not self._config.enable_op_level_tracing:
+        legacy_trace_enabled = (
+            self._trace_store is not None and self._config.enable_op_level_tracing
+        )
+        structured_trace_enabled = self._trace_recorder is not None
+        if not legacy_trace_enabled and not structured_trace_enabled:
             return
 
         from frontier.metrics.trace_store import TraceEvent
@@ -533,6 +541,19 @@ class MetricsStore:
             "parallel_context": parallel_context,
         }
 
+        structured_stage_id = int(getattr(batch_stage, "pipeline_stage", 0) or 0)
+        structured_batch_id = getattr(batch_stage, "batch_id", None)
+        if structured_batch_id is None:
+            structured_batch_id = getattr(batch_stage, "_batch_id", None)
+        structured_op_seq = 0
+        structured_stage_span_id = build_span_id(
+            "STAGE",
+            cluster=cluster_name,
+            replica_id=replica_id,
+            batch_id=structured_batch_id,
+            stage_id=structured_stage_id,
+        )
+
         def emit(
             op_type: str,
             op_name: str,
@@ -541,7 +562,7 @@ class MetricsStore:
             extra_meta: dict = None,
         ):
             """Helper to emit a single trace event and advance cursor."""
-            nonlocal cursor_ms
+            nonlocal cursor_ms, structured_op_seq
             if duration_ms <= 0:
                 return  # Skip zero-duration ops
 
@@ -568,7 +589,36 @@ class MetricsStore:
                 layer_id=layer_id,
                 meta=meta,
             )
-            self._trace_store.log_event(event)
+            if legacy_trace_enabled:
+                self._trace_store.log_event(event)
+            if structured_trace_enabled:
+                span_kind = "COMM" if op_type == "COMM" else "OP"
+                span_id = build_span_id(
+                    span_kind,
+                    cluster=cluster_name,
+                    replica_id=replica_id,
+                    batch_id=structured_batch_id,
+                    stage_id=structured_stage_id,
+                    seq=structured_op_seq,
+                )
+                structured_op_seq += 1
+                self._trace_recorder.record_span(
+                    SpanRecord(
+                        span_id=span_id,
+                        kind=span_kind,
+                        name=op_name,
+                        ts=cursor_ms / 1000.0,
+                        dur_ms=duration_ms,
+                        parent_span_id=structured_stage_span_id,
+                        cluster=cluster_name,
+                        replica_id=replica_id,
+                        stage_id=structured_stage_id,
+                        layer_id=layer_id if layer_id >= 0 else None,
+                        batch_id=structured_batch_id,
+                        request_ids=list(request_ids) if request_ids else None,
+                        attrs={"op_type": op_type, **meta},
+                    )
+                )
             cursor_ms += duration_ms
 
         def emit_related_collective_wait_traces() -> None:
@@ -732,6 +782,37 @@ class MetricsStore:
             execution_time.process_model_outputs_time,
         )
         emit("OVERHEAD", "ray_comm_time", execution_time.ray_comm_time)
+
+        if structured_trace_enabled:
+            self._trace_recorder.record_span(
+                SpanRecord(
+                    span_id=structured_stage_span_id,
+                    kind="STAGE",
+                    name=f"stage:{structured_stage_id}",
+                    ts=time,
+                    dur_ms=cursor_ms - time * 1000.0,
+                    cluster=cluster_name,
+                    replica_id=replica_id,
+                    stage_id=structured_stage_id,
+                    batch_id=structured_batch_id,
+                    request_ids=list(request_ids) if request_ids else None,
+                    attrs={
+                        "model_time_ms": getattr(
+                            execution_time, "model_time_ms", None
+                        ),
+                        "total_time_ms": getattr(
+                            execution_time, "total_time", None
+                        )
+                        * 1e3
+                        if getattr(execution_time, "total_time", None) is not None
+                        else None,
+                        "num_layers": num_layers,
+                        "num_tokens": int(sum(batch_stage.num_tokens)),
+                        "parallel_context": parallel_context,
+                        "model_name": model_name,
+                    },
+                )
+            )
 
     def _should_expand_layers(
         self, cluster_type: ClusterType, request_ids: List[str] = None
@@ -2665,6 +2746,57 @@ class MetricsStore:
         # Mark as recorded to prevent duplicate recording
         request._end_metrics_recorded = True
 
+        if self._trace_recorder is not None:
+            request_attrs = {
+                "num_prefill_tokens": int(
+                    getattr(request, "num_prefill_tokens", 0) or 0
+                ),
+                "num_decode_tokens": int(
+                    getattr(request, "num_decode_tokens", 0) or 0
+                ),
+                "prefill_completed_at": float(
+                    getattr(request, "prefill_completed_at", 0.0) or 0.0
+                ),
+                "decode_first_token_completed_at": float(
+                    getattr(
+                        request, "decode_first_token_completed_at", 0.0
+                    )
+                    or 0.0
+                ),
+                "completed_at": float(
+                    getattr(request, "completed_at", 0.0) or 0.0
+                ),
+                "ttft_ms": float(getattr(request, "ttft", 0.0) or 0.0) * 1000.0,
+                "tpot_ms": float(getattr(request, "tpot", 0.0) or 0.0) * 1000.0,
+                "waiting_time_total_s": float(
+                    request.get_total_waiting_time()
+                    if hasattr(request, "get_total_waiting_time")
+                    else 0.0
+                ),
+                "preemption_count": int(
+                    getattr(request, "num_preemptions", 0) or 0
+                ),
+            }
+            self._trace_recorder.record_span(
+                SpanRecord(
+                    span_id=build_span_id(
+                        "REQUEST", request_id=str(request.id)
+                    ),
+                    kind="REQUEST",
+                    name=f"request:{request.id}",
+                    ts=float(request.arrived_at),
+                    dur_ms=(
+                        float(
+                            getattr(request, "e2e_time", None)
+                            or (request.completed_at - request.arrived_at)
+                        )
+                        * 1000.0
+                    ),
+                    request_ids=[str(request.id)],
+                    attrs=request_attrs,
+                )
+            )
+
         self._request_completion_metrics_time_series[
             RequestCompletionMetricsTimeSeries.REQUEST_COMPLETION
         ].put(request.completed_at, 1)
@@ -4330,7 +4462,11 @@ class MetricsStore:
         kv_cache_size_bytes: int,
         transfer_info: Any,
     ) -> None:
-        if self._trace_store and self._config.enable_op_level_tracing:
+        legacy_trace_enabled = (
+            self._trace_store is not None and self._config.enable_op_level_tracing
+        )
+        structured_trace_enabled = self._trace_recorder is not None
+        if legacy_trace_enabled or structured_trace_enabled:
             from frontier.metrics.trace_store import TraceEvent
 
             batch_id = transfer_info.batch.id if transfer_info.batch else None
@@ -4378,7 +4514,36 @@ class MetricsStore:
                 target_cluster=target_cluster_type.name,
                 meta=transfer_meta,
             )
-            self._trace_store.log_event(event)
+            if legacy_trace_enabled:
+                self._trace_store.log_event(event)
+            if structured_trace_enabled:
+                transfer_request_ids = list(
+                    str(req.id) for req in transfer_info.batch.requests
+                ) if transfer_info.batch and transfer_info.batch.requests else []
+                self._trace_recorder.record_span(
+                    SpanRecord(
+                        span_id=build_span_id(
+                            "TRANSFER",
+                            cluster=transfer_info.source_cluster_type.name,
+                            batch_id=batch_id,
+                            seq=int(self._kv_cache_transfer_metrics["transfer_count"]),
+                        ),
+                        kind="TRANSFER",
+                        name="kv_cache_transfer",
+                        ts=time,
+                        dur_ms=float(transfer_info.transfer_time_ms),
+                        cluster=transfer_info.source_cluster_type.name,
+                        replica_id=source_replica_id,
+                        batch_id=batch_id,
+                        request_ids=transfer_request_ids or None,
+                        target_cluster=target_cluster_type.name,
+                        attrs={
+                            "kv_cache_size_bytes": int(kv_cache_size_bytes),
+                            "source_dp_id": int(source_dp_id),
+                            **transfer_meta,
+                        },
+                    )
+                )
 
         if not self._config.write_metrics:
             return
