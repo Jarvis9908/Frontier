@@ -1,0 +1,1068 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__FRONTIER_TITLE__</title>
+<style>
+:root {
+  --bg: #f7f8fa;
+  --panel: #ffffff;
+  --border: #d9dde3;
+  --text: #1f2329;
+  --muted: #6b7280;
+  --accent: #2563eb;
+  --accent-soft: #dbeafe;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; height: 100%; }
+body {
+  font: 13px/1.45 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  color: var(--text); background: var(--bg); overflow: hidden;
+}
+#app { display: flex; flex-direction: column; height: 100vh; }
+header {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+}
+header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+.spacer { flex: 1; }
+.btn {
+  border: 1px solid var(--border); background: #fff; color: var(--text);
+  border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 12px;
+}
+.btn:hover { background: #f0f2f5; }
+.btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.btn:disabled { opacity: .45; cursor: default; }
+input[type=text], select, input[type=number] {
+  border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; font-size: 12px;
+}
+input[type=range] { width: 220px; }
+label.chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
+  border: 1px solid var(--border); border-radius: 999px; background: #fff; cursor: pointer;
+  font-size: 12px; user-select: none;
+}
+label.chip input { margin: 0; }
+#tabs {
+  display: flex; gap: 2px; padding: 0 14px; background: var(--panel);
+  border-bottom: 1px solid var(--border);
+}
+#tabs .tab {
+  border: none; background: none; padding: 8px 14px; cursor: pointer; font-size: 13px;
+  color: var(--muted); border-bottom: 2px solid transparent;
+}
+#tabs .tab.active { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+#main { flex: 1; display: flex; min-height: 0; }
+#view { flex: 1; min-width: 0; position: relative; overflow: auto; background: var(--panel); }
+#timeline-wrap { position: absolute; inset: 0; overflow: hidden; }
+#timeline { display: block; width: 100%; height: 100%; }
+#tooltip {
+  position: absolute; pointer-events: none; z-index: 30; display: none;
+  max-width: 420px; background: rgba(30, 35, 41, .94); color: #fff;
+  border-radius: 6px; padding: 6px 10px; font-size: 12px; white-space: pre;
+  box-shadow: 0 2px 10px rgba(0,0,0,.2);
+}
+#details {
+  width: 340px; min-width: 300px; border-left: 1px solid var(--border);
+  background: var(--panel); overflow-y: auto; padding: 12px 14px;
+}
+#details h3 { margin: 0 0 8px; font-size: 13px; }
+#details .kv { display: grid; grid-template-columns: 120px 1fr; gap: 2px 8px; }
+#details .kv div:nth-child(odd) { color: var(--muted); word-break: break-all; }
+#details .kv div:nth-child(even) { word-break: break-all; }
+#details .section { margin: 10px 0 4px; font-weight: 600; color: var(--muted); font-size: 12px; }
+#details pre { background: #f6f8fa; border: 1px solid var(--border); border-radius: 6px; padding: 8px; overflow: auto; font-size: 11px; max-height: 320px; }
+.panel-tab { display: none; height: 100%; overflow: auto; }
+.panel-tab.active { display: block; }
+#stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; padding: 14px; }
+.stat { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.stat .k { color: var(--muted); font-size: 12px; }
+.stat .v { font-size: 18px; font-weight: 600; margin-top: 2px; }
+table { border-collapse: collapse; width: 100%; font-size: 12px; }
+th, td { border-bottom: 1px solid var(--border); padding: 5px 8px; text-align: left; white-space: nowrap; }
+th { position: sticky; top: 0; background: #f0f2f5; }
+tr.row { cursor: pointer; }
+tr.row:hover { background: #f6f8fa; }
+tr.row.selected { background: var(--accent-soft); }
+#flame { padding: 14px; }
+.frow { display: flex; align-items: center; gap: 8px; margin-bottom: 3px; cursor: pointer; }
+.fname { width: 260px; text-align: right; font-family: ui-monospace, Consolas, monospace; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fbar { height: 16px; border-radius: 3px; background: #60a5fa; min-width: 2px; }
+.fmeta { color: var(--muted); font-size: 11px; width: 130px; }
+#events-tab { display: flex; flex-direction: column; height: 100%; }
+#events-table-wrap { flex: 1; overflow: auto; }
+#pager { padding: 8px 14px; display: flex; gap: 8px; align-items: center; }
+.muted { color: var(--muted); }
+#statusbar {
+  padding: 4px 14px; background: var(--panel); border-top: 1px solid var(--border);
+  font-size: 12px; color: var(--muted); display: flex; gap: 16px; align-items: center;
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1 id="report-title">__FRONTIER_TITLE__</h1>
+    <span class="muted" id="meta-label"></span>
+    <span class="spacer"></span>
+    <input type="text" id="search" placeholder="搜索算子名…" style="width:180px">
+    <span id="kind-chips"></span>
+    <span id="lane-chips"></span>
+    <input type="text" id="req-filter" placeholder="请求 ID 过滤，逗号分隔" style="width:170px">
+  </header>
+  <div id="tabs">
+    <button class="tab active" data-tab="timeline">时间轴</button>
+    <button class="tab" data-tab="overview">概览</button>
+    <button class="tab" data-tab="flame">火焰图</button>
+    <button class="tab" data-tab="requests">请求</button>
+    <button class="tab" data-tab="events">事件</button>
+  </div>
+  <div id="main">
+    <div id="view">
+      <div id="timeline-wrap">
+        <canvas id="timeline"></canvas>
+      </div>
+      <div class="panel-tab" id="overview-tab">
+        <div id="stats"></div>
+      </div>
+      <div class="panel-tab" id="flame-tab"><div id="flame"></div></div>
+      <div class="panel-tab" id="requests-tab"><div style="padding:14px"><table id="requests-table"></table></div></div>
+      <div class="panel-tab" id="events-tab">
+        <div id="events-table-wrap"><table id="events-table"></table></div>
+        <div id="pager">
+          <button class="btn" id="page-prev">上一页</button>
+          <span id="page-info"></span>
+          <button class="btn" id="page-next">下一页</button>
+          <span class="spacer"></span>
+          <input type="text" id="event-type-filter" placeholder="按事件类型过滤">
+        </div>
+      </div>
+      <div id="tooltip"></div>
+    </div>
+    <aside id="details">
+      <h3>详情</h3>
+      <div id="details-body"><span class="muted">点击时间轴中的 span 或事件查看详情。</span></div>
+    </aside>
+  </div>
+  <div id="statusbar">
+    <button class="btn" id="play-btn" title="播放/暂停 (空格)">▶ 播放</button>
+    <button class="btn" id="step-prev" title="上一个事件">⏮ 事件</button>
+    <button class="btn" id="step-next" title="下一个事件">事件 ⏭</button>
+    <select id="speed">
+      <option value="0.5">0.5x</option>
+      <option value="1" selected>1x</option>
+      <option value="2">2x</option>
+      <option value="5">5x</option>
+      <option value="10">10x</option>
+    </select>
+    <input type="range" id="scrubber" min="0" max="100" step="0.01" value="0">
+    <span id="time-label">0 ms</span>
+    <span class="spacer"></span>
+    <span id="active-label"></span>
+  </div>
+</div>
+<script id="trace-data" type="application/json">__FRONTIER_TRACE_DATA__</script>
+<script>
+"use strict";
+const DATA = JSON.parse(document.getElementById("trace-data").textContent);
+const S = DATA.strings || [];
+const ATTRS = DATA.attrs || [];
+const K = {REQUEST:0, STAGE:1, OP:2, COMM:3, TRANSFER:4};
+const KIND_NAMES = ["REQUEST", "STAGE", "OP", "COMM", "TRANSFER"];
+const LABEL_W = 150;
+const TIME_AXIS_H = 24;
+const LANE_H = 30;
+const SPANS = DATA.spans || [];
+const EVENTS = DATA.events || [];
+const PRODUCED = DATA.producedIndices || [];
+const REQS = DATA.requests || [];
+const MIN_T = DATA.stats && DATA.stats.minTsMs != null ? DATA.stats.minTsMs : 0;
+const MAX_T = DATA.stats && DATA.stats.maxTsMs != null ? DATA.stats.maxTsMs : MIN_T + 1;
+
+function fmtMs(v) {
+  if (v == null) return "-";
+  if (v < 1000) return v.toFixed(2) + " ms";
+  if (v < 60000) return (v / 1000).toFixed(3) + " s";
+  return (v / 60000).toFixed(2) + " min";
+}
+function pct(vals, p) { return vals && vals[p] != null ? fmtMs(vals[p]) : "-"; }
+
+const state = {
+  viewStart: MIN_T, viewEnd: MAX_T,
+  simTime: MIN_T,
+  playing: false, speed: 1,
+  selected: null, hover: null,
+  search: "", kinds: new Set([K.STAGE, K.OP, K.COMM, K.TRANSFER]),
+  lanes: new Set(), requests: new Set(),
+  tab: "timeline", eventPage: 0, eventTypeFilter: "",
+  lastFrame: 0,
+};
+
+// ---- lane model -----------------------------------------------------------
+const spanLanes = new Map();
+for (let i = 0; i < SPANS.length; i++) {
+  const sp = SPANS[i];
+  if (sp[0] === K.REQUEST) continue;
+  const key = sp[2] + ":" + sp[3];
+  if (!spanLanes.has(key)) {
+    spanLanes.set(key, {id: key, label: (sp[2] >= 0 ? S[sp[2]] : "?") + ":replica" + sp[3], spans: []});
+  }
+  spanLanes.get(key).spans.push(i);
+}
+const lanes = [
+  {id: "requests", label: "Requests", spans: []},
+  {id: "events", label: "DES Events", spans: []},
+];
+for (const entry of spanLanes.values()) {
+  entry.spans.sort((a, b) => SPANS[a][7] - SPANS[b][7]);
+  lanes.push(entry);
+}
+for (const l of lanes) state.lanes.add(l.id);
+
+const requestOrder = REQS.map((_, i) => i).sort((a, b) => REQS[a].ts_ms - REQS[b].ts_ms);
+const eventOrder = EVENTS.map((_, i) => i).sort((a, b) => EVENTS[a][1] - EVENTS[b][1]);
+
+// ---- helpers --------------------------------------------------------------
+function laneKeyOfSpan(sp) { return sp[2] + ":" + sp[3]; }
+function spanVisible(i) {
+  const sp = SPANS[i];
+  if (!state.kinds.has(sp[0])) return false;
+  if (!state.lanes.has(laneKeyOfSpan(sp))) return false;
+  if (state.search) {
+    const name = S[sp[1]] || "";
+    if (name.toLowerCase().indexOf(state.search.toLowerCase()) < 0) return false;
+  }
+  if (state.requests.size) {
+    const ids = sp[10] >= 0 ? S[sp[10]].split("|") : [];
+    if (!ids.some(r => state.requests.has(r) || state.requests.has("request:" + r))) return false;
+  }
+  return true;
+}
+function eventVisible(i) {
+  if (!state.eventTypeFilter) return true;
+  return (DATA.eventTypes[EVENTS[i][2]] || "").toLowerCase().includes(state.eventTypeFilter.toLowerCase());
+}
+function attrObj(idx) {
+  if (idx == null || idx < 0 || idx >= ATTRS.length) return null;
+  try { return JSON.parse(ATTRS[idx]); } catch (e) { return null; }
+}
+function nameOfSpan(i) { return S[SPANS[i][1]] || "?"; }
+
+// binary search over span arrays (sorted by ts): first index with start > t
+function upperBoundSpans(arr, t) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (SPANS[arr[mid]][7] <= t) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+// binary search over event order (sorted by ts): first index with ts > t
+function upperBoundEvents(arr, t) {
+  let lo = 0, hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (EVENTS[arr[mid]][1] <= t) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+function spansAt(arr, t) {
+  const out = [];
+  const pos = upperBoundSpans(arr, t);
+  for (let i = pos - 1; i >= 0; i--) {
+    const sp = SPANS[arr[i]];
+    if (sp[7] + sp[8] < t) break;
+    if (spanVisible(arr[i])) out.push(arr[i]);
+  }
+  return out;
+}
+function laneY(index) { return 4 + index * LANE_H; }
+
+// ---- canvas / timeline -----------------------------------------------------
+const canvas = document.getElementById("timeline");
+const ctx = canvas.getContext("2d");
+const wrap = document.getElementById("timeline-wrap");
+
+function resizeCanvas() {
+  const rect = wrap.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(100, Math.floor(rect.width * dpr));
+  canvas.height = Math.max(100, Math.floor(rect.height * dpr));
+  canvas.style.width = rect.width + "px";
+  canvas.style.height = rect.height + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  draw();
+}
+function timeToX(t) {
+  const w = canvas.width / (window.devicePixelRatio || 1);
+  const range = state.viewEnd - state.viewStart || 1;
+  return LABEL_W + ((t - state.viewStart) / range) * (w - LABEL_W);
+}
+function xToTime(x) {
+  const w = canvas.width / (window.devicePixelRatio || 1);
+  const range = state.viewEnd - state.viewStart || 1;
+  return state.viewStart + ((x - LABEL_W) / (w - LABEL_W)) * range;
+}
+function opColor(name) {
+  if (!name) return "#94a3b8";
+  if (name.indexOf("allreduce") >= 0) return "#e07b7b";
+  if (name.indexOf("attn") === 0) return "#3b82f6";
+  if (name.indexOf("mlp") === 0) return "#22c55e";
+  if (name.indexOf("layernorm") >= 0) return "#a855f7";
+  if (name.indexOf("kv_cache") >= 0 || name.indexOf("kvcache") >= 0) return "#06b6d4";
+  return "#f59e0b";
+}
+function eventColor(type) {
+  if (!type) return "#94a3b8";
+  if (type.indexOf("RequestArrival") >= 0) return "#22c55e";
+  if (type.indexOf("Schedule") >= 0) return "#3b82f6";
+  if (type.indexOf("BatchStage") >= 0) return "#a855f7";
+  if (type.indexOf("BatchEnd") >= 0) return "#f59e0b";
+  return "#94a3b8";
+}
+
+function drawGrid(range) {
+  const w = canvas.width / (window.devicePixelRatio || 1);
+  const h = canvas.height / (window.devicePixelRatio || 1);
+  let step = 1;
+  const target = range / 8;
+  for (const unit of [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 60000, 300000]) {
+    if (unit >= target) { step = unit; break; }
+  }
+  ctx.strokeStyle = "#e5e7eb";
+  ctx.fillStyle = "#9ca3af";
+  ctx.font = "11px sans-serif";
+  ctx.textAlign = "center";
+  ctx.beginPath();
+  const first = Math.floor(state.viewStart / step) * step;
+  for (let t = first; t <= state.viewEnd + step * 0.5; t += step) {
+    const x = timeToX(t);
+    if (x < LABEL_W || x > w) continue;
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, h - TIME_AXIS_H);
+  }
+  ctx.stroke();
+  for (let t = first; t <= state.viewEnd + step * 0.5; t += step) {
+    const x = timeToX(t);
+    if (x < LABEL_W || x > w) continue;
+    ctx.fillText(fmtMs(t), x, h - 8);
+  }
+}
+
+function drawLaneLabels(h) {
+  ctx.textAlign = "left";
+  lanes.forEach((lane, i) => {
+    const y = laneY(i) + LANE_H / 2 + 4;
+    ctx.fillStyle = i % 2 ? "#f3f4f6" : "#fafafa";
+    ctx.fillRect(0, laneY(i) - 6, LABEL_W, LANE_H);
+    ctx.strokeStyle = "#eef0f3";
+    ctx.strokeRect(0, laneY(i) - 6, LABEL_W, LANE_H);
+    ctx.fillStyle = lane.id === "events" ? "#9ca3af" : "#374151";
+    ctx.font = "12px sans-serif";
+    ctx.fillText(lane.label, 8, y);
+  });
+}
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.width / dpr, h = canvas.height / dpr;
+  ctx.clearRect(0, 0, w, h);
+  const range = state.viewEnd - state.viewStart || 1;
+  drawGrid(range);
+
+  // lane backgrounds
+  lanes.forEach((lane, i) => {
+    if (lane.id === "requests" || lane.id === "events") return;
+    if (!state.lanes.has(lane.id)) return;
+    ctx.fillStyle = i % 2 ? "#f9fafb" : "#fcfcfd";
+    ctx.fillRect(LABEL_W, laneY(i) - 6, w - LABEL_W, LANE_H);
+  });
+
+  // request bars
+  if (state.lanes.has("requests")) {
+    requestOrder.forEach(ri => {
+      const r = REQS[ri];
+      const x0 = timeToX(r.ts_ms), x1 = timeToX(r.ts_ms + r.dur_ms);
+      ctx.fillStyle = state.requests.size && !state.requests.has(r.name) ? "rgba(99,102,241,.25)" : "rgba(99,102,241,.75)";
+      ctx.fillRect(x0, laneY(0) + 6, Math.max(1, x1 - x0), 14);
+    });
+  }
+
+  // spans per lane
+  for (let li = 2; li < lanes.length; li++) {
+    const lane = lanes[li];
+    if (!state.lanes.has(lane.id)) continue;
+    const yTop = laneY(li);
+    const lo = upperBoundSpans(lane.spans, state.viewStart) - 1;
+    const hi = upperBoundSpans(lane.spans, state.viewEnd) + 1;
+    for (let k = Math.max(0, lo); k < Math.min(lane.spans.length, hi); k++) {
+      const i = lane.spans[k];
+      const sp = SPANS[i];
+      if (!spanVisible(i)) continue;
+      const x0 = timeToX(sp[7]), x1 = timeToX(sp[7] + sp[8]);
+      if (x1 < LABEL_W || x0 > w) continue;
+      if (sp[0] === K.STAGE) {
+        ctx.fillStyle = "rgba(148,163,184,.30)";
+        ctx.fillRect(Math.max(LABEL_W, x0), yTop + 2, Math.max(1, x1 - x0), 4);
+      } else {
+        const color = sp[0] === K.TRANSFER ? "#f59e0b" : opColor(S[sp[1]]);
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.92;
+        ctx.fillRect(Math.max(LABEL_W, x0), yTop + 8, Math.max(1, x1 - x0), 13);
+        ctx.globalAlpha = 1;
+      }
+    }
+  }
+
+  // event ticks
+  if (state.lanes.has("events")) {
+    const lo = upperBoundEvents(eventOrder, state.viewStart) - 1;
+    const hi = upperBoundEvents(eventOrder, state.viewEnd) + 1;
+    for (let k = Math.max(0, lo); k < Math.min(eventOrder.length, hi); k++) {
+      const ei = eventOrder[k];
+      const ev = EVENTS[ei];
+      const x = timeToX(ev[1]);
+      if (x < LABEL_W || x > w) continue;
+      if (state.eventTypeFilter && !eventVisible(ei)) continue;
+      ctx.fillStyle = eventColor(DATA.eventTypes[ev[2]]);
+      ctx.fillRect(x, laneY(1) + 4, 2, 14);
+    }
+  }
+
+  drawLaneLabels(h);
+
+  // playback cursor + active highlight
+  const px = timeToX(state.simTime);
+  if (px >= LABEL_W && px <= w) {
+    ctx.strokeStyle = "#ef4444";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, h - TIME_AXIS_H);
+    ctx.stroke();
+    ctx.lineWidth = 1;
+    for (let li = 2; li < lanes.length; li++) {
+      const lane = lanes[li];
+      if (!state.lanes.has(lane.id)) continue;
+      const active = spansAt(lane.spans, state.simTime);
+      active.forEach(i => {
+        const sp = SPANS[i];
+        if (sp[0] === K.STAGE) return;
+        const x0 = timeToX(sp[7]), x1 = timeToX(sp[7] + sp[8]);
+        ctx.strokeStyle = "#111827";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(x0, laneY(li) + 7, Math.max(1, x1 - x0), 15);
+        ctx.lineWidth = 1;
+      });
+    }
+  }
+
+  // hover highlight
+  if (state.hover) {
+    const hx = timeToX(state.hover.t);
+    const hy = laneY(state.hover.laneIdx);
+    ctx.strokeStyle = "#2563eb";
+    ctx.lineWidth = 1.5;
+    if (state.hover.kind === "event") {
+      ctx.beginPath();
+      ctx.moveTo(hx, hy + 2); ctx.lineTo(hx, hy + 18);
+      ctx.stroke();
+    } else {
+      ctx.strokeRect(hx, hy + 4, Math.max(1, timeToX(state.hover.end) - hx), 20);
+    }
+    ctx.lineWidth = 1;
+  }
+}
+
+// ---- interactions ----------------------------------------------------------
+let drag = null;
+canvas.addEventListener("mousedown", e => {
+  if (e.button !== 0) return;
+  drag = {x: e.clientX, start: state.viewStart, end: state.viewEnd};
+});
+window.addEventListener("mousemove", e => {
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX - rect.left, y = e.clientY - rect.top;
+  if (drag) {
+    const w = canvas.width / (window.devicePixelRatio || 1);
+    const range = state.viewEnd - state.viewStart;
+    const dx = (drag.x - e.clientX) / (w - LABEL_W) * range;
+    state.viewStart = drag.start + dx;
+    state.viewEnd = drag.end + dx;
+    draw();
+    return;
+  }
+  const t = xToTime(x);
+  const laneIdx = Math.floor((y - 4) / LANE_H);
+  state.hover = hitTest(x, t, laneIdx, y);
+  drawTooltip(e.clientX, e.clientY);
+  draw();
+});
+window.addEventListener("mouseup", () => { drag = null; });
+canvas.addEventListener("click", e => {
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX - rect.left, y = e.clientY - rect.top;
+  const t = xToTime(x);
+  const laneIdx = Math.floor((y - 4) / LANE_H);
+  const hit = hitTest(x, t, laneIdx, y);
+  if (!hit) { state.selected = null; renderDetails(); draw(); return; }
+  if (hit.kind === "event") {
+    state.selected = {type: "event", index: hit.index};
+  } else if (hit.kind === "request") {
+    state.selected = {type: "request", index: hit.index};
+  } else {
+    state.selected = {type: "span", index: hit.index};
+  }
+  renderDetails();
+  draw();
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const t = xToTime(x);
+  const range = state.viewEnd - state.viewStart;
+  const factor = e.deltaY > 0 ? 1.25 : 0.8;
+  const newRange = Math.max(0.05, Math.min((MAX_T - MIN_T) || 1, range * factor));
+  const frac = (t - state.viewStart) / (range || 1);
+  state.viewStart = t - frac * newRange;
+  state.viewEnd = state.viewStart + newRange;
+  draw();
+}, {passive: false});
+canvas.addEventListener("dblclick", () => {
+  state.viewStart = MIN_T; state.viewEnd = MAX_T; draw();
+});
+canvas.addEventListener("mouseleave", () => { state.hover = null; draw(); });
+
+function hitTest(x, t, laneIdx, y) {
+  if (x < LABEL_W) return null;
+  if (laneIdx < 0 || laneIdx >= lanes.length) return null;
+  const lane = lanes[laneIdx];
+  if (lane.id === "events") {
+    const pxRange = (state.viewEnd - state.viewStart) / (canvas.width / (window.devicePixelRatio || 1) - LABEL_W);
+    const thresh = 8 * pxRange;
+    let best = null, bestD = thresh;
+    const lo = upperBoundEvents(eventOrder, t) - 1;
+    for (let k = Math.max(0, lo - 1); k < Math.min(eventOrder.length, lo + 2); k++) {
+      const ei = eventOrder[k];
+      if (state.eventTypeFilter && !eventVisible(ei)) continue;
+      const d = Math.abs(EVENTS[ei][1] - t);
+      if (d <= bestD) { bestD = d; best = ei; }
+    }
+    if (best != null) {
+      state.hover = {kind: "event", index: best, t: EVENTS[best][1], laneIdx};
+      return {kind: "event", index: best};
+    }
+    return null;
+  }
+  if (lane.id === "requests") {
+    const hit = requestOrder.find(ri => {
+      const r = REQS[ri];
+      return t >= r.ts_ms && t <= r.ts_ms + r.dur_ms && y >= laneY(0) + 4 && y <= laneY(0) + 22;
+    });
+    if (hit != null) {
+      state.hover = {kind: "request", index: hit, t: REQS[hit].ts_ms, laneIdx};
+      return {kind: "request", index: hit};
+    }
+    return null;
+  }
+  const found = spansAt(lane.spans, t);
+  if (!found.length) return null;
+  let best = found[0], bestDur = SPANS[best][8];
+  for (const i of found) {
+    if (SPANS[i][8] < bestDur) { best = i; bestDur = SPANS[i][8]; }
+  }
+  state.hover = {kind: "span", index: best, t: SPANS[best][7], end: SPANS[best][7] + SPANS[best][8], laneIdx};
+  return {kind: "span", index: best};
+}
+
+function drawTooltip(cx, cy) {
+  const tip = document.getElementById("tooltip");
+  const h = state.hover;
+  if (!h) { tip.style.display = "none"; return; }
+  let text = "";
+  if (h.kind === "event") {
+    const ev = EVENTS[h.index];
+    text = DATA.eventTypes[ev[2]] + "\nevent_id=" + ev[0] + "  t=" + fmtMs(ev[1])
+      + "\nhandle=" + ev[6].toFixed(4) + " ms";
+  } else if (h.kind === "request") {
+    const r = REQS[h.index];
+    text = r.name + "\narrived=" + fmtMs(r.ts_ms) + "  dur=" + fmtMs(r.dur_ms);
+  } else {
+    const sp = SPANS[h.index];
+    text = nameOfSpan(h.index) + "  [" + KIND_NAMES[sp[0]] + "]\n"
+      + "t=" + fmtMs(sp[7]) + "  dur=" + fmtMs(sp[8])
+      + "  batch=" + sp[4] + "  stage=" + sp[5] + "  layer=" + sp[6]
+      + (sp[10] >= 0 ? "\nrequests=" + S[sp[10]] : "");
+    const attrs = attrObj(sp[11]);
+    if (attrs && attrs.num_tokens != null) text += "\ntokens=" + JSON.stringify(attrs.num_tokens);
+  }
+  tip.textContent = text;
+  tip.style.display = "block";
+  const vw = document.getElementById("view");
+  const vrect = vw.getBoundingClientRect();
+  let lx = cx - vrect.left + 14, ly = cy - vrect.top + 14;
+  if (lx + 300 > vrect.width) lx = cx - vrect.left - 320;
+  if (ly + 120 > vrect.height) ly = cy - vrect.top - 100;
+  tip.style.left = lx + "px";
+  tip.style.top = ly + "px";
+}
+
+// ---- playback --------------------------------------------------------------
+const scrubber = document.getElementById("scrubber");
+const timeLabel = document.getElementById("time-label");
+const activeLabel = document.getElementById("active-label");
+const playBtn = document.getElementById("play-btn");
+
+function setSimTime(t) {
+  state.simTime = Math.max(MIN_T, Math.min(MAX_T, t));
+  scrubber.value = ((state.simTime - MIN_T) / Math.max(0.0001, MAX_T - MIN_T)) * 100;
+  timeLabel.textContent = fmtMs(state.simTime);
+  let active = 0;
+  for (let li = 2; li < lanes.length; li++) {
+    if (!state.lanes.has(lanes[li].id)) continue;
+    active += spansAt(lanes[li].spans, state.simTime).filter(i => SPANS[i][0] !== K.STAGE).length;
+  }
+  activeLabel.textContent = "活跃 span: " + active;
+  const range = state.viewEnd - state.viewStart;
+  if (state.simTime < state.viewStart + range * 0.1) {
+    const d = state.viewStart + range * 0.1 - state.simTime;
+    state.viewStart -= d; state.viewEnd -= d;
+  } else if (state.simTime > state.viewEnd - range * 0.1) {
+    const d = state.simTime - (state.viewEnd - range * 0.1);
+    state.viewStart += d; state.viewEnd += d;
+  }
+  draw();
+}
+scrubber.addEventListener("input", () => {
+  const frac = parseFloat(scrubber.value) / 100;
+  setSimTime(MIN_T + frac * (MAX_T - MIN_T));
+});
+playBtn.addEventListener("click", () => togglePlay());
+function togglePlay() {
+  state.playing = !state.playing;
+  playBtn.textContent = state.playing ? "⏸ 暂停" : "▶ 播放";
+  playBtn.classList.toggle("active", state.playing);
+  if (state.playing) { state.lastFrame = performance.now(); requestAnimationFrame(tick); }
+}
+function tick(now) {
+  if (!state.playing) return;
+  const dt = (now - state.lastFrame) / 1000;
+  state.lastFrame = now;
+  setSimTime(state.simTime + dt * state.speed * 1000);
+  if (state.simTime >= MAX_T) togglePlay();
+  else requestAnimationFrame(tick);
+}
+document.getElementById("speed").addEventListener("change", e => { state.speed = parseFloat(e.target.value); });
+document.getElementById("step-prev").addEventListener("click", () => stepEvent(-1));
+document.getElementById("step-next").addEventListener("click", () => stepEvent(1));
+function stepEvent(dir) {
+  const idx = eventOrder.findIndex(i => dir > 0 ? EVENTS[i][1] > state.simTime + 1e-6 : EVENTS[i][1] < state.simTime - 1e-6);
+  if (idx < 0) return;
+  const target = dir > 0 ? idx : idx - 1;
+  const ei = eventOrder[Math.max(0, Math.min(eventOrder.length - 1, target))];
+  setSimTime(EVENTS[ei][1]);
+  state.selected = {type: "event", index: ei};
+  renderDetails();
+}
+
+// ---- filters ---------------------------------------------------------------
+const searchInput = document.getElementById("search");
+searchInput.addEventListener("input", () => { state.search = searchInput.value.trim(); refreshAll(); });
+const reqFilter = document.getElementById("req-filter");
+reqFilter.addEventListener("input", () => {
+  const parts = reqFilter.value.split(",").map(s => s.trim()).filter(Boolean);
+  state.requests = new Set(parts);
+  refreshAll();
+});
+function buildChips() {
+  const kindChips = document.getElementById("kind-chips");
+  kindChips.textContent = "";
+  [K.STAGE, K.OP, K.COMM, K.TRANSFER].forEach(kind => {
+    const label = document.createElement("label");
+    label.className = "chip";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = state.kinds.has(kind);
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.kinds.add(kind); else state.kinds.delete(kind);
+      refreshAll();
+    });
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(KIND_NAMES[kind]));
+    kindChips.appendChild(label);
+  });
+  const laneChips = document.getElementById("lane-chips");
+  laneChips.textContent = "";
+  lanes.slice(2).forEach(lane => {
+    const label = document.createElement("label");
+    label.className = "chip";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = state.lanes.has(lane.id);
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.lanes.add(lane.id); else state.lanes.delete(lane.id);
+      refreshAll();
+    });
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(lane.label));
+    laneChips.appendChild(label);
+  });
+}
+
+// ---- overview --------------------------------------------------------------
+function renderOverview() {
+  const st = DATA.stats || {};
+  const rq = st.requests || {};
+  const cards = [
+    ["请求数", st.counts ? st.counts.REQUEST : 0],
+    ["Span 总数", st.spanTotal],
+    ["DES 事件数", st.eventTotal],
+    ["仿真时长", fmtMs((st.maxTsMs || 0) - (st.minTsMs || 0))],
+    ["TTFT 均值", pct(rq.ttft_ms, "avg")],
+    ["TTFT p95", pct(rq.ttft_ms, "p95")],
+    ["TPOT 均值", pct(rq.tpot_ms, "avg")],
+    ["E2E 均值", pct(rq.e2e_ms, "avg")],
+    ["抢占次数", st.requests ? st.requests.preemptions : 0],
+  ];
+  const box = document.getElementById("stats");
+  box.textContent = "";
+  cards.forEach(([k, v]) => {
+    const div = document.createElement("div");
+    div.className = "stat";
+    const kd = document.createElement("div"); kd.className = "k"; kd.textContent = k;
+    const vd = document.createElement("div"); vd.className = "v"; vd.textContent = v;
+    div.appendChild(kd); div.appendChild(vd);
+    box.appendChild(div);
+  });
+}
+
+// ---- flame graph -----------------------------------------------------------
+function renderFlame() {
+  const box = document.getElementById("flame");
+  box.textContent = "";
+  const agg = new Map();
+  for (let i = 0; i < SPANS.length; i++) {
+    const sp = SPANS[i];
+    if (sp[0] !== K.OP && sp[0] !== K.COMM) continue;
+    if (!spanVisible(i)) continue;
+    const name = nameOfSpan(i);
+    const cur = agg.get(name) || [0, 0];
+    cur[0] += sp[8]; cur[1] += 1;
+    agg.set(name, cur);
+  }
+  const rows = Array.from(agg.entries()).sort((a, b) => b[1][0] - a[1][0]);
+  if (!rows.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "无匹配的算子";
+    box.appendChild(empty);
+    return;
+  }
+  const maxTotal = rows[0][1][0] || 1;
+  rows.forEach(([name, [ms, count]]) => {
+    const row = document.createElement("div");
+    row.className = "frow";
+    const n = document.createElement("div");
+    n.className = "fname"; n.textContent = name; n.title = name;
+    const bar = document.createElement("div");
+    bar.className = "fbar";
+    bar.style.width = Math.max(2, (ms / maxTotal) * 600) + "px";
+    const meta = document.createElement("div");
+    meta.className = "fmeta";
+    meta.textContent = fmtMs(ms) + " × " + count;
+    row.appendChild(n); row.appendChild(bar); row.appendChild(meta);
+    row.addEventListener("click", () => {
+      searchInput.value = name;
+      state.search = name;
+      switchTab("timeline");
+      refreshAll();
+    });
+    box.appendChild(row);
+  });
+}
+
+// ---- requests tab ----------------------------------------------------------
+function renderRequests() {
+  const table = document.getElementById("requests-table");
+  table.textContent = "";
+  const thead = document.createElement("thead");
+  const htr = document.createElement("tr");
+  ["请求", "到达", "完成", "时长", "TTFT", "TPOT", "prefill", "decode", "抢占"].forEach(h => {
+    const th = document.createElement("th"); th.textContent = h; htr.appendChild(th);
+  });
+  thead.appendChild(htr);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  requestOrder.forEach(ri => {
+    const r = REQS[ri];
+    const attrs = attrObj(SPANS[r.span_idx][11]);
+    const tr = document.createElement("tr");
+    tr.className = "row";
+    if (state.selected && state.selected.type === "request" && state.selected.index === ri) tr.classList.add("selected");
+    const cells = [
+      r.name, fmtMs(r.ts_ms),
+      attrs && attrs.completed_at != null ? fmtMs(attrs.completed_at * 1000) : "-",
+      fmtMs(r.dur_ms),
+      attrs && attrs.ttft_ms != null ? fmtMs(attrs.ttft_ms) : "-",
+      attrs && attrs.tpot_ms != null ? fmtMs(attrs.tpot_ms) : "-",
+      attrs && attrs.num_prefill_tokens != null ? attrs.num_prefill_tokens : "-",
+      attrs && attrs.num_decode_tokens != null ? attrs.num_decode_tokens : "-",
+      attrs && attrs.preemption_count != null ? attrs.preemption_count : 0,
+    ];
+    cells.forEach(c => {
+      const td = document.createElement("td"); td.textContent = c; tr.appendChild(td);
+    });
+    tr.addEventListener("click", () => {
+      state.selected = {type: "request", index: ri};
+      reqFilter.value = r.name;
+      state.requests = new Set([r.name]);
+      state.viewStart = Math.min(state.viewStart, r.ts_ms - 50);
+      state.viewEnd = Math.max(state.viewEnd, r.ts_ms + r.dur_ms + 50);
+      renderDetails(); renderRequests(); refreshAll();
+    });
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+}
+
+// ---- events tab ------------------------------------------------------------
+const PAGE = 200;
+function renderEvents() {
+  const table = document.getElementById("events-table");
+  table.textContent = "";
+  const thead = document.createElement("thead");
+  const htr = document.createElement("tr");
+  ["时间", "事件类型", "event_id", "producer", "produced", "handle(ms)"].forEach(h => {
+    const th = document.createElement("th"); th.textContent = h; htr.appendChild(th);
+  });
+  thead.appendChild(htr);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  const filtered = eventOrder.filter(eventVisible);
+  const pages = Math.max(1, Math.ceil(filtered.length / PAGE));
+  const page = Math.min(state.eventPage, pages - 1);
+  const slice = filtered.slice(page * PAGE, (page + 1) * PAGE);
+  slice.forEach(ei => {
+    const ev = EVENTS[ei];
+    const tr = document.createElement("tr");
+    tr.className = "row";
+    if (state.selected && state.selected.type === "event" && state.selected.index === ei) tr.classList.add("selected");
+    const producerId = ev[3] >= 0 ? EVENTS[ev[3]][0] : "-";
+    const produced = [];
+    for (let k = ev[4]; k < ev[5]; k++) produced.push(EVENTS[PRODUCED[k]][0]);
+    const cells = [
+      fmtMs(ev[1]), DATA.eventTypes[ev[2]] || "?", ev[0], producerId,
+      produced.length ? produced.join(",") : "-", ev[6].toFixed(4),
+    ];
+    cells.forEach(c => {
+      const td = document.createElement("td"); td.textContent = c; tr.appendChild(td);
+    });
+    tr.addEventListener("click", () => {
+      state.selected = {type: "event", index: ei};
+      setSimTime(ev[1]);
+      renderEvents(); renderDetails();
+    });
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  document.getElementById("page-info").textContent =
+    "第 " + (page + 1) + " / " + pages + " 页（共 " + filtered.length + " 条，页 " + PAGE + " 条）";
+}
+document.getElementById("page-prev").addEventListener("click", () => {
+  state.eventPage = Math.max(0, state.eventPage - 1); renderEvents();
+});
+document.getElementById("page-next").addEventListener("click", () => {
+  state.eventPage += 1; renderEvents();
+});
+document.getElementById("event-type-filter").addEventListener("input", e => {
+  state.eventTypeFilter = e.target.value.trim(); state.eventPage = 0; renderEvents(); draw();
+});
+
+// ---- details ---------------------------------------------------------------
+function kvRow(k, v) {
+  const kd = document.createElement("div"); kd.textContent = k;
+  const vd = document.createElement("div"); vd.textContent = v;
+  return [kd, vd];
+}
+function renderDetails() {
+  const body = document.getElementById("details-body");
+  body.textContent = "";
+  const sel = state.selected;
+  if (!sel) {
+    const span = document.createElement("span");
+    span.className = "muted";
+    span.textContent = "点击时间轴中的 span 或事件查看详情。";
+    body.appendChild(span);
+    return;
+  }
+  if (sel.type === "span") {
+    const sp = SPANS[sel.index];
+    const h = document.createElement("div");
+    h.className = "kv";
+    kvRow("名称", nameOfSpan(sel.index)).forEach(el => h.appendChild(el));
+    kvRow("类型", KIND_NAMES[sp[0]]).forEach(el => h.appendChild(el));
+    kvRow("cluster", sp[2] >= 0 ? S[sp[2]] : "-").forEach(el => h.appendChild(el));
+    kvRow("replica", sp[3]).forEach(el => h.appendChild(el));
+    kvRow("batch", sp[4]).forEach(el => h.appendChild(el));
+    kvRow("stage", sp[5]).forEach(el => h.appendChild(el));
+    kvRow("layer", sp[6]).forEach(el => h.appendChild(el));
+    kvRow("开始", fmtMs(sp[7])).forEach(el => h.appendChild(el));
+    kvRow("时长", fmtMs(sp[8])).forEach(el => h.appendChild(el));
+    if (sp[10] >= 0) kvRow("请求", S[sp[10]]).forEach(el => h.appendChild(el));
+    body.appendChild(h);
+    const attrs = attrObj(sp[11]);
+    if (attrs) {
+      const sec = document.createElement("div"); sec.className = "section"; sec.textContent = "attrs";
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(attrs, null, 2);
+      body.appendChild(sec); body.appendChild(pre);
+    }
+    if (sp[9] >= 0) {
+      const sec = document.createElement("div"); sec.className = "section"; sec.textContent = "父 span";
+      const btn = document.createElement("button"); btn.className = "btn";
+      btn.textContent = nameOfSpan(sp[9]);
+      btn.addEventListener("click", () => {
+        state.selected = {type: "span", index: sp[9]};
+        renderDetails();
+      });
+      body.appendChild(sec); body.appendChild(btn);
+    }
+    return;
+  }
+  if (sel.type === "event") {
+    const ev = EVENTS[sel.index];
+    const h = document.createElement("div");
+    h.className = "kv";
+    kvRow("事件", DATA.eventTypes[ev[2]] || "?").forEach(el => h.appendChild(el));
+    kvRow("event_id", ev[0]).forEach(el => h.appendChild(el));
+    kvRow("时间", fmtMs(ev[1])).forEach(el => h.appendChild(el));
+    kvRow("handle", ev[6].toFixed(4) + " ms").forEach(el => h.appendChild(el));
+    body.appendChild(h);
+    if (ev[3] >= 0) {
+      const sec = document.createElement("div"); sec.className = "section"; sec.textContent = "producer";
+      const btn = document.createElement("button"); btn.className = "btn";
+      btn.textContent = DATA.eventTypes[EVENTS[ev[3]][2]] + " #" + EVENTS[ev[3]][0];
+      btn.addEventListener("click", () => selectEvent(ev[3]));
+      body.appendChild(sec); body.appendChild(btn);
+    }
+    if (ev[5] > ev[4]) {
+      const sec = document.createElement("div"); sec.className = "section"; sec.textContent = "produced (" + (ev[5] - ev[4]) + ")";
+      body.appendChild(sec);
+      for (let k = ev[4]; k < ev[5]; k++) {
+        const ci = PRODUCED[k];
+        const btn = document.createElement("button");
+        btn.className = "btn"; btn.style.margin = "2px 4px 2px 0";
+        btn.textContent = DATA.eventTypes[EVENTS[ci][2]] + " #" + EVENTS[ci][0];
+        btn.addEventListener("click", () => selectEvent(ci));
+        body.appendChild(btn);
+      }
+    }
+    const attrs = attrObj(ev[7]);
+    if (attrs) {
+      const sec = document.createElement("div"); sec.className = "section"; sec.textContent = "attrs";
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(attrs, null, 2);
+      body.appendChild(sec); body.appendChild(pre);
+    }
+    return;
+  }
+  const r = REQS[sel.index];
+  const attrs = attrObj(SPANS[r.span_idx][11]);
+  const h = document.createElement("div");
+  h.className = "kv";
+  kvRow("请求", r.name).forEach(el => h.appendChild(el));
+  kvRow("到达", fmtMs(r.ts_ms)).forEach(el => h.appendChild(el));
+  kvRow("时长", fmtMs(r.dur_ms)).forEach(el => h.appendChild(el));
+  body.appendChild(h);
+  if (attrs) {
+    kvRow("TTFT", attrs.ttft_ms != null ? fmtMs(attrs.ttft_ms) : "-").forEach(el => h.appendChild(el));
+    kvRow("TPOT", attrs.tpot_ms != null ? fmtMs(attrs.tpot_ms) : "-").forEach(el => h.appendChild(el));
+    kvRow("prefill", attrs.num_prefill_tokens).forEach(el => h.appendChild(el));
+    kvRow("decode", attrs.num_decode_tokens).forEach(el => h.appendChild(el));
+    const sec = document.createElement("div"); sec.className = "section"; sec.textContent = "attrs";
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(attrs, null, 2);
+    body.appendChild(sec); body.appendChild(pre);
+  }
+}
+function selectEvent(ei) {
+  state.selected = {type: "event", index: ei};
+  state.eventPage = Math.floor(ei / PAGE);
+  switchTab("events");
+  renderEvents(); renderDetails();
+  setSimTime(EVENTS[ei][1]);
+}
+
+// ---- tabs / refresh --------------------------------------------------------
+function switchTab(tab) {
+  state.tab = tab;
+  document.querySelectorAll("#tabs .tab").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".panel-tab").forEach(p => p.classList.remove("active"));
+  const isTimeline = tab === "timeline";
+  document.getElementById("timeline-wrap").style.display = isTimeline ? "block" : "none";
+  if (tab === "overview") document.getElementById("overview-tab").classList.add("active");
+  if (tab === "flame") { document.getElementById("flame-tab").classList.add("active"); renderFlame(); }
+  if (tab === "requests") { document.getElementById("requests-tab").classList.add("active"); renderRequests(); }
+  if (tab === "events") { document.getElementById("events-tab").classList.add("active"); renderEvents(); }
+  if (isTimeline) setTimeout(resizeCanvas, 0);
+}
+document.querySelectorAll("#tabs .tab").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+
+function refreshAll() {
+  draw();
+  if (state.tab === "flame") renderFlame();
+  if (state.tab === "requests") renderRequests();
+  if (state.tab === "events") renderEvents();
+}
+
+// keyboard
+window.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+  if (e.code === "Space") { e.preventDefault(); togglePlay(); }
+  if (e.key === "+" || e.key === "=") {
+    const c = canvas.width / (window.devicePixelRatio || 1) / 2;
+    const t = xToTime(c);
+    const range = state.viewEnd - state.viewStart;
+    const newRange = range * 0.8;
+    state.viewStart = t - ((t - state.viewStart) / range) * newRange;
+    state.viewEnd = state.viewStart + newRange;
+    draw();
+  }
+  if (e.key === "-") {
+    const c = canvas.width / (window.devicePixelRatio || 1) / 2;
+    const t = xToTime(c);
+    const range = state.viewEnd - state.viewStart;
+    const newRange = Math.min(MAX_T - MIN_T || 1, range * 1.25);
+    state.viewStart = t - ((t - state.viewStart) / range) * newRange;
+    state.viewEnd = state.viewStart + newRange;
+    draw();
+  }
+});
+
+// ---- init ------------------------------------------------------------------
+function initMeta() {
+  const meta = DATA.meta || {};
+  const info = meta.simulation_info || {};
+  const parts = [];
+  if (info.sys_arch) parts.push(info.sys_arch);
+  if (info.simulation_mode) parts.push(info.simulation_mode);
+  if (info.clusters && info.clusters.length) parts.push(info.clusters.join("+"));
+  document.getElementById("meta-label").textContent = parts.join(" · ");
+  document.getElementById("report-title").textContent = meta.title || "Frontier Trace Report";
+}
+function init() {
+  buildChips();
+  renderOverview();
+  initMeta();
+  setSimTime(MIN_T);
+  resizeCanvas();
+  window.addEventListener("resize", resizeCanvas);
+  const ro = new ResizeObserver(() => resizeCanvas());
+  ro.observe(wrap);
+}
+init();
+</script>
+</body>
+</html>
