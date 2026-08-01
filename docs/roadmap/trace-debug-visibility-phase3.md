@@ -273,3 +273,27 @@ E2E  ms    790.8    812.2    +2.7%
   `seq` 插入序号列（schema v2），r10 按 `seq` 校验。
 - 同一目录下多个 trace 文件共用默认缓存路径会导致 diff 复用错误缓存，
   默认库名已按 trace 文件名区分。
+
+## 11. 测试 / CI 集成（2026-08-01）
+
+把 check 接进现有流程，分两层：
+
+1. **pytest 集成**：`test_trace_structured_run.py` 新增用例——跑小仿真后自动
+   调用 `run_checks`，断言全部 PASS（含 r15 与 system_metrics.json 一致性）。
+   以后 `pytest` 即覆盖“仿真 → trace 体检”闭环。
+2. **仿真运行后自动 check**：新增两个 MetricsConfig 开关：
+   - `enable_structured_trace_check`（默认 False）：仿真写完 trace 并完成
+     metrics 输出后，自动运行全部规则，结果写到 `<run_dir>/trace_checks.json`；
+   - `structured_trace_check_fail_on_error`（默认 False）：True 时若有 error
+     级违规，仿真以非零退出（metrics 输出不受影响）。
+
+用法：
+
+```bash
+python -m frontier.main ... --metrics_config_enable_structured_trace \
+    --metrics_config_enable_structured_trace_check \
+    --metrics_config_structured_trace_check_fail_on_error
+```
+
+CI 说明：仓库目前没有 CI 配置文件；pytest 层已接入，将来配置 GitHub Actions /
+GitLab CI 时直接跑 `pytest tests/unit/test_trace_structured_run.py` 即可覆盖。

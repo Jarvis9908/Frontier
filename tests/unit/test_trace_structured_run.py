@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import json
 from collections import Counter
 
 import pytest
@@ -11,7 +12,13 @@ import pytest
 from frontier.config import SimulationConfig
 
 
-def _build_config(tmp_path, run_id: str, enable: bool):
+def _build_config(
+    tmp_path,
+    run_id: str,
+    enable: bool,
+    check: bool = False,
+    fail_on_error: bool = False,
+):
     args = [
         "frontier",
         "--simulation_mode", "offline",
@@ -47,13 +54,26 @@ def _build_config(tmp_path, run_id: str, enable: bool):
     ]
     if enable:
         args.append("--metrics_config_enable_structured_trace")
+    if check:
+        args.append("--metrics_config_enable_structured_trace_check")
+    if fail_on_error:
+        args.append("--metrics_config_structured_trace_check_fail_on_error")
     return args
 
 
-def _run_simulation(monkeypatch, tmp_path, run_id: str, enable: bool):
+def _run_simulation(
+    monkeypatch,
+    tmp_path,
+    run_id: str,
+    enable: bool,
+    check: bool = False,
+    fail_on_error: bool = False,
+):
     from frontier.simulator import Simulator
 
-    args = _build_config(tmp_path, run_id, enable)
+    args = _build_config(
+        tmp_path, run_id, enable, check=check, fail_on_error=fail_on_error
+    )
     monkeypatch.setattr(sys, "argv", args)
     config = SimulationConfig.create_from_cli_args()
     simulator = Simulator(config)
@@ -121,6 +141,62 @@ def test_structured_trace_disabled_writes_nothing(monkeypatch, tmp_path):
         config.metrics_config.output_dir, "frontier_trace.jsonl"
     )
     assert not os.path.exists(trace_path)
+
+
+def test_structured_trace_auto_check_writes_report(monkeypatch, tmp_path):
+    config = _run_simulation(
+        monkeypatch, tmp_path, "trace_check", enable=True, check=True
+    )
+    check_path = os.path.join(
+        config.metrics_config.output_dir, "trace_checks.json"
+    )
+    assert os.path.isfile(check_path), f"missing check report: {check_path}"
+    with open(check_path, encoding="utf-8") as handle:
+        payload = json.load(handle)
+    assert payload["failed"] == []
+    statuses = {result["id"]: result["status"] for result in payload["results"]}
+    # r15 must have compared against system_metrics.json and passed.
+    assert statuses["r15"] == "PASS"
+
+
+def test_structured_trace_auto_check_fail_on_error_healthy(monkeypatch, tmp_path):
+    config = _run_simulation(
+        monkeypatch,
+        tmp_path,
+        "trace_check_strict",
+        enable=True,
+        check=True,
+        fail_on_error=True,
+    )
+    check_path = os.path.join(
+        config.metrics_config.output_dir, "trace_checks.json"
+    )
+    assert os.path.isfile(check_path)
+
+
+def test_structured_trace_auto_check_fail_on_error_raises(monkeypatch, tmp_path):
+    def fake_run_checks(conn, run_dir=None, rules=None, skip_rules=None, strict=False):
+        return [
+            {
+                "id": "r3",
+                "level": "error",
+                "name": "parent_exists",
+                "status": "FAIL",
+                "count": 1,
+                "violations": [{"location": "op:x", "message": "missing parent"}],
+            }
+        ]
+
+    monkeypatch.setattr("frontier.trace.check.run_checks", fake_run_checks)
+    with pytest.raises(RuntimeError, match="Structured trace check failed"):
+        _run_simulation(
+            monkeypatch,
+            tmp_path,
+            "trace_check_fail",
+            enable=True,
+            check=True,
+            fail_on_error=True,
+        )
 
 
 def test_structured_trace_export_csv(monkeypatch, tmp_path):
