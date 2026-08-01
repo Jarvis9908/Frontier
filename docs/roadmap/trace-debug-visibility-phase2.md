@@ -191,3 +191,19 @@ python -m frontier.trace report <run_dir|trace_file> [--output trace_report.html
 ```
 
 默认输出 `<trace_dir>/export/trace_report.html`，自包含、无外部依赖，浏览器直接打开。
+
+## 10. v2 交互升级（2026-08-01，评审后迭代）
+
+评审反馈：时间轴回放只是“移动的线”，概览/请求/事件页是静态数字表，HTML 的交互
+优势没有发挥。v2 升级如下：
+
+| 功能 | 说明 |
+|------|------|
+| 事件驱动回放 | 播放/步进时实时显示“当前事件卡”（类型、event_id、producer/produced、handle、关键 attrs），底部横向事件日志（点击跳转并暂停）；回放跨过事件时事件卡自动更新（33ms 节流防抖） |
+| 时间轴增强 | 请求 lane 按 prefill/decode 分段着色；播放时非活跃 span 变暗、活跃 span 高亮；底部 minimap 总览条（点击/拖动跳转）；“聚焦选中”“复位”按钮 |
+| 概览图表 | TTFT/TPOT/E2E 分布直方图、请求完成数与累计曲线、各 replica 忙碌度曲线（Canvas 自绘） |
+| 请求 span 链 | 请求详情展示 REQUEST→stage→算子完整链，逐条点击跳到时间轴并缩放定位 |
+| 事件聚合图 | 事件页顶部按类型聚合次数与总 handle 耗时的条形图，点击类型过滤事件表 |
+
+验收：jsdom 回归覆盖事件卡/日志、步进、播放、图表 canvas、span 链、聚焦按钮；
+生产规模（74MB trace）、PDD MoE、空 trace 均通过；16 个验收报告数据一致性保持 PASS。

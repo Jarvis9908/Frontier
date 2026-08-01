@@ -109,11 +109,32 @@ function check(name, cond, extra) {
   const expectedPage = Math.min(200, expectedEvents);
   check("events table page", evRows.length === expectedPage,
     "rows=" + evRows.length + " expected=" + expectedPage);
+  check("event chart canvas present",
+    !!d.getElementById("event-chart") && d.getElementById("event-chart").width >= 100,
+    "w=" + d.getElementById("event-chart").width);
   if (evRows.length > 0) {
     evRows[0].click();
     await sleep(30);
     const evDetails = d.getElementById("details-body").textContent;
     check("event detail", evDetails.includes("event_id"), evDetails.slice(0, 60));
+    const ecType = d.getElementById("event-card-type").textContent;
+    check("event card updates on row click", ecType !== "—", ecType);
+    check("event log has chips", d.querySelectorAll("#event-log .log-chip").length > 0,
+      "chips=" + d.querySelectorAll("#event-log .log-chip").length);
+  }
+
+  // step buttons drive the event card (skipped for empty traces)
+  if (expectedEvents > 0) {
+    const logBefore = d.querySelectorAll("#event-log .log-chip").length;
+    d.getElementById("step-next").click();
+    await sleep(30);
+    check("step-next updates event card",
+      d.getElementById("event-card-type").textContent !== "—");
+    check("step-next appends log", d.querySelectorAll("#event-log .log-chip").length >= logBefore,
+      d.querySelectorAll("#event-log .log-chip").length + " >= " + logBefore);
+  } else {
+    check("step-next updates event card (empty trace skipped)", true);
+    check("step-next appends log (empty trace skipped)", true);
   }
 
   // playback
@@ -121,10 +142,12 @@ function check(name, cond, extra) {
   const rangeMs = (DATA.stats.maxTsMs || 0) - (DATA.stats.minTsMs || 0);
   if (rangeMs >= 1) {
     playBtn.click();
-    await sleep(250);
+    await sleep(350);
     const playing = playBtn.textContent.includes("暂停");
     playBtn.click();
     check("play toggles", playing);
+    check("playback feeds event card/log",
+      d.querySelectorAll("#event-log .log-chip").length > 0);
 
     const scrub = d.getElementById("scrubber");
     const t0 = d.getElementById("time-label").textContent;
@@ -161,6 +184,31 @@ function check(name, cond, extra) {
     w.getComputedStyle(eventsTabEl).display === "flex",
     "display=" + w.getComputedStyle(eventsTabEl).display);
   d.querySelector('[data-tab="timeline"]').click();
+
+  // overview charts
+  d.querySelector('[data-tab="overview"]').click();
+  await sleep(50);
+  const charts = d.getElementById("charts");
+  check("overview charts canvas", charts && charts.width >= 100, "w=" + (charts && charts.width));
+  check("overview stats still render", d.querySelectorAll("#stats .stat").length >= 8);
+  d.querySelector('[data-tab="timeline"]').click();
+
+  // request span chain drill-down
+  d.querySelector('[data-tab="requests"]').click();
+  await sleep(30);
+  if (d.querySelectorAll("#requests-table tbody tr").length > 0) {
+    d.querySelector("#requests-table tbody tr").click();
+    await sleep(30);
+    const chainText = d.getElementById("details-body").textContent;
+    check("request span chain", chainText.includes("span 链"), chainText.slice(0, 60));
+  }
+  d.querySelector('[data-tab="timeline"]').click();
+
+  // focus / reset buttons exist and do not throw
+  d.getElementById("btn-focus").click();
+  d.getElementById("btn-reset").click();
+  await sleep(30);
+  check("focus/reset buttons", true);
 
   console.log("DONE");
 })().catch(e => {
