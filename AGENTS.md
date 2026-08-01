@@ -64,6 +64,10 @@ Frontier models an LLM serving system as a set of clusters and replicas processi
   - Vidur (sklearn-based) backend trained on profiling data
 - Detailed metrics collection + optional plots
 - Optional per-cluster **event logging** for debugging
+- **Unified structured trace & debugging tooling**: optional per-run structured
+  trace (`frontier_trace.jsonl`) with span trees, DES event causality, and
+  request lifecycles; export to Perfetto/Speedscope/CSV, SQLite query,
+  invariant checks, and run-to-run diff via `python -m frontier.trace`
 
 ## Supported System Architectures & Mode Compatibility
 
@@ -112,12 +116,15 @@ Core `frontier/` subpackages (high-level):
 - `frontier/training/`: model training CLI for predictors
 - `frontier/profiling/`: utilities for collecting profiling data
 - `frontier/spec_decode/`: speculative decoding / MTP helpers and runtime contracts
+- `frontier/trace/`: structured trace recording (JSONL), exporters, self-contained
+  HTML report, SQLite-backed `query`/`check`/`diff` tooling
 
 Entry points:
 
 - `python -m frontier.main`: run a simulation
 - `python -m frontier.training`: train prediction models
 - `python -m frontier.training.cli`: train prediction models
+- `python -m frontier.trace`: trace `export` / `query` / `check` / `diff` / `report` tooling
 
 ## User Guides
 
@@ -128,6 +135,7 @@ Use this README for the project overview and installation path. Use the focused 
 | `docs/cli/README.md`       | CLI environment, co-location examples, direct `frontier.main` flags, metrics output, and guarded release paths.               |
 | `docs/profiling/README.md` | Public profiling wrappers, operator coverage, Chunked Prefill attention profiling, output taxonomy, and simulator CSV smokes. |
 | `docs/training/README.md`  | Standalone predictor training, cache management, and E2E on-demand predictor training behavior.                               |
+| `docs/roadmap/trace-debug-visibility-plan.md` | Structured trace visibility plan: recording, standard-format export, query/check/diff CLI, acceptance status.                |
 
 The release examples remain under `examples/`. The `docs/` guides explain how to adapt those examples into custom commands without starting from the full dataclass-generated CLI surface.
 
@@ -526,10 +534,17 @@ Output can include:
 - Focused summary plots under `<run_dir>/plots/summary/` when plots are enabled: a combined TTFT/TPOT/E2E CDF, per-request latency by arrival order, prefill/decode op-family time breakdown (from the stage-batch ledger), and decode per-token time by batch size. These act as a quick "table of contents" for the full per-metric plot surface and are enabled by default via `metrics_config.store_summary_plots` (requires `store_plots=True`).
 - Optional Chrome trace output when enabled.
 - Optional `metrics_ground_truth.jsonl` request instrumentation records when `metrics_config.enable_metrics_ground_truth_trace=True`.
+- Optional unified structured trace (`frontier_trace.jsonl`) when
+  `metrics_config.enable_structured_trace=True`, plus optional automatic
+  invariant-check report (`trace_checks.json`) when
+  `metrics_config.enable_structured_trace_check=True`.
 
 Latency fields such as TTFT, TPOT, and request E2E time are reported in milliseconds (`ms`). `tpot_statistics` is computed only for requests with `num_decode_tokens > 1`; the JSON note records how many requests were included. For strict throughput cross-validation, enable `metrics_ground_truth.jsonl`; `request_metrics.csv` alone does not contain every wall-clock interval needed to independently recompute duration.
 
 Note: Metrics plotting imports `plotly` unconditionally, so `plotly` must be installed to run the main simulator. The example scripts disable plot and trace outputs by default while still writing CSV/JSON metrics.
+
+Structured trace debugging uses `python -m frontier.trace export|query|check|diff|report`
+and is covered by the trace visibility plan under `docs/roadmap/`.
 
 ### Canonical TTFT Contract for Frontier vs vLLM V1 Online Alignment
 
@@ -621,6 +636,8 @@ Start with:
 - `pytest tests/unit/test_pdd_public_surface_docs.py tests/unit/test_examples_pdd_scripts.py -q`
 - `bash tests/debug/e2e-level/monolith_mode/scripts/test_dense_tp2_pp2_dummy.sh`
 - `bash tests/debug/e2e-level/monolith_mode/scripts/test_moe_tp2_ep2_pp2_dummy.sh`
+- `pytest tests/unit/test_trace_structured_run.py tests/unit/test_trace_check.py tests/unit/test_trace_diff.py -q` (structured trace recording, invariant checks, run diff)
+- `pytest tests/unit/test_trace_report_browser.py -q` (jsdom HTML report smoke; requires `npm install` in `tests/jsdom/`)
 
 ## Contributing
 
