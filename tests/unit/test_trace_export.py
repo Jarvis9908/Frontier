@@ -14,6 +14,25 @@ from frontier.trace.export.speedscope import to_speedscope
 from frontier.trace.schema import EventRecord, SpanRecord
 
 
+def _assert_evented_stack_valid(profile):
+    """Speedscope's evented format is a strict LIFO call stack."""
+    stack = []
+    prev_at = None
+    for event in profile["events"]:
+        at = event["at"]
+        assert prev_at is None or at >= prev_at
+        prev_at = at
+        if event["type"] == "O":
+            stack.append(event["frame"])
+        else:
+            assert stack, f"close without open at {at}"
+            assert stack.pop() == event["frame"], (
+                f"close of frame {event['frame']} at {at} while "
+                f"frame {stack[-1] if stack else None} is on top"
+            )
+    assert not stack, "unbalanced open events"
+
+
 def _sample_records():
     records = []
     stage = SpanRecord(
@@ -124,6 +143,90 @@ def test_to_speedscope_structure():
     assert set(frame_names) == {"stage:0", "attn_pre_proj"}
     # REQUEST spans are excluded
     assert "request:0" not in frame_names
+    _assert_evented_stack_valid(profile)
+
+
+def test_to_speedscope_op_record_before_stage_record():
+    """Trace records may arrive op-first; the evented stream must still be
+    parent-before-child (this is the real JSONL ordering from the simulator)."""
+    stage = SpanRecord(
+        span_id="stage:MONOLITHIC:0:1:0",
+        kind="STAGE",
+        name="stage:0",
+        ts=0.5,
+        dur_ms=10.0,
+        cluster="MONOLITHIC",
+        replica_id=0,
+        stage_id=0,
+        batch_id=1,
+        request_ids=["0"],
+        attrs={"model_time_ms": 10.0},
+    )
+    op = SpanRecord(
+        span_id="op:MONOLITHIC:0:1:0:0",
+        kind="OP",
+        name="attn_pre_proj",
+        ts=0.5,
+        dur_ms=4.0,
+        parent_span_id=stage.span_id,
+        cluster="MONOLITHIC",
+        replica_id=0,
+        stage_id=0,
+        batch_id=1,
+        request_ids=["0"],
+        attrs={"op_type": "COMPUTE"},
+    )
+    speedscope = to_speedscope([op.to_dict(), stage.to_dict()])
+    profile = speedscope["profiles"][0]
+    _assert_evented_stack_valid(profile)
+    # The stage must open before its op even though the op record came first.
+    frame_names = [f["name"] for f in speedscope["shared"]["frames"]]
+    opens = [e for e in profile["events"] if e["type"] == "O"]
+    assert frame_names[opens[0]["frame"]] == "stage:0"
+    assert frame_names[opens[1]["frame"]] == "attn_pre_proj"
+
+
+def test_to_speedscope_back_to_back_stages_same_timestamp():
+    """A stage ends at the exact timestamp the next stage starts; closes must
+    be emitted before opens at the shared boundary."""
+    records = []
+    for batch in range(2):
+        stage = SpanRecord(
+            span_id=f"stage:MONOLITHIC:0:{batch}:0",
+            kind="STAGE",
+            name=f"stage:{batch}",
+            ts=0.5 + batch * 0.01,
+            dur_ms=10.0,
+            cluster="MONOLITHIC",
+            replica_id=0,
+            stage_id=0,
+            batch_id=batch,
+            request_ids=[str(batch)],
+            attrs={"model_time_ms": 10.0},
+        )
+        op = SpanRecord(
+            span_id=f"op:MONOLITHIC:0:{batch}:0:0",
+            kind="OP",
+            name="input_layernorm",
+            ts=0.5 + batch * 0.01,
+            dur_ms=10.0,
+            parent_span_id=stage.span_id,
+            cluster="MONOLITHIC",
+            replica_id=0,
+            stage_id=0,
+            batch_id=batch,
+            request_ids=[str(batch)],
+            attrs={"op_type": "COMPUTE"},
+        )
+        records.append(op.to_dict())
+        records.append(stage.to_dict())
+    speedscope = to_speedscope(records)
+    profile = speedscope["profiles"][0]
+    _assert_evented_stack_valid(profile)
+    # stage1 (batch 1) starts exactly when stage0 (batch 0) ends.
+    starts = [e for e in profile["events"] if e["type"] == "O"]
+    ends = [e for e in profile["events"] if e["type"] == "C"]
+    assert starts[2]["at"] == ends[1]["at"]
 
 
 def test_csv_export(tmp_path):
