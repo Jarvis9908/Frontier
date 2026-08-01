@@ -190,6 +190,9 @@ cache*
 simulator_output
 # Simulation run outputs (metrics, plots, traces, ledgers)
 outputs/
+node_modules/
+# npm lockfile is a manifest, not a test artifact
+!tests/jsdom/package-lock.json
 wandb
 train.zip
 profiling_outputs
