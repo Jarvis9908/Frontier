@@ -90,7 +90,8 @@ tr.row.selected { background: var(--accent-soft); }
 .fname { width: 260px; text-align: right; font-family: ui-monospace, Consolas, monospace; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fbar { height: 16px; border-radius: 3px; background: #60a5fa; min-width: 2px; }
 .fmeta { color: var(--muted); font-size: 11px; width: 130px; }
-#events-tab { display: flex; flex-direction: column; height: 100%; }
+#events-tab { flex-direction: column; height: 100%; }
+#events-tab.active { display: flex; }
 #events-table-wrap { flex: 1; overflow: auto; }
 #pager { padding: 8px 14px; display: flex; gap: 8px; align-items: center; }
 .muted { color: var(--muted); }
