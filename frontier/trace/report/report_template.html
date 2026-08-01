@@ -99,6 +99,37 @@ tr.row.selected { background: var(--accent-soft); }
   padding: 4px 14px; background: var(--panel); border-top: 1px solid var(--border);
   font-size: 12px; color: var(--muted); display: flex; gap: 16px; align-items: center;
 }
+#event-strip {
+  display: flex; gap: 10px; padding: 6px 14px; background: #fbfcfe;
+  border-top: 1px solid var(--border); min-height: 58px; align-items: stretch;
+}
+#event-card {
+  width: 340px; min-width: 300px; border: 1px solid var(--border);
+  border-radius: 8px; background: #fff; padding: 6px 10px; font-size: 12px;
+  overflow: auto;
+}
+#event-card .ec-type { font-weight: 600; color: var(--accent); }
+#event-card .ec-meta { color: var(--muted); margin-top: 2px; }
+#event-card .ec-links { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px; }
+#event-card .btn { padding: 1px 6px; font-size: 11px; }
+#event-log {
+  flex: 1; display: flex; gap: 4px; overflow-x: auto; align-items: flex-start;
+  padding: 2px 0;
+}
+.log-chip {
+  border: 1px solid var(--border); border-radius: 999px; background: #fff;
+  padding: 2px 8px; font-size: 11px; white-space: nowrap; cursor: pointer;
+  color: var(--text);
+}
+.log-chip:hover { background: var(--accent-soft); border-color: var(--accent); }
+.log-chip.current { background: var(--accent); border-color: var(--accent); color: #fff; }
+#timeline-buttons {
+  position: absolute; top: 8px; right: 10px; z-index: 10; display: flex; gap: 6px;
+}
+#overview-tab .charts-wrap { padding: 14px 14px 0; }
+#charts { width: 100%; height: 280px; background: #fff; border: 1px solid var(--border); border-radius: 8px; }
+#events-tab .chart-wrap { padding: 10px 14px 0; }
+#event-chart { width: 100%; height: 110px; background: #fff; border: 1px solid var(--border); border-radius: 8px; }
 </style>
 </head>
 <body>
@@ -123,13 +154,19 @@ tr.row.selected { background: var(--accent-soft); }
     <div id="view">
       <div id="timeline-wrap">
         <canvas id="timeline"></canvas>
+        <div id="timeline-buttons">
+          <button class="btn" id="btn-focus" title="缩放到选中项">聚焦选中</button>
+          <button class="btn" id="btn-reset" title="复位到完整时间范围">复位</button>
+        </div>
       </div>
       <div class="panel-tab" id="overview-tab">
+        <div class="charts-wrap"><canvas id="charts"></canvas></div>
         <div id="stats"></div>
       </div>
       <div class="panel-tab" id="flame-tab"><div id="flame"></div></div>
       <div class="panel-tab" id="requests-tab"><div style="padding:14px"><table id="requests-table"></table></div></div>
       <div class="panel-tab" id="events-tab">
+        <div class="chart-wrap"><canvas id="event-chart"></canvas></div>
         <div id="events-table-wrap"><table id="events-table"></table></div>
         <div id="pager">
           <button class="btn" id="page-prev">上一页</button>
@@ -145,6 +182,14 @@ tr.row.selected { background: var(--accent-soft); }
       <h3>详情</h3>
       <div id="details-body"><span class="muted">点击时间轴中的 span 或事件查看详情。</span></div>
     </aside>
+  </div>
+  <div id="event-strip">
+    <div id="event-card">
+      <div class="ec-type" id="event-card-type">—</div>
+      <div class="ec-meta" id="event-card-meta"></div>
+      <div class="ec-links" id="event-card-links"></div>
+    </div>
+    <div id="event-log"></div>
   </div>
   <div id="statusbar">
     <button class="btn" id="play-btn" title="播放/暂停 (空格)">▶ 播放</button>
@@ -174,6 +219,8 @@ const KIND_NAMES = ["REQUEST", "STAGE", "OP", "COMM", "TRANSFER"];
 const LABEL_W = 150;
 const TIME_AXIS_H = 24;
 const LANE_H = 30;
+const MINIMAP_H = 30;
+const MINIMAP_BUCKETS = 1200;
 const SPANS = DATA.spans || [];
 const EVENTS = DATA.events || [];
 const PRODUCED = DATA.producedIndices || [];
@@ -197,7 +244,8 @@ const state = {
   search: "", kinds: new Set([K.STAGE, K.OP, K.COMM, K.TRANSFER]),
   lanes: new Set(), requests: new Set(),
   tab: "timeline", eventPage: 0, eventTypeFilter: "",
-  lastFrame: 0,
+  lastFrame: 0, currentEvent: null, eventLog: [], playLogCursor: 0,
+  lastLogTime: null, lastCardTs: 0, minimapDrag: false,
 };
 
 // ---- lane model -----------------------------------------------------------
@@ -223,6 +271,53 @@ for (const l of lanes) state.lanes.add(l.id);
 
 const requestOrder = REQS.map((_, i) => i).sort((a, b) => REQS[a].ts_ms - REQS[b].ts_ms);
 const eventOrder = EVENTS.map((_, i) => i).sort((a, b) => EVENTS[a][1] - EVENTS[b][1]);
+
+// ---- derived per-request / per-lane indexes --------------------------------
+const reqNameToIndex = new Map();
+REQS.forEach((r, i) => reqNameToIndex.set(r.name, i));
+const requestSegments = REQS.map(() => []);  // per request: prefill/decode stage segments
+const reqSpanChains = new Map();             // reqIndex -> span indices
+for (let i = 0; i < SPANS.length; i++) {
+  const sp = SPANS[i];
+  const ids = sp[10] >= 0 ? S[sp[10]].split("|") : [];
+  for (const id of ids) {
+    const ri = reqNameToIndex.get("request:" + id) != null
+      ? reqNameToIndex.get("request:" + id)
+      : reqNameToIndex.get(id);
+    if (ri == null) continue;
+    if (!reqSpanChains.has(ri)) reqSpanChains.set(ri, []);
+    reqSpanChains.get(ri).push(i);
+    if (sp[0] === K.STAGE) {
+      const attrs = attrObj(sp[11]) || {};
+      const numTokens = Array.isArray(attrs.num_tokens)
+        ? attrs.num_tokens[0]
+        : attrs.num_tokens;
+      requestSegments[ri].push({
+        start: sp[7],
+        end: sp[7] + sp[8],
+        isPrefill: !(typeof numTokens === "number" && numTokens <= 1),
+      });
+    }
+  }
+}
+requestSegments.forEach(seg => seg.sort((a, b) => a.start - b.start));
+
+// minimap density buckets (per span lane) over the full time range
+const minimapBuckets = lanes.slice(2).map(() => new Uint16Array(MINIMAP_BUCKETS));
+{
+  const range = (MAX_T - MIN_T) || 1;
+  lanes.slice(2).forEach((lane, li) => {
+    for (const i of lane.spans) {
+      const sp = SPANS[i];
+      const b0 = Math.max(0, Math.floor(((sp[7] - MIN_T) / range) * MINIMAP_BUCKETS));
+      const b1 = Math.min(
+        MINIMAP_BUCKETS - 1,
+        Math.floor(((sp[7] + sp[8] - MIN_T) / range) * MINIMAP_BUCKETS)
+      );
+      for (let b = b0; b <= b1; b++) minimapBuckets[li][b] = 1;
+    }
+  });
+}
 
 // ---- helpers --------------------------------------------------------------
 function laneKeyOfSpan(sp) { return sp[2] + ":" + sp[3]; }
@@ -305,6 +400,11 @@ function xToTime(x) {
   const range = state.viewEnd - state.viewStart || 1;
   return state.viewStart + ((x - LABEL_W) / (w - LABEL_W)) * range;
 }
+function minimapX(t) {
+  const w = canvas.width / (window.devicePixelRatio || 1);
+  const range = (MAX_T - MIN_T) || 1;
+  return LABEL_W + ((t - MIN_T) / range) * (w - LABEL_W);
+}
 function opColor(name) {
   if (!name) return "#94a3b8";
   if (name.indexOf("allreduce") >= 0) return "#e07b7b";
@@ -326,6 +426,7 @@ function eventColor(type) {
 function drawGrid(range) {
   const w = canvas.width / (window.devicePixelRatio || 1);
   const h = canvas.height / (window.devicePixelRatio || 1);
+  const baseH = h - MINIMAP_H;
   let step = 1;
   const target = range / 8;
   for (const unit of [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000, 5000, 10000, 60000, 300000]) {
@@ -341,13 +442,13 @@ function drawGrid(range) {
     const x = timeToX(t);
     if (x < LABEL_W || x > w) continue;
     ctx.moveTo(x, 0);
-    ctx.lineTo(x, h - TIME_AXIS_H);
+    ctx.lineTo(x, baseH - TIME_AXIS_H);
   }
   ctx.stroke();
   for (let t = first; t <= state.viewEnd + step * 0.5; t += step) {
     const x = timeToX(t);
     if (x < LABEL_W || x > w) continue;
-    ctx.fillText(fmtMs(t), x, h - 8);
+    ctx.fillText(fmtMs(t), x, baseH - 8);
   }
 }
 
@@ -380,17 +481,32 @@ function draw() {
     ctx.fillRect(LABEL_W, laneY(i) - 6, w - LABEL_W, LANE_H);
   });
 
-  // request bars
+  // request bars with prefill/decode segments
   if (state.lanes.has("requests")) {
     requestOrder.forEach(ri => {
       const r = REQS[ri];
+      const y0 = laneY(0) + 6;
       const x0 = timeToX(r.ts_ms), x1 = timeToX(r.ts_ms + r.dur_ms);
-      ctx.fillStyle = state.requests.size && !state.requests.has(r.name) ? "rgba(99,102,241,.25)" : "rgba(99,102,241,.75)";
-      ctx.fillRect(x0, laneY(0) + 6, Math.max(1, x1 - x0), 14);
+      ctx.fillStyle = "rgba(99,102,241,.18)";
+      ctx.fillRect(Math.max(LABEL_W, x0), y0, Math.max(1, x1 - x0), 14);
+      const segments = requestSegments[ri];
+      for (const seg of segments) {
+        const sx0 = timeToX(seg.start), sx1 = timeToX(seg.end);
+        if (sx1 < LABEL_W || sx0 > w) continue;
+        ctx.fillStyle = seg.isPrefill ? "#4f46e5" : "#93c5fd";
+        ctx.fillRect(Math.max(LABEL_W, sx0), y0, Math.max(1, sx1 - sx0), 14);
+      }
     });
   }
 
   // spans per lane
+  const activeSet = new Set();
+  if (state.playing) {
+    for (let li = 2; li < lanes.length; li++) {
+      if (!state.lanes.has(lanes[li].id)) continue;
+      spansAt(lanes[li].spans, state.simTime).forEach(i => activeSet.add(i));
+    }
+  }
   for (let li = 2; li < lanes.length; li++) {
     const lane = lanes[li];
     if (!state.lanes.has(lane.id)) continue;
@@ -404,12 +520,12 @@ function draw() {
       const x0 = timeToX(sp[7]), x1 = timeToX(sp[7] + sp[8]);
       if (x1 < LABEL_W || x0 > w) continue;
       if (sp[0] === K.STAGE) {
-        ctx.fillStyle = "rgba(148,163,184,.30)";
+        ctx.fillStyle = activeSet.has(i) ? "rgba(100,116,139,.65)" : "rgba(148,163,184,.30)";
         ctx.fillRect(Math.max(LABEL_W, x0), yTop + 2, Math.max(1, x1 - x0), 4);
       } else {
         const color = sp[0] === K.TRANSFER ? "#f59e0b" : opColor(S[sp[1]]);
         ctx.fillStyle = color;
-        ctx.globalAlpha = 0.92;
+        ctx.globalAlpha = activeSet.has(i) ? 1 : (state.playing ? 0.30 : 0.92);
         ctx.fillRect(Math.max(LABEL_W, x0), yTop + 8, Math.max(1, x1 - x0), 13);
         ctx.globalAlpha = 1;
       }
@@ -432,6 +548,29 @@ function draw() {
   }
 
   drawLaneLabels(h);
+
+  // minimap (full-range overview strip)
+  {
+    const mY = h - MINIMAP_H;
+    ctx.fillStyle = "#eef1f5";
+    ctx.fillRect(0, mY, w, MINIMAP_H);
+    ctx.strokeStyle = "#d9dde3";
+    ctx.strokeRect(0, mY, w, MINIMAP_H);
+    const laneH = Math.max(3, (MINIMAP_H - 8) / Math.max(1, minimapBuckets.length));
+    minimapBuckets.forEach((buckets, li) => {
+      const laneLabel = lanes[li + 2].label || "";
+      ctx.fillStyle = laneLabel.indexOf("PREFILL") >= 0 ? "#f59e0b" : "#93c5fd";
+      for (let b = 0; b < buckets.length; b++) {
+        if (!buckets[b]) continue;
+        const x = minimapX(MIN_T + (b / MINIMAP_BUCKETS) * ((MAX_T - MIN_T) || 1));
+        ctx.fillRect(x, mY + 4 + li * laneH, 1, laneH);
+      }
+    });
+    // viewport rectangle
+    const vx0 = minimapX(state.viewStart), vx1 = minimapX(state.viewEnd);
+    ctx.strokeStyle = "#ef4444";
+    ctx.strokeRect(vx0, mY + 1, Math.max(2, vx1 - vx0), MINIMAP_H - 2);
+  }
 
   // playback cursor + active highlight
   const px = timeToX(state.simTime);
@@ -480,11 +619,24 @@ function draw() {
 let drag = null;
 canvas.addEventListener("mousedown", e => {
   if (e.button !== 0) return;
+  const rect = canvas.getBoundingClientRect();
+  const h = canvas.height / (window.devicePixelRatio || 1);
+  if (e.clientY - rect.top >= h - MINIMAP_H) {
+    state.minimapDrag = true;
+    drag = {x: e.clientX, start: state.viewStart, end: state.viewEnd};
+    centerViewOnPointer(e.clientX, rect.left);
+    return;
+  }
   drag = {x: e.clientX, start: state.viewStart, end: state.viewEnd};
 });
 window.addEventListener("mousemove", e => {
   const rect = canvas.getBoundingClientRect();
   const x = e.clientX - rect.left, y = e.clientY - rect.top;
+  if (state.minimapDrag) {
+    centerViewOnPointer(e.clientX, rect.left);
+    draw();
+    return;
+  }
   if (drag) {
     const w = canvas.width / (window.devicePixelRatio || 1);
     const range = state.viewEnd - state.viewStart;
@@ -500,7 +652,16 @@ window.addEventListener("mousemove", e => {
   drawTooltip(e.clientX, e.clientY);
   draw();
 });
-window.addEventListener("mouseup", () => { drag = null; });
+window.addEventListener("mouseup", () => { drag = null; state.minimapDrag = false; });
+
+function centerViewOnPointer(clientX, rectLeft) {
+  const w = canvas.width / (window.devicePixelRatio || 1);
+  const x = clientX - rectLeft;
+  const range = state.viewEnd - state.viewStart;
+  const t = MIN_T + ((x - LABEL_W) / (w - LABEL_W)) * ((MAX_T - MIN_T) || 1);
+  state.viewStart = t - range / 2;
+  state.viewEnd = t + range / 2;
+}
 canvas.addEventListener("click", e => {
   const rect = canvas.getBoundingClientRect();
   const x = e.clientX - rect.left, y = e.clientY - rect.top;
@@ -538,6 +699,8 @@ canvas.addEventListener("mouseleave", () => { state.hover = null; draw(); });
 
 function hitTest(x, t, laneIdx, y) {
   if (x < LABEL_W) return null;
+  const canvasH = canvas.height / (window.devicePixelRatio || 1);
+  if (y >= canvasH - MINIMAP_H) return null;
   if (laneIdx < 0 || laneIdx >= lanes.length) return null;
   const lane = lanes[laneIdx];
   if (lane.id === "events") {
@@ -617,6 +780,7 @@ const activeLabel = document.getElementById("active-label");
 const playBtn = document.getElementById("play-btn");
 
 function setSimTime(t) {
+  const prev = state.simTime;
   state.simTime = Math.max(MIN_T, Math.min(MAX_T, t));
   scrubber.value = ((state.simTime - MIN_T) / Math.max(0.0001, MAX_T - MIN_T)) * 100;
   timeLabel.textContent = fmtMs(state.simTime);
@@ -634,7 +798,142 @@ function setSimTime(t) {
     const d = state.simTime - (state.viewEnd - range * 0.1);
     state.viewStart += d; state.viewEnd += d;
   }
+  processEventsBetween(prev, state.simTime);
   draw();
+}
+
+function processEventsBetween(t0, t1) {
+  if (t1 < t0) {
+    rebuildEventLog(t1);
+    return;
+  }
+  const list = eventOrder;
+  let lastShown = null;
+  while (state.playLogCursor < list.length && EVENTS[list[state.playLogCursor]][1] <= t1) {
+    const ei = list[state.playLogCursor];
+    state.playLogCursor++;
+    if (EVENTS[ei][1] >= t0 - 1e-9) lastShown = ei;
+  }
+  if (lastShown != null) {
+    const now = performance.now();
+    if (state.currentEvent == null || now - state.lastCardTs >= 33) {
+      state.lastCardTs = now;
+      showCurrentEvent(lastShown, false);
+    }
+  }
+}
+
+function rebuildEventLog(t) {
+  const list = eventOrder;
+  const last = upperBoundEvents(list, t) - 1;
+  state.playLogCursor = last + 1;
+  state.eventLog = [];
+  document.getElementById("event-log").textContent = "";
+  if (last >= 0) {
+    const start = Math.max(0, last - 39);
+    for (let k = start; k <= last; k++) {
+      state.eventLog.push(list[k]);
+      appendLogChip(list[k]);
+    }
+    showCurrentEvent(list[last], false);
+  }
+}
+
+function showCurrentEvent(ei, interactive) {
+  state.currentEvent = ei;
+  renderEventCard(ei);
+  pushEventLog(ei);
+  if (interactive) {
+    state.playing = false;
+    playBtn.textContent = "▶ 播放";
+    playBtn.classList.remove("active");
+    state.selected = {type: "event", index: ei};
+    renderDetails();
+  }
+}
+
+function renderEventCard(ei) {
+  const ev = EVENTS[ei];
+  const type = DATA.eventTypes[ev[2]] || "?";
+  document.getElementById("event-card-type").textContent = type + "  #" + ev[0];
+  const attrs = attrObj(ev[7]) || {};
+  const bits = ["t=" + fmtMs(ev[1]), "handle=" + ev[6].toFixed(4) + " ms"];
+  for (const key of ["request_id", "batch_id", "cluster_type", "replica_id", "stage_id", "dp_id", "is_last_stage"]) {
+    if (attrs[key] !== undefined) bits.push(key + "=" + attrs[key]);
+  }
+  document.getElementById("event-card-meta").textContent = bits.join("  ·  ");
+  const links = document.getElementById("event-card-links");
+  links.textContent = "";
+  if (ev[3] >= 0) {
+    const b = document.createElement("button");
+    b.className = "btn";
+    b.textContent = "← " + DATA.eventTypes[EVENTS[ev[3]][2]] + " #" + EVENTS[ev[3]][0];
+    b.addEventListener("click", () => jumpToEvent(ev[3]));
+    links.appendChild(b);
+  }
+  const produced = [];
+  for (let k = ev[4]; k < ev[5]; k++) produced.push(PRODUCED[k]);
+  produced.slice(0, 4).forEach(ci => {
+    const b = document.createElement("button");
+    b.className = "btn";
+    b.textContent = DATA.eventTypes[EVENTS[ci][2]] + " #" + EVENTS[ci][0] + " →";
+    b.addEventListener("click", () => jumpToEvent(ci));
+    links.appendChild(b);
+  });
+  if (produced.length > 4) {
+    const span = document.createElement("span");
+    span.className = "muted";
+    span.textContent = "+" + (produced.length - 4);
+    links.appendChild(span);
+  }
+}
+
+function appendLogChip(ei) {
+  const log = document.getElementById("event-log");
+  const chip = document.createElement("button");
+  chip.className = "log-chip";
+  chip.textContent = fmtMs(EVENTS[ei][1]) + " " + DATA.eventTypes[EVENTS[ei][2]];
+  chip.title = "event_id=" + EVENTS[ei][0];
+  chip.addEventListener("click", () => jumpToEvent(ei));
+  log.appendChild(chip);
+  log.scrollLeft = log.scrollWidth;
+}
+
+function pushEventLog(ei) {
+  if (state.eventLog[state.eventLog.length - 1] === ei) return;
+  if (state.eventLog.length >= 40) {
+    state.eventLog.shift();
+    const log = document.getElementById("event-log");
+    if (log.firstElementChild) log.firstElementChild.remove();
+  }
+  state.eventLog.push(ei);
+  appendLogChip(ei);
+}
+
+function jumpToEvent(ei) {
+  state.playing = false;
+  playBtn.textContent = "▶ 播放";
+  playBtn.classList.remove("active");
+  setSimTime(EVENTS[ei][1]);
+  showCurrentEvent(ei, true);
+  focusOn(EVENTS[ei][1], 50);
+  draw();
+}
+
+function focusOn(ts, dur) {
+  const fullRange = (MAX_T - MIN_T) || 1;
+  const range = Math.max(dur * 1.3, 20);
+  if (range >= fullRange) {
+    state.viewStart = MIN_T;
+    state.viewEnd = MAX_T;
+    return;
+  }
+  let s = ts - range * 0.15;
+  let e = s + range;
+  if (s < MIN_T) { s = MIN_T; e = s + range; }
+  if (e > MAX_T) { e = MAX_T; s = e - range; }
+  state.viewStart = s;
+  state.viewEnd = e;
 }
 scrubber.addEventListener("input", () => {
   const frac = parseFloat(scrubber.value) / 100;
@@ -664,11 +963,31 @@ function stepEvent(dir) {
   const target = dir > 0 ? idx : idx - 1;
   const ei = eventOrder[Math.max(0, Math.min(eventOrder.length - 1, target))];
   setSimTime(EVENTS[ei][1]);
-  state.selected = {type: "event", index: ei};
-  renderDetails();
+  showCurrentEvent(ei, true);
+  focusOn(EVENTS[ei][1], 50);
 }
 
 // ---- filters ---------------------------------------------------------------
+document.getElementById("btn-focus").addEventListener("click", () => {
+  const sel = state.selected;
+  if (!sel) return;
+  if (sel.type === "span") {
+    const sp = SPANS[sel.index];
+    focusOn(sp[7], sp[8]);
+  } else if (sel.type === "event") {
+    focusOn(EVENTS[sel.index][1], 50);
+  } else {
+    const r = REQS[sel.index];
+    focusOn(r.ts_ms, r.dur_ms);
+  }
+  draw();
+});
+document.getElementById("btn-reset").addEventListener("click", () => {
+  state.viewStart = MIN_T;
+  state.viewEnd = MAX_T;
+  draw();
+});
+
 const searchInput = document.getElementById("search");
 searchInput.addEventListener("input", () => { state.search = searchInput.value.trim(); refreshAll(); });
 const reqFilter = document.getElementById("req-filter");
@@ -737,6 +1056,134 @@ function renderOverview() {
     div.appendChild(kd); div.appendChild(vd);
     box.appendChild(div);
   });
+}
+
+// ---- overview charts (canvas) ---------------------------------------------
+const chartsCanvas = document.getElementById("charts");
+const chartsCtx = chartsCanvas.getContext("2d");
+
+function sizeCharts() {
+  const width = (chartsCanvas.parentElement.getBoundingClientRect().width) || 800;
+  const dpr = window.devicePixelRatio || 1;
+  chartsCanvas.width = Math.max(100, Math.floor(width * dpr));
+  chartsCanvas.height = Math.max(100, Math.floor(280 * dpr));
+  chartsCanvas.style.width = width + "px";
+  chartsCanvas.style.height = "280px";
+  chartsCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  renderCharts();
+}
+
+function renderCharts() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = chartsCanvas.width / dpr, h = chartsCanvas.height / dpr;
+  chartsCtx.clearRect(0, 0, w, h);
+  chartsCtx.font = "11px sans-serif";
+  const pad = {l: 46, r: 10};
+  const reqAttrs = REQS.map(r => attrObj(SPANS[r.span_idx][11]) || {});
+
+  // 1) TTFT / TPOT / E2E histograms
+  const sec1H = 96, sec1Y = 16;
+  const groups = [
+    {key: "ttft_ms", label: "TTFT", color: "#3b82f6"},
+    {key: "tpot_ms", label: "TPOT", color: "#22c55e"},
+    {key: "e2e_ms", label: "E2E", color: "#a855f7"},
+  ];
+  const colW = (w - pad.l - pad.r) / 3;
+  groups.forEach((g, gi) => {
+    const x0 = pad.l + gi * colW;
+    chartsCtx.fillStyle = "#374151";
+    chartsCtx.textAlign = "left";
+    chartsCtx.fillText(g.label + " 分布", x0 + 4, sec1Y + 12);
+    const vals = reqAttrs.map(a => a[g.key]).filter(v => v != null && isFinite(v));
+    if (!vals.length) return;
+    const lo = Math.min(...vals), hi = Math.max(...vals);
+    const span = hi - lo || 1;
+    const nb = 10;
+    const bins = new Array(nb).fill(0);
+    for (const v of vals) {
+      bins[Math.min(nb - 1, Math.floor(((v - lo) / span) * nb))]++;
+    }
+    const maxBin = Math.max(...bins, 1);
+    const bw = colW / nb;
+    for (let b = 0; b < nb; b++) {
+      const bh = (bins[b] / maxBin) * (sec1H - 34);
+      chartsCtx.fillStyle = g.color;
+      chartsCtx.fillRect(x0 + b * bw + 1, sec1Y + sec1H - 18 - bh, Math.max(1, bw - 2), bh);
+    }
+    chartsCtx.fillStyle = "#9ca3af";
+    chartsCtx.font = "10px sans-serif";
+    chartsCtx.textAlign = "center";
+    chartsCtx.fillText(fmtMs(lo), x0 + 8, sec1Y + sec1H - 4);
+    chartsCtx.fillText(fmtMs(hi), x0 + colW - 8, sec1Y + sec1H - 4);
+    chartsCtx.font = "11px sans-serif";
+  });
+
+  // 2) completed requests over time (bars) + cumulative (line)
+  const sec2H = 74, sec2Y = sec1Y + sec1H + 14;
+  const nb2 = 40;
+  const tSpan = (MAX_T - MIN_T) || 1;
+  const comp = new Array(nb2).fill(0);
+  REQS.forEach(r => {
+    const end = r.ts_ms + r.dur_ms;
+    const b = Math.min(nb2 - 1, Math.max(0, Math.floor(((end - MIN_T) / tSpan) * nb2)));
+    comp[b]++;
+  });
+  const maxComp = Math.max(...comp, 1);
+  const bw2 = (w - pad.l - pad.r) / nb2;
+  chartsCtx.fillStyle = "#374151";
+  chartsCtx.textAlign = "left";
+  chartsCtx.fillText("请求完成数 / 时间桶", pad.l + 4, sec2Y + 12);
+  for (let b = 0; b < nb2; b++) {
+    const bh = (comp[b] / maxComp) * (sec2H - 26);
+    chartsCtx.fillStyle = "#818cf8";
+    chartsCtx.fillRect(pad.l + b * bw2 + 1, sec2Y + sec2H - 14 - bh, Math.max(1, bw2 - 2), bh);
+  }
+  let cum = 0;
+  const cumPts = [];
+  for (let b = 0; b < nb2; b++) {
+    cum += comp[b];
+    const x = pad.l + b * bw2 + bw2 / 2;
+    const y = sec2Y + sec2H - 14 - (cum / Math.max(1, REQS.length)) * (sec2H - 26);
+    cumPts.push([x, y]);
+  }
+  chartsCtx.strokeStyle = "#ef4444";
+  chartsCtx.lineWidth = 1.5;
+  chartsCtx.beginPath();
+  cumPts.forEach(([x, y], i) => (i === 0 ? chartsCtx.moveTo(x, y) : chartsCtx.lineTo(x, y)));
+  chartsCtx.stroke();
+  chartsCtx.lineWidth = 1;
+
+  // 3) per-replica busy ratio
+  const sec3H = 74, sec3Y = sec2Y + sec2H + 12;
+  const laneColors = ["#3b82f6", "#22c55e", "#f59e0b", "#a855f7", "#06b6d4"];
+  chartsCtx.fillStyle = "#374151";
+  chartsCtx.fillText("replica 忙碌度", pad.l + 4, sec3Y + 12);
+  lanes.slice(2).forEach((lane, li) => {
+    const busy = new Array(nb2).fill(0);
+    for (const i of lane.spans) {
+      const sp = SPANS[i];
+      if (sp[0] === K.STAGE) continue;
+      const c0 = Math.max(0, Math.floor(((sp[7] - MIN_T) / tSpan) * nb2));
+      const c1 = Math.min(nb2 - 1, Math.floor(((sp[7] + sp[8] - MIN_T) / tSpan) * nb2));
+      for (let b = c0; b <= c1; b++) busy[b] = 1;
+    }
+    const color = laneColors[li % laneColors.length];
+    chartsCtx.strokeStyle = color;
+    chartsCtx.lineWidth = 1.5;
+    chartsCtx.beginPath();
+    for (let b = 0; b < nb2; b++) {
+      const x = pad.l + b * bw2 + bw2 / 2;
+      const y = sec3Y + sec3H - 14 - busy[b] * (sec3H - 26);
+      if (b === 0) chartsCtx.moveTo(x, y);
+      else chartsCtx.lineTo(x, y);
+    }
+    chartsCtx.stroke();
+    chartsCtx.fillStyle = color;
+    chartsCtx.font = "10px sans-serif";
+    chartsCtx.fillText(lane.label, pad.l + 4 + li * 110, sec3Y + sec3H - 2);
+    chartsCtx.font = "11px sans-serif";
+  });
+  chartsCtx.lineWidth = 1;
 }
 
 // ---- flame graph -----------------------------------------------------------
@@ -863,6 +1310,7 @@ function renderEvents() {
     tr.addEventListener("click", () => {
       state.selected = {type: "event", index: ei};
       setSimTime(ev[1]);
+      showCurrentEvent(ei, false);
       renderEvents(); renderDetails();
     });
     tbody.appendChild(tr);
@@ -879,6 +1327,69 @@ document.getElementById("page-next").addEventListener("click", () => {
 });
 document.getElementById("event-type-filter").addEventListener("input", e => {
   state.eventTypeFilter = e.target.value.trim(); state.eventPage = 0; renderEvents(); draw();
+});
+
+// ---- events aggregation chart ---------------------------------------------
+const evChartCanvas = document.getElementById("event-chart");
+const evChartCtx = evChartCanvas.getContext("2d");
+let evChartRows = [];
+
+function sizeEventChart() {
+  const width = evChartCanvas.parentElement.getBoundingClientRect().width || 800;
+  const dpr = window.devicePixelRatio || 1;
+  evChartCanvas.width = Math.max(100, Math.floor(width * dpr));
+  evChartCanvas.height = Math.max(100, Math.floor(110 * dpr));
+  evChartCanvas.style.width = width + "px";
+  evChartCanvas.style.height = "110px";
+  evChartCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  renderEventAgg();
+}
+
+function renderEventAgg() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = evChartCanvas.width / dpr, h = evChartCanvas.height / dpr;
+  evChartCtx.clearRect(0, 0, w, h);
+  evChartRows = [];
+  const agg = new Map();
+  for (const ei of eventOrder) {
+    if (!eventVisible(ei)) continue;
+    const type = DATA.eventTypes[EVENTS[ei][2]] || "?";
+    const cur = agg.get(type) || [0, 0];
+    cur[0]++; cur[1] += EVENTS[ei][6];
+    agg.set(type, cur);
+  }
+  const rows = Array.from(agg.entries()).sort((a, b) => b[1][0] - a[1][0]).slice(0, 12);
+  if (!rows.length) return;
+  const maxCount = rows[0][1][0] || 1;
+  const rowH = (h - 6) / rows.length;
+  evChartCtx.font = "10px sans-serif";
+  rows.forEach(([type, [count, handle]], i) => {
+    const y0 = 3 + i * rowH;
+    evChartCtx.fillStyle = i % 2 ? "#f7f8fa" : "#ffffff";
+    evChartCtx.fillRect(0, y0, w, rowH);
+    const barW = (count / maxCount) * (w - 190);
+    evChartCtx.fillStyle = eventColor(type);
+    evChartCtx.fillRect(6, y0 + 2, Math.max(2, barW), rowH - 4);
+    evChartCtx.fillStyle = "#374151";
+    evChartCtx.textAlign = "left";
+    evChartCtx.fillText(type, 10 + barW + 6, y0 + rowH / 2 + 3);
+    evChartCtx.fillStyle = "#9ca3af";
+    evChartCtx.textAlign = "right";
+    evChartCtx.fillText(count + " 次 / " + handle.toFixed(1) + "ms", w - 8, y0 + rowH / 2 + 3);
+    evChartRows.push({y0, y1: y0 + rowH, type});
+  });
+}
+
+evChartCanvas.addEventListener("click", e => {
+  const rect = evChartCanvas.getBoundingClientRect();
+  const y = e.clientY - rect.top;
+  const row = evChartRows.find(r => y >= r.y0 && y <= r.y1);
+  if (!row) return;
+  document.getElementById("event-type-filter").value = row.type;
+  state.eventTypeFilter = row.type;
+  state.eventPage = 0;
+  renderEvents();
+  renderEventAgg();
 });
 
 // ---- details ---------------------------------------------------------------
@@ -987,6 +1498,64 @@ function renderDetails() {
     pre.textContent = JSON.stringify(attrs, null, 2);
     body.appendChild(sec); body.appendChild(pre);
   }
+  // request span chain: stages + ops, clickable to jump to the timeline
+  const chain = (reqSpanChains.get(sel.index) || [])
+    .slice()
+    .sort((a, b) => SPANS[a][7] - SPANS[b][7]);
+  const stages = chain.filter(i => SPANS[i][0] === K.STAGE);
+  if (stages.length) {
+    const sec = document.createElement("div");
+    sec.className = "section";
+    sec.textContent = "span 链（" + chain.length + " 个 span，点击定位）";
+    body.appendChild(sec);
+    stages.forEach(stageIdx => {
+      const sp = SPANS[stageIdx];
+      const stageAttrs = attrObj(sp[11]) || {};
+      const tokens = Array.isArray(stageAttrs.num_tokens)
+        ? stageAttrs.num_tokens[0]
+        : stageAttrs.num_tokens;
+      const stageBtn = document.createElement("button");
+      stageBtn.className = "btn";
+      stageBtn.style.margin = "2px 4px 2px 0";
+      stageBtn.textContent = nameOfSpan(stageIdx)
+        + " [" + (tokens > 1 ? "prefill" : "decode") + "] " + fmtMs(sp[8]);
+      stageBtn.addEventListener("click", () => selectSpanAndFocus(stageIdx));
+      body.appendChild(stageBtn);
+      const ops = chain.filter(i => SPANS[i][9] === stageIdx);
+      if (ops.length) {
+        const opWrap = document.createElement("div");
+        opWrap.style.margin = "0 0 4px 14px";
+        const appendOp = opIdx => {
+          const opBtn = document.createElement("button");
+          opBtn.className = "btn";
+          opBtn.style.margin = "1px 3px 1px 0";
+          opBtn.textContent = nameOfSpan(opIdx) + " " + fmtMs(SPANS[opIdx][8]);
+          opBtn.addEventListener("click", () => selectSpanAndFocus(opIdx));
+          opWrap.appendChild(opBtn);
+        };
+        ops.slice(0, 12).forEach(appendOp);
+        if (ops.length > 12) {
+          const more = document.createElement("button");
+          more.className = "btn";
+          more.textContent = "+" + (ops.length - 12);
+          more.addEventListener("click", () => {
+            ops.slice(12).forEach(appendOp);
+            more.remove();
+          });
+          opWrap.appendChild(more);
+        }
+        body.appendChild(opWrap);
+      }
+    });
+  }
+}
+function selectSpanAndFocus(i) {
+  state.selected = {type: "span", index: i};
+  switchTab("timeline");
+  renderDetails();
+  const sp = SPANS[i];
+  focusOn(sp[7], sp[8]);
+  draw();
 }
 function selectEvent(ei) {
   state.selected = {type: "event", index: ei};
@@ -1003,10 +1572,17 @@ function switchTab(tab) {
   document.querySelectorAll(".panel-tab").forEach(p => p.classList.remove("active"));
   const isTimeline = tab === "timeline";
   document.getElementById("timeline-wrap").style.display = isTimeline ? "block" : "none";
-  if (tab === "overview") document.getElementById("overview-tab").classList.add("active");
+  if (tab === "overview") {
+    document.getElementById("overview-tab").classList.add("active");
+    setTimeout(sizeCharts, 0);
+  }
   if (tab === "flame") { document.getElementById("flame-tab").classList.add("active"); renderFlame(); }
   if (tab === "requests") { document.getElementById("requests-tab").classList.add("active"); renderRequests(); }
-  if (tab === "events") { document.getElementById("events-tab").classList.add("active"); renderEvents(); }
+  if (tab === "events") {
+    document.getElementById("events-tab").classList.add("active");
+    renderEvents();
+    setTimeout(sizeEventChart, 0);
+  }
   if (isTimeline) setTimeout(resizeCanvas, 0);
 }
 document.querySelectorAll("#tabs .tab").forEach(b => b.addEventListener("click", () => switchTab(b.dataset.tab)));
@@ -1059,7 +1635,11 @@ function init() {
   initMeta();
   setSimTime(MIN_T);
   resizeCanvas();
-  window.addEventListener("resize", resizeCanvas);
+  window.addEventListener("resize", () => {
+    resizeCanvas();
+    if (state.tab === "overview") sizeCharts();
+    if (state.tab === "events") sizeEventChart();
+  });
   const ro = new ResizeObserver(() => resizeCanvas());
   ro.observe(wrap);
 }
