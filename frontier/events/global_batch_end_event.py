@@ -191,6 +191,7 @@ class GlobalBatchEndEvent(BaseEvent):
                     duration_ms=store_metric["duration_ms"],
                     request_ids=store_metric["request_ids"],
                     failure_count=store_metric.get("failure_count", 0),
+                    domain_id=store_metric.get("domain_id", 0),
                 )
 
         thinking_requeue_events: List[BaseEvent] = []

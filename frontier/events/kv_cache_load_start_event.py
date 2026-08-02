@@ -30,6 +30,7 @@ class KVCacheLoadStartEvent(BaseEvent):
         transfer_time_ms: float,
         request_ids: List[int],
         first_segment: bool = True,
+        domain_id: int = 0,
     ) -> None:
         super().__init__(time, EventType.KV_CACHE_LOAD_START)
         self._replica_id = replica_id
@@ -42,6 +43,7 @@ class KVCacheLoadStartEvent(BaseEvent):
         self._transfer_time_ms = float(transfer_time_ms)
         self._request_ids = list(request_ids)
         self._first_segment = bool(first_segment)
+        self._domain_id = int(domain_id)
 
     def handle_event(
         self,
@@ -60,6 +62,7 @@ class KVCacheLoadStartEvent(BaseEvent):
             duration_ms=self._transfer_time_ms,
             request_ids=self._request_ids,
             first_segment=self._first_segment,
+            domain_id=self._domain_id,
         )
 
         cluster_scheduler = scheduler.get_cluster_scheduler(self._cluster_type)
@@ -68,7 +71,7 @@ class KVCacheLoadStartEvent(BaseEvent):
         )
         if hasattr(replica_scheduler, "on_multi_level_cache_load_segment_start"):
             replica_scheduler.on_multi_level_cache_load_segment_start(
-                self._hashes, self._tier, self._segment
+                self._hashes, self._tier, self._segment, self._domain_id
             )
 
         return [
@@ -83,6 +86,7 @@ class KVCacheLoadStartEvent(BaseEvent):
                 self._size_bytes,
                 self._transfer_time_ms,
                 self._request_ids,
+                self._domain_id,
             )
         ]
 
@@ -103,4 +107,5 @@ class KVCacheLoadStartEvent(BaseEvent):
             "transfer_time_ms": self._transfer_time_ms,
             "request_ids": self._request_ids,
             "first_segment": self._first_segment,
+            "domain_id": self._domain_id,
         }

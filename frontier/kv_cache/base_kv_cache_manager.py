@@ -33,6 +33,7 @@ class KVCacheManager:
         caching_hash_algo: str,
         num_preallocate_tokens: int,
         multi_level_cache: Optional[TieredCacheManager] = None,
+        multi_level_cache_domains: Optional[dict] = None,
     ) -> None:
         self.block_size = int(block_size)
         self.num_gpu_blocks = int(num_gpu_blocks)
@@ -46,6 +47,7 @@ class KVCacheManager:
         )
         self.block_pool = BlockPool(self.num_gpu_blocks, self.enable_caching)
         self.multi_level_cache = multi_level_cache
+        self.multi_level_cache_domains = dict(multi_level_cache_domains or {})
         self.req_to_blocks: defaultdict[int, list[KVCacheBlock]] = defaultdict(list)
         self.num_cached_blocks: dict[int, int] = {}
         self._newly_cached_block_hashes: defaultdict[int, list] = defaultdict(list)
@@ -71,6 +73,15 @@ class KVCacheManager:
 
     def _get_request_block_hashes(self, request: Request) -> list[int]:
         return list(request.block_hash_ids or [])
+
+    def _get_multi_level_cache(
+        self, request: Request
+    ) -> Optional[TieredCacheManager]:
+        if self.multi_level_cache_domains:
+            return self.multi_level_cache_domains.get(
+                getattr(request, "cache_domain_id", 0)
+            )
+        return self.multi_level_cache
 
     def get_computed_blocks(self, request: Request) -> tuple[list[KVCacheBlock], int]:
         if not self.enable_caching:
@@ -113,10 +124,11 @@ class KVCacheManager:
                 gpu_blocks.append(cached_block)
                 continue
 
-            if self.multi_level_cache is not None:
+            multi_level_cache = self._get_multi_level_cache(request)
+            if multi_level_cache is not None:
                 from frontier.kv_cache.tiered_cache_manager import KVCacheTier
 
-                cpu_result = self.multi_level_cache.lookup_tier(
+                cpu_result = multi_level_cache.lookup_tier(
                     block_hash, KVCacheTier.CPU
                 )
                 if cpu_result == TierLookupResult.HIT:
@@ -125,7 +137,7 @@ class KVCacheManager:
                 if cpu_result == TierLookupResult.HIT_PENDING:
                     pending_tokens += self.block_size
                     break
-                ssd_result = self.multi_level_cache.lookup_tier(
+                ssd_result = multi_level_cache.lookup_tier(
                     block_hash, KVCacheTier.SSD
                 )
                 if ssd_result == TierLookupResult.HIT:

@@ -1338,7 +1338,7 @@ class Simulator:
 
     def _collect_multi_level_cache_stats(self) -> dict:
         """Aggregate per-replica lower-tier cache stats for system metrics."""
-        aggregated: dict = {}
+        aggregated: dict = {"per_node": []}
         cluster_schedulers = getattr(
             self._global_scheduler, "_cluster_schedulers", {}
         )
@@ -1353,37 +1353,49 @@ class Simulator:
                 if collector is None:
                     continue
                 stats = collector()
-                if not stats:
+                domains = stats.get("domains") or []
+                if not domains:
                     continue
-                aggregated["replica_count"] = (
-                    aggregated.get("replica_count", 0) + 1
-                )
-                for tier in ("cpu", "ssd"):
-                    bucket = aggregated.setdefault(tier, {})
-                    for key in (
-                        "lookup_count",
-                        "hit_count",
-                        "evict_count",
-                        "used_blocks",
-                        "capacity_blocks",
-                        "write_pending",
-                    ):
-                        field = f"{tier}_{key}"
-                        bucket[key] = bucket.get(key, 0) + int(
-                            stats.get(field, 0)
+                for entry in domains:
+                    domain_id = int(entry.get("domain_id", 0))
+                    aggregated["replica_count"] = (
+                        aggregated.get("replica_count", 0) + 1
+                    )
+                    node_entry: dict = {
+                        "replica_id": int(
+                            getattr(replica_scheduler, "_replica_id", 0)
+                        ),
+                        "domain_id": domain_id,
+                    }
+                    for tier in ("cpu", "ssd"):
+                        node_bucket = node_entry.setdefault(tier, {})
+                        agg_bucket = aggregated.setdefault(tier, {})
+                        for key in (
+                            "lookup_count",
+                            "hit_count",
+                            "evict_count",
+                            "used_blocks",
+                            "capacity_blocks",
+                            "write_pending",
+                        ):
+                            field = f"{tier}_{key}"
+                            value = int(entry.get(field, 0))
+                            node_bucket[key] = value
+                            agg_bucket[key] = agg_bucket.get(key, 0) + value
+                    for key in ("unique_blocks", "unique_bytes"):
+                        aggregated[key] = aggregated.get(key, 0) + int(
+                            entry.get(key, 0)
                         )
-                for key in ("unique_blocks", "unique_bytes"):
-                    aggregated[key] = aggregated.get(key, 0) + int(
-                        stats.get(key, 0)
+                    peaks = entry.get("bandwidth_contention_peak") or {}
+                    node_entry["bandwidth_contention_peak"] = dict(peaks)
+                    aggregated_peaks = aggregated.setdefault(
+                        "bandwidth_contention_peak", {}
                     )
-                peaks = stats.get("bandwidth_contention_peak") or {}
-                aggregated_peaks = aggregated.setdefault(
-                    "bandwidth_contention_peak", {}
-                )
-                for link, peak in peaks.items():
-                    aggregated_peaks[link] = max(
-                        int(aggregated_peaks.get(link, 0)), int(peak)
-                    )
+                    for link, peak in peaks.items():
+                        aggregated_peaks[link] = max(
+                            int(aggregated_peaks.get(link, 0)), int(peak)
+                        )
+                    aggregated["per_node"].append(node_entry)
         return aggregated
 
     def _add_event(self, event: BaseEvent) -> None:

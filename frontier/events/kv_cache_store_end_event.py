@@ -20,6 +20,7 @@ class KVCacheStoreEndEvent(BaseEvent):
         cluster_type: ClusterType,
         tier: KVCacheTier,
         hashes: List[object],
+        domain_id: int = 0,
     ) -> None:
         super().__init__(time, EventType.KV_CACHE_STORE_END)
         self._replica_id = replica_id
@@ -27,6 +28,7 @@ class KVCacheStoreEndEvent(BaseEvent):
         self._cluster_type = cluster_type
         self._tier = tier
         self._hashes = list(hashes)
+        self._domain_id = int(domain_id)
 
     def handle_event(
         self,
@@ -39,7 +41,7 @@ class KVCacheStoreEndEvent(BaseEvent):
         )
         if hasattr(replica_scheduler, "on_multi_level_cache_store_complete"):
             replica_scheduler.on_multi_level_cache_store_complete(
-                self._hashes, self._tier
+                self._hashes, self._tier, self._domain_id
             )
         return []
 
@@ -55,4 +57,5 @@ class KVCacheStoreEndEvent(BaseEvent):
             "cluster_type": self._cluster_type.name,
             "tier": self._tier.value,
             "hashes": self._hashes,
+            "domain_id": self._domain_id,
         }

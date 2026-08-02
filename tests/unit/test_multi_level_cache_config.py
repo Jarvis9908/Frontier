@@ -81,6 +81,31 @@ def test_bandwidth_contention_defaults_on() -> None:
     config = AnalyticalMultiLevelCacheConfig(cpu_capacity_gb=8.0)
     assert config.enable_bandwidth_contention is True
     assert config.bandwidth_efficiency == 0.8
+    assert config.cache_domains_per_replica == 1
+    assert config.cache_domain_assignment == "replica"
+
+
+def test_cache_domain_config_validation() -> None:
+    with pytest.raises(ValueError, match="cache_domains_per_replica"):
+        AnalyticalMultiLevelCacheConfig(
+            cpu_capacity_gb=8.0, cache_domains_per_replica=0
+        )
+    with pytest.raises(ValueError, match="cache_domain_assignment"):
+        AnalyticalMultiLevelCacheConfig(
+            cpu_capacity_gb=8.0, cache_domain_assignment="random"
+        )
+    with pytest.raises(ValueError, match="requires"):
+        AnalyticalMultiLevelCacheConfig(
+            cpu_capacity_gb=8.0,
+            cache_domains_per_replica=4,
+            cache_domain_assignment="replica",
+        )
+    config = AnalyticalMultiLevelCacheConfig(
+        cpu_capacity_gb=8.0,
+        cache_domains_per_replica=4,
+        cache_domain_assignment="session_hash",
+    )
+    assert config.cache_domains_per_replica == 4
 
 
 def test_disabled_config_skips_all_guards() -> None:

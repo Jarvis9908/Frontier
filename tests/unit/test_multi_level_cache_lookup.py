@@ -191,3 +191,35 @@ def test_pending_load_gate_hides_gpu_block() -> None:
     assert len(hit_result.gpu_blocks) == 3
     assert hit_result.gpu_tokens == 48
     assert hit_result.pending_tokens == 0
+
+
+def test_domain_routing_isolates_lower_tiers() -> None:
+    domain_a = TieredCacheManager(
+        config=AnalyticalMultiLevelCacheConfig(cpu_capacity_gb=1.0),
+        num_cpu_blocks=8,
+        bytes_per_block=100,
+    )
+    domain_b = TieredCacheManager(
+        config=AnalyticalMultiLevelCacheConfig(cpu_capacity_gb=1.0),
+        num_cpu_blocks=8,
+        bytes_per_block=100,
+    )
+    domain_a.complete_store(domain_a.begin_store([11]), KVCacheTier.CPU)
+    manager = KVCacheManager(
+        block_size=16,
+        num_gpu_blocks=16,
+        enable_caching=True,
+        caching_hash_algo="builtin",
+        num_preallocate_tokens=0,
+        multi_level_cache_domains={0: domain_a, 1: domain_b},
+    )
+
+    request_a = _make_request(1, [11], num_prefill_tokens=16)
+    request_a.cache_domain_id = 0
+    request_b = _make_request(2, [11], num_prefill_tokens=16)
+    request_b.cache_domain_id = 1
+
+    result_a = manager.lookup_prefix_blocks(request_a)
+    result_b = manager.lookup_prefix_blocks(request_b)
+    assert result_a.cpu_hashes == [11]
+    assert result_b.cpu_hashes == []

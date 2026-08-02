@@ -24,6 +24,7 @@ class KVCacheLoadEndEvent(BaseEvent):
         size_bytes: int,
         transfer_time_ms: float,
         request_ids: List[int],
+        domain_id: int = 0,
     ) -> None:
         super().__init__(time, EventType.KV_CACHE_LOAD_END)
         self._replica_id = replica_id
@@ -35,6 +36,7 @@ class KVCacheLoadEndEvent(BaseEvent):
         self._size_bytes = int(size_bytes)
         self._transfer_time_ms = float(transfer_time_ms)
         self._request_ids = list(request_ids)
+        self._domain_id = int(domain_id)
 
     def handle_event(
         self,
@@ -55,6 +57,7 @@ class KVCacheLoadEndEvent(BaseEvent):
             start_time=self.time - self._transfer_time_ms * 1e-3,
             duration_ms=self._transfer_time_ms,
             request_ids=self._request_ids,
+            domain_id=self._domain_id,
         )
 
     def get_target_cluster(self) -> ClusterType:
@@ -73,4 +76,5 @@ class KVCacheLoadEndEvent(BaseEvent):
             "size_bytes": self._size_bytes,
             "transfer_time_ms": self._transfer_time_ms,
             "request_ids": self._request_ids,
+            "domain_id": self._domain_id,
         }

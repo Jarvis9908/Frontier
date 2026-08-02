@@ -2305,6 +2305,8 @@ class MetricsStore:
                     }
             if per_tier:
                 stats_block["per_tier"] = per_tier
+            if final_stats.get("per_node"):
+                stats_block["per_node"] = final_stats["per_node"]
             if final_stats.get("unique_bytes"):
                 stats_block["unique_bytes"] = int(final_stats["unique_bytes"])
                 if multi_level_cache_metrics["store_bytes"] > 0:
@@ -4691,6 +4693,7 @@ class MetricsStore:
         request_ids: list,
         failure_count: int = 0,
         tier: str = "cpu",
+        domain_id: int = 0,
     ) -> None:
         """Record a write-through store into a lower tier (phase 1: CPU)."""
         if not self._config.write_metrics:
@@ -4725,6 +4728,7 @@ class MetricsStore:
                         "blocks": len(hashes),
                         "bytes": int(size_bytes),
                         "transfer_time_ms": float(duration_ms),
+                        "domain_id": int(domain_id),
                     },
                 )
             )
@@ -4742,6 +4746,7 @@ class MetricsStore:
         duration_ms: float,
         request_ids: list,
         first_segment: bool = True,
+        domain_id: int = 0,
     ) -> None:
         """Record a lower-tier load segment (async path).
 
@@ -4782,6 +4787,7 @@ class MetricsStore:
                         "blocks": len(hashes),
                         "bytes": int(size_bytes),
                         "transfer_time_ms": float(duration_ms),
+                        "domain_id": int(domain_id),
                     },
                 )
             )

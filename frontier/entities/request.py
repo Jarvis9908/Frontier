@@ -155,6 +155,7 @@ class Request(BaseEntity):
         self._multi_level_cache_load_blocks: int = 0
         self._multi_level_cache_load_bytes: int = 0
         self._multi_level_cache_load_accounted_in_timeline: bool = False
+        self._cache_domain_id: int = 0
         self._m2n_transfer_time_attn_to_ffn: float = 0.0  # Total A→F transfer time
         self._m2n_transfer_time_ffn_to_attn: float = 0.0  # Total F→A transfer time
 
@@ -849,6 +850,15 @@ class Request(BaseEntity):
     @multi_level_cache_load_accounted_in_timeline.setter
     def multi_level_cache_load_accounted_in_timeline(self, value: bool) -> None:
         self._multi_level_cache_load_accounted_in_timeline = bool(value)
+
+    @property
+    def cache_domain_id(self) -> int:
+        """Node-local cache domain this request's KV blocks belong to."""
+        return self._cache_domain_id
+
+    @cache_domain_id.setter
+    def cache_domain_id(self, value: int) -> None:
+        self._cache_domain_id = int(value)
 
     @property
     def total_m2n_transfer_time(self) -> float:
@@ -1897,6 +1907,7 @@ class Request(BaseEntity):
         self._multi_level_cache_load_blocks = 0
         self._multi_level_cache_load_bytes = 0
         self._multi_level_cache_load_accounted_in_timeline = False
+        self._cache_domain_id = 0
         self._num_prefill_tokens_cached = 0
 
         self._scheduled = False
@@ -2010,6 +2021,7 @@ class Request(BaseEntity):
         self._multi_level_cache_load_blocks = 0
         self._multi_level_cache_load_bytes = 0
         self._multi_level_cache_load_accounted_in_timeline = False
+        self._cache_domain_id = 0
         self._m2n_transfer_time_attn_to_ffn = 0.0
         self._m2n_transfer_time_ffn_to_attn = 0.0
         self._first_decode_token_completed_at = 0.0

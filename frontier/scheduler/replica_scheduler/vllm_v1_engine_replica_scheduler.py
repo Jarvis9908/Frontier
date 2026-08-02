@@ -37,6 +37,7 @@ from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
     AnalyticalTierTransferPredictor,
 )
 from frontier.kv_cache_transfer.bandwidth_ledger import TransferBandwidthLedger
+from frontier.kv_cache.domain_resolver import resolve_cache_domain_id
 from frontier.logger import get_cluster_logger
 from frontier.scheduler.replica_scheduler.base_replica_scheduler import (
     BaseReplicaScheduler,
@@ -256,9 +257,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._prefill_iteration_reserved_tokens_remaining = 0
         self._decode_iteration_reserved_slots_remaining = 0
         self._kv_cache_manager: Optional[ReplicaKVCacheManager] = None
-        self._multi_level_cache: Optional[TieredCacheManager] = None
+        self._multi_level_cache_domains: Dict[int, TieredCacheManager] = {}
         self._tier_transfer_predictor: Optional[AnalyticalTierTransferPredictor] = None
-        self._tier_bandwidth_ledger: Optional[TransferBandwidthLedger] = None
+        self._tier_bandwidth_ledgers: Dict[int, TransferBandwidthLedger] = {}
         self._multi_level_cache_async_load: bool = False
         if (
             bool(getattr(self._config, "enable_prefix_caching", False))
@@ -266,6 +267,22 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         ):
             multi_level_cache_config = getattr(
                 self, "_multi_level_cache_config", None
+            )
+            _log_frontier_vllm_v1_schedule_decision(
+                {
+                    "event": "multi_level_cache_probe",
+                    "replica_id": self._replica_id,
+                    "prefix_caching": bool(
+                        getattr(self._config, "enable_prefix_caching", False)
+                    ),
+                    "cluster_type": str(self._cluster_type),
+                    "config_present": multi_level_cache_config is not None,
+                    "config_type": str(
+                        multi_level_cache_config.get_type()
+                        if multi_level_cache_config is not None
+                        else None
+                    ),
+                }
             )
             if (
                 multi_level_cache_config is not None
@@ -275,6 +292,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 == MultiLevelCacheType.ANALYTICAL
                 and self._cluster_type == ClusterType.MONOLITHIC
             ):
+                self._multi_level_cache_config = multi_level_cache_config
                 bytes_per_block = self._memory_planner.get_kv_cache_bytes_per_block(
                     int(self._config.block_size)
                 )
@@ -291,17 +309,40 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         * (1024**3)
                         // bytes_per_block
                     )
+                _log_frontier_vllm_v1_schedule_decision(
+                    {
+                        "event": "multi_level_cache_init",
+                        "replica_id": self._replica_id,
+                        "config_present": multi_level_cache_config is not None,
+                        "config_type": str(
+                            multi_level_cache_config.get_type()
+                            if multi_level_cache_config is not None
+                            else None
+                        ),
+                        "bytes_per_block": bytes_per_block,
+                        "cpu_blocks": num_cpu_blocks,
+                        "ssd_blocks": num_ssd_blocks,
+                    }
+                )
                 if num_cpu_blocks > 0 or num_ssd_blocks > 0:
-                    self._multi_level_cache = TieredCacheManager(
-                        config=multi_level_cache_config,
-                        num_cpu_blocks=num_cpu_blocks,
-                        num_ssd_blocks=num_ssd_blocks,
-                        bytes_per_block=bytes_per_block,
-                    )
                     self._tier_transfer_predictor = AnalyticalTierTransferPredictor(
                         multi_level_cache_config
                     )
-                    self._tier_bandwidth_ledger = TransferBandwidthLedger()
+                    num_domains = int(
+                        multi_level_cache_config.cache_domains_per_replica
+                    )
+                    for domain_id in range(num_domains):
+                        self._multi_level_cache_domains[domain_id] = (
+                            TieredCacheManager(
+                                config=multi_level_cache_config,
+                                num_cpu_blocks=num_cpu_blocks,
+                                num_ssd_blocks=num_ssd_blocks,
+                                bytes_per_block=bytes_per_block,
+                            )
+                        )
+                        self._tier_bandwidth_ledgers[domain_id] = (
+                            TransferBandwidthLedger()
+                        )
                     self._multi_level_cache_async_load = bool(
                         multi_level_cache_config.enable_async_load
                     )
@@ -315,8 +356,33 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 num_preallocate_tokens=int(
                     getattr(self._config, "num_preallocate_tokens", 0)
                 ),
-                multi_level_cache=self._multi_level_cache,
+                multi_level_cache_domains=self._multi_level_cache_domains,
             )
+
+    def _multi_level_cache_for_domain(
+        self, domain_id: int
+    ) -> Optional[TieredCacheManager]:
+        return self._multi_level_cache_domains.get(int(domain_id))
+
+    def _tier_ledger_for_domain(
+        self, domain_id: int
+    ) -> Optional[TransferBandwidthLedger]:
+        return self._tier_bandwidth_ledgers.get(int(domain_id))
+
+    def _ensure_request_cache_domain(self, request: Request) -> None:
+        """Assign the request's node-local cache domain (cache_domain_id)."""
+        if not self._multi_level_cache_domains:
+            return
+        config = self._multi_level_cache_config
+        assignment = getattr(
+            config, "cache_domain_assignment", "replica"
+        )
+        request.cache_domain_id = resolve_cache_domain_id(
+            assignment,
+            request_id=request.id,
+            session_id=getattr(request, "session_id", None),
+            num_domains=len(self._multi_level_cache_domains),
+        )
 
     def _create_batch(self, requests: List[Request], num_tokens: List[int]) -> Batch:
         batch = super()._create_batch(requests, num_tokens)
@@ -1243,7 +1309,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             )
         assert self._kv_cache_manager is not None
 
-        if self._multi_level_cache is None:
+        if not self._multi_level_cache_domains:
             computed_blocks, num_computed_tokens = (
                 self._kv_cache_manager.get_computed_blocks(request)
             )
@@ -1373,12 +1439,15 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         start_time: float,
     ) -> None:
         """Record synchronous lower-tier load time (enable_async_load=False)."""
+        multi_level_cache = self._multi_level_cache_for_domain(
+            getattr(request, "cache_domain_id", 0)
+        )
         if (
-            self._multi_level_cache is None
+            multi_level_cache is None
             or self._tier_transfer_predictor is None
         ):
             return
-        bytes_per_block = self._multi_level_cache.bytes_per_block
+        bytes_per_block = multi_level_cache.bytes_per_block
         num_cpu_blocks = len(cpu_hashes)
         num_ssd_blocks = len(ssd_hashes)
         if num_cpu_blocks == 0 and num_ssd_blocks == 0:
@@ -1401,9 +1470,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         from frontier.kv_cache.tiered_cache_manager import KVCacheTier
 
         if num_cpu_blocks > 0:
-            self._multi_level_cache.touch(cpu_hashes, KVCacheTier.CPU)
+            multi_level_cache.touch(cpu_hashes, KVCacheTier.CPU)
         if num_ssd_blocks > 0:
-            self._multi_level_cache.touch(ssd_hashes, KVCacheTier.SSD)
+            multi_level_cache.touch(ssd_hashes, KVCacheTier.SSD)
         request.on_multi_level_cache_load(
             load_time_ms / 1e3,
             float(start_time),
@@ -1986,27 +2055,31 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         """Write-through store trigger: persist newly full blocks to every
         enabled lower tier at batch end (async events in phase 2)."""
         if (
-            self._multi_level_cache is None
+            not self._multi_level_cache_domains
             or self._tier_transfer_predictor is None
             or self._kv_cache_manager is None
             or self._cluster_type != ClusterType.MONOLITHIC
         ):
             return
-        bytes_per_block = self._multi_level_cache.bytes_per_block
         store_time = float(time) if time is not None else 0.0
-        ledger = self._tier_bandwidth_ledger
         for request in batch.requests:
             hashes = self._kv_cache_manager.take_newly_cached_block_hashes(request)
             if not hashes:
                 continue
+            domain_id = getattr(request, "cache_domain_id", 0)
+            multi_level_cache = self._multi_level_cache_for_domain(domain_id)
+            ledger = self._tier_ledger_for_domain(domain_id)
+            if multi_level_cache is None or ledger is None:
+                continue
+            bytes_per_block = multi_level_cache.bytes_per_block
             if self._multi_level_cache_async_load:
                 for tier, link, duration_fn in (
                     (KVCacheTier.CPU, "cpu", self._tier_transfer_predictor.get_store_time_ms),
                     (KVCacheTier.SSD, "ssd_write", self._tier_transfer_predictor.get_ssd_store_time_ms),
                 ):
-                    if not self._multi_level_cache.is_tier_enabled(tier):
+                    if not multi_level_cache.is_tier_enabled(tier):
                         continue
-                    storing = self._multi_level_cache.begin_store(hashes, tier)
+                    storing = multi_level_cache.begin_store(hashes, tier)
                     if not storing:
                         continue
                     concurrency = ledger.begin(link)
@@ -2020,11 +2093,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                             "size_bytes": len(storing) * bytes_per_block,
                             "duration_ms": duration_ms,
                             "request_ids": [request.id],
+                            "domain_id": domain_id,
                         }
                     )
             else:
-                storing = self._multi_level_cache.begin_store(hashes)
-                self._multi_level_cache.complete_store(storing)
+                storing = multi_level_cache.begin_store(hashes)
+                multi_level_cache.complete_store(storing)
                 if not storing:
                     continue
                 duration_ms = self._tier_transfer_predictor.get_store_time_ms(
@@ -2041,6 +2115,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         "duration_ms": duration_ms,
                         "request_ids": [request.id],
                         "failure_count": 0,
+                        "domain_id": domain_id,
                     }
                 )
 
@@ -2062,6 +2137,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 descriptor["size_bytes"],
                 descriptor["duration_ms"],
                 descriptor["request_ids"],
+                descriptor.get("domain_id", 0),
             )
             for descriptor in self._pending_multi_level_store_events
         ]
@@ -2069,17 +2145,15 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         return events
 
     def on_multi_level_cache_store_complete(
-        self, hashes: List[object], tier
+        self, hashes: List[object], tier, domain_id: int = 0
     ) -> None:
-        if self._multi_level_cache is not None:
-            self._multi_level_cache.complete_store(hashes, tier)
-        if self._tier_bandwidth_ledger is not None:
-            link = (
-                "cpu"
-                if tier == KVCacheTier.CPU
-                else "ssd_write"
-            )
-            self._tier_bandwidth_ledger.end(link)
+        multi_level_cache = self._multi_level_cache_for_domain(domain_id)
+        if multi_level_cache is not None:
+            multi_level_cache.complete_store(hashes, tier)
+        ledger = self._tier_ledger_for_domain(domain_id)
+        if ledger is not None:
+            link = "cpu" if tier == KVCacheTier.CPU else "ssd_write"
+            ledger.end(link)
 
     def take_pending_multi_level_load_events(
         self, time: float, replica_id: int, dp_id: int, cluster_type: ClusterType
@@ -2087,15 +2161,22 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         from frontier.events.kv_cache_load_start_event import KVCacheLoadStartEvent
         from frontier.kv_cache.tiered_cache_manager import KVCacheTier
 
-        if self._multi_level_cache is None or self._tier_transfer_predictor is None:
+        if (
+            not self._multi_level_cache_domains
+            or self._tier_transfer_predictor is None
+        ):
             return []
-        bytes_per_block = self._multi_level_cache.bytes_per_block
         events: List[Any] = []
-        ledger = self._tier_bandwidth_ledger
         for request_id in list(self._pending_multi_level_load_requests):
             plan = self._pending_multi_level_load_plans.pop(request_id, None)
             if plan is None:
                 continue
+            domain_id = int(plan.get("domain_id", 0))
+            multi_level_cache = self._multi_level_cache_for_domain(domain_id)
+            ledger = self._tier_ledger_for_domain(domain_id)
+            if multi_level_cache is None or ledger is None:
+                continue
+            bytes_per_block = multi_level_cache.bytes_per_block
             cpu_hashes = plan["cpu_hashes"]
             ssd_hashes = plan["ssd_hashes"]
             if cpu_hashes:
@@ -2115,6 +2196,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         len(cpu_hashes) * bytes_per_block,
                         duration_ms,
                         [request_id],
+                        True,
+                        domain_id,
                     )
                 )
             if ssd_hashes:
@@ -2134,19 +2217,26 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         len(ssd_hashes) * bytes_per_block,
                         duration_ms,
                         [request_id],
+                        True,
+                        domain_id,
                     )
                 )
         return events
 
     def on_multi_level_cache_load_segment_start(
-        self, hashes: List[object], tier, segment: str
+        self,
+        hashes: List[object],
+        tier,
+        segment: str,
+        domain_id: int = 0,
     ) -> None:
-        if self._multi_level_cache is None:
+        multi_level_cache = self._multi_level_cache_for_domain(domain_id)
+        if multi_level_cache is None:
             return
         if segment == "ssd_to_cpu":
-            self._multi_level_cache.begin_ssd_load(hashes)
+            multi_level_cache.begin_ssd_load(hashes)
         elif segment == "cpu_to_gpu":
-            self._multi_level_cache.begin_cpu_load(hashes)
+            multi_level_cache.begin_cpu_load(hashes)
 
     def on_multi_level_cache_load_segment_end(
         self,
@@ -2157,25 +2247,28 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         start_time: float,
         duration_ms: float,
         request_ids: List[int],
+        domain_id: int = 0,
     ) -> List[Any]:
         from frontier.events.kv_cache_load_start_event import KVCacheLoadStartEvent
         from frontier.events.replica_schedule_event import ReplicaScheduleEvent
         from frontier.kv_cache.tiered_cache_manager import KVCacheTier
 
+        multi_level_cache = self._multi_level_cache_for_domain(domain_id)
+        ledger = self._tier_ledger_for_domain(domain_id)
         if (
-            self._multi_level_cache is None
+            multi_level_cache is None
             or self._tier_transfer_predictor is None
             or self._kv_cache_manager is None
         ):
             return []
-        bytes_per_block = self._multi_level_cache.bytes_per_block
+        bytes_per_block = multi_level_cache.bytes_per_block
 
         if segment == "ssd_to_cpu":
-            ok_hashes, failed_hashes = self._multi_level_cache.on_ssd_to_cpu_complete(
+            ok_hashes, failed_hashes = multi_level_cache.on_ssd_to_cpu_complete(
                 hashes
             )
-            if self._tier_bandwidth_ledger is not None:
-                self._tier_bandwidth_ledger.end("ssd_read")
+            if ledger is not None:
+                ledger.end("ssd_read")
             if failed_hashes:
                 self._kv_cache_manager.on_load_complete(
                     failed_hashes, success=False
@@ -2191,11 +2284,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     )
             if not ok_hashes:
                 return []
-            concurrency = (
-                self._tier_bandwidth_ledger.begin("cpu")
-                if self._tier_bandwidth_ledger is not None
-                else 1
-            )
+            concurrency = ledger.begin("cpu") if ledger is not None else 1
             segment2_ms = self._tier_transfer_predictor.get_load_time_ms(
                 len(ok_hashes), bytes_per_block, concurrency
             )
@@ -2212,14 +2301,15 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     segment2_ms,
                     request_ids,
                     False,
+                    domain_id,
                 )
             ]
 
         if segment == "cpu_to_gpu":
-            self._multi_level_cache.on_cpu_load_complete(hashes)
+            multi_level_cache.on_cpu_load_complete(hashes)
             self._kv_cache_manager.on_load_complete(hashes, success=True)
-            if self._tier_bandwidth_ledger is not None:
-                self._tier_bandwidth_ledger.end("cpu")
+            if ledger is not None:
+                ledger.end("cpu")
             for request_id in request_ids:
                 request = self._find_request_by_id(request_id)
                 if request is not None:
@@ -2256,14 +2346,17 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         return metrics
 
     def make_multi_level_cache_stats(self) -> Dict[str, Any]:
-        stats: Dict[str, Any] = {}
-        if self._multi_level_cache is not None:
-            stats = dict(self._multi_level_cache.make_stats())
-        if self._tier_bandwidth_ledger is not None:
-            stats["bandwidth_contention_peak"] = (
-                self._tier_bandwidth_ledger.make_stats()
-            )
-        return stats
+        domains = []
+        for domain_id, multi_level_cache in sorted(
+            self._multi_level_cache_domains.items()
+        ):
+            entry = dict(multi_level_cache.make_stats())
+            entry["domain_id"] = int(domain_id)
+            ledger = self._tier_ledger_for_domain(domain_id)
+            if ledger is not None:
+                entry["bandwidth_contention_peak"] = ledger.make_stats()
+            domains.append(entry)
+        return {"domains": domains}
 
     def on_batch_end(self, batch: Batch) -> None:
         """
@@ -3593,6 +3686,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
 
             # Calculate number of new tokens to process
             if self._is_prefix_caching_enabled() and not request.is_prefill_complete:
+                self._ensure_request_cache_domain(request)
                 (
                     computed_blocks,
                     prefix_cached_tokens,
@@ -3698,6 +3792,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     "ssd_hashes": list(ssd_hashes),
                     "cpu_tokens": int(cpu_tokens),
                     "ssd_tokens": int(ssd_tokens),
+                    "domain_id": int(request.cache_domain_id),
                 }
                 self._pending_multi_level_load_requests.add(request.id)
                 request.multi_level_cache_load_accounted_in_timeline = True

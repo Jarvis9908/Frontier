@@ -76,6 +76,27 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
             )
         },
     )
+    cache_domains_per_replica: int = field(
+        default=1,
+        metadata={
+            "help": (
+                "Number of node-local cache domains (machines) inside each "
+                "replica. 1 keeps the current per-replica semantics; >1 models "
+                "a single engine spanning multiple machines."
+            )
+        },
+    )
+    cache_domain_assignment: str = field(
+        default="replica",
+        metadata={
+            "help": (
+                "How requests map to cache domains: 'replica' (domain 0; "
+                "requires cache_domains_per_replica=1), 'session_hash' "
+                "(session_id % domains), or 'round_robin' (request_id % domains)."
+            ),
+            "choices": ["replica", "session_hash", "round_robin"],
+        },
+    )
     bandwidth_efficiency: float = field(
         default=0.8,
         metadata={
@@ -146,6 +167,26 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
         _require_positive(self.cpu_to_ssd_bandwidth_gbps, "cpu_to_ssd_bandwidth_gbps")
         _require_non_negative(self.cpu_to_ssd_latency_ms, "cpu_to_ssd_latency_ms")
         _require_at_least_one(self.compression_ratio, "compression_ratio")
+        _require_positive(self.cache_domains_per_replica, "cache_domains_per_replica")
+        if self.cache_domain_assignment not in (
+            "replica",
+            "session_hash",
+            "round_robin",
+        ):
+            raise ValueError(
+                "cache_domain_assignment must be one of "
+                "('replica', 'session_hash', 'round_robin'), "
+                f"got {self.cache_domain_assignment!r}"
+            )
+        if (
+            self.cache_domain_assignment == "replica"
+            and self.cache_domains_per_replica != 1
+        ):
+            raise ValueError(
+                "cache_domain_assignment='replica' requires "
+                "cache_domains_per_replica=1 (one domain per replica); "
+                f"got cache_domains_per_replica={self.cache_domains_per_replica}"
+            )
         if self.bandwidth_efficiency <= 0 or self.bandwidth_efficiency > 1.0:
             raise ValueError(
                 "bandwidth_efficiency must be in (0, 1], "
