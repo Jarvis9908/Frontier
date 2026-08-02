@@ -35,6 +35,26 @@ class ReplicaStageScheduleEvent(BaseEvent):
         self._batch_stage = None
         self._is_last_stage = None
 
+    def _is_layerwise_dense_chain_enabled(
+        self, cluster_scheduler: BaseClusterScheduler, is_moe: bool
+    ) -> bool:
+        """Layerwise dense chain only applies to co-location dense batches
+        when the multi-level cache config enables layerwise load."""
+        if (
+            self._cluster_type != ClusterType.MONOLITHIC
+            or is_moe
+            or int(getattr(self._batch, "num_prefill_tokens", 0)) <= 0
+        ):
+            return False
+        try:
+            replica_scheduler = cluster_scheduler.get_dp_replica_scheduler(
+                self._replica_id, self._dp_id
+            )
+        except Exception:
+            return False
+        config = getattr(replica_scheduler, "_multi_level_cache_config", None)
+        return bool(getattr(config, "enable_layerwise_load", False))
+
     def handle_event(
         self, scheduler: "BaseGlobalScheduler", metrics_store: MetricsStore
     ) -> List[BaseEvent]:
@@ -256,6 +276,38 @@ class ReplicaStageScheduleEvent(BaseEvent):
                         f"attention_time_s={attention_time:.6f}"
                     )
 
+                    # Layerwise load gate: the MoE prefill chain waits for
+                    # layer 0's KV before emitting the first pre_moe sync.
+                    replica_scheduler = cluster_scheduler.get_dp_replica_scheduler(
+                        self._replica_id, self._dp_id
+                    )
+                    if (
+                        hasattr(replica_scheduler, "is_layerwise_layer_ready")
+                        and not replica_scheduler.is_layerwise_layer_ready(
+                            batch, first_layer_id
+                        )
+                    ):
+                        if hasattr(
+                            replica_scheduler,
+                            "register_layerwise_waiting_batch",
+                        ):
+                            num_layers = int(
+                                stage_scheduler._execution_time_predictor._num_layers_per_pipeline_stage
+                            )
+                            replica_scheduler.register_layerwise_waiting_batch(
+                                batch,
+                                layer_id=first_layer_id,
+                                stage_id=self._stage_id,
+                                num_layers=num_layers,
+                                layer_execution_time=attention_time,
+                                residual=0.0,
+                                batch_stage=None,
+                                is_last_stage=self._is_last_stage,
+                                cluster_type=self._cluster_type,
+                                kind="moe",
+                                stage_execution_time=attention_time,
+                            )
+                        return []
                     # Schedule first sync point (pre_moe) after first layer's attention computation
                     return [
                         PrefillSyncEvent(
@@ -674,6 +726,80 @@ class ReplicaStageScheduleEvent(BaseEvent):
         )
         self._batch_stage = batch_stage
         self._is_last_stage = stage_scheduler.is_last_stage
+
+        # Layerwise dense prefill chain (co-location only): replace the
+        # one-shot BatchStageEndEvent with a per-layer event chain so KV
+        # loads can overlap compute layer by layer. The chain total matches
+        # the one-shot prediction exactly (residual at the final layer).
+        if self._is_layerwise_dense_chain_enabled(cluster_scheduler, is_moe):
+            from frontier.events.prefill_layer_end_event import (
+                PrefillLayerEndEvent,
+            )
+
+            predictor = stage_scheduler._execution_time_predictor
+            num_layers = int(predictor._num_layers_per_pipeline_stage)
+            single_layer_time = (
+                execution_time.get_single_layer_block_time() * 1e-3
+            )
+            residual_time = max(
+                execution_time.total_time - num_layers * single_layer_time,
+                0.0,
+            )
+            replica_scheduler = cluster_scheduler.get_dp_replica_scheduler(
+                self._replica_id, self._dp_id
+            )
+            if hasattr(replica_scheduler, "scale_layerwise_compute_time"):
+                single_layer_time = (
+                    replica_scheduler.scale_layerwise_compute_time(
+                        batch, single_layer_time
+                    )
+                )
+            batch._prefill_stage_start_time = self.time
+            self._batch_stage.on_schedule(self.time)
+            metrics_store.on_replica_stage_schedule(
+                self.time,
+                self._replica_id,
+                self._stage_id,
+                self._batch_stage,
+                execution_time,
+                self._cluster_type,
+                self._dp_id,
+            )
+            if (
+                hasattr(replica_scheduler, "is_layerwise_layer_ready")
+                and not replica_scheduler.is_layerwise_layer_ready(batch, 0)
+            ):
+                if hasattr(
+                    replica_scheduler, "register_layerwise_waiting_batch"
+                ):
+                    replica_scheduler.register_layerwise_waiting_batch(
+                        batch,
+                        layer_id=0,
+                        stage_id=self._stage_id,
+                        num_layers=num_layers,
+                        layer_execution_time=single_layer_time,
+                        residual=residual_time,
+                        batch_stage=self._batch_stage,
+                        is_last_stage=self._is_last_stage,
+                        cluster_type=self._cluster_type,
+                    )
+                return []
+            return [
+                PrefillLayerEndEvent(
+                    self.time + single_layer_time,
+                    self._replica_id,
+                    self._stage_id,
+                    batch,
+                    self._dp_id,
+                    0,
+                    num_layers,
+                    single_layer_time,
+                    self._cluster_type,
+                    self._batch_stage,
+                    self._is_last_stage,
+                    residual_time,
+                )
+            ]
 
         # Diagnostic logging for execution time
         import math

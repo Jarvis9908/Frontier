@@ -20,6 +20,7 @@ from frontier.events.kv_cache_load_start_event import KVCacheLoadStartEvent
 from frontier.events.kv_cache_store_end_event import KVCacheStoreEndEvent
 from frontier.events.kv_cache_store_start_event import KVCacheStoreStartEvent
 from frontier.events.thinking_round_requeue_event import ThinkingRoundRequeueEvent
+from frontier.events.prefill_layer_end_event import PrefillLayerEndEvent
 
 
 __all__ = [
@@ -45,4 +46,5 @@ __all__ = [
     "KVCacheStoreEndEvent",
     "KVCacheStoreStartEvent",
     "ThinkingRoundRequeueEvent",
+    "PrefillLayerEndEvent",
 ]
