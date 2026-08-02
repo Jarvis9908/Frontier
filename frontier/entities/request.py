@@ -150,6 +150,10 @@ class Request(BaseEntity):
         self._kv_cache_transfer_time: float = 0.0  # Total KV cache transfer time
         self._kv_cache_transfer_start_time: Optional[float] = None
         self._kv_cache_transfer_end_time: Optional[float] = None
+        self._multi_level_cache_load_time: float = 0.0
+        self._multi_level_cache_load_start_time: Optional[float] = None
+        self._multi_level_cache_load_blocks: int = 0
+        self._multi_level_cache_load_bytes: int = 0
         self._m2n_transfer_time_attn_to_ffn: float = 0.0  # Total A→F transfer time
         self._m2n_transfer_time_ffn_to_attn: float = 0.0  # Total F→A transfer time
 
@@ -819,6 +823,24 @@ class Request(BaseEntity):
         return self._kv_cache_transfer_end_time
 
     @property
+    def multi_level_cache_load_time(self) -> float:
+        """Total lower-tier KV cache load time (sync approximation)."""
+        return self._multi_level_cache_load_time
+
+    @property
+    def multi_level_cache_load_start_time(self) -> Optional[float]:
+        """Earliest lower-tier KV cache load start timestamp in seconds."""
+        return self._multi_level_cache_load_start_time
+
+    @property
+    def multi_level_cache_load_blocks(self) -> int:
+        return self._multi_level_cache_load_blocks
+
+    @property
+    def multi_level_cache_load_bytes(self) -> int:
+        return self._multi_level_cache_load_bytes
+
+    @property
     def total_m2n_transfer_time(self) -> float:
         """Total M2N transfer time (A→F + F→A) for this request."""
         return self._m2n_transfer_time_attn_to_ffn + self._m2n_transfer_time_ffn_to_attn
@@ -903,6 +925,25 @@ class Request(BaseEntity):
             self._kv_cache_transfer_start_time,
             start_time,
         )
+
+    def on_multi_level_cache_load(
+        self,
+        load_time: float,
+        start_time: float,
+        num_blocks: int,
+        num_bytes: int,
+    ) -> None:
+        """Record lower-tier KV cache load time (phase 1 sync approximation)."""
+        self._multi_level_cache_load_time += float(load_time)
+        if self._multi_level_cache_load_start_time is None:
+            self._multi_level_cache_load_start_time = float(start_time)
+        else:
+            self._multi_level_cache_load_start_time = min(
+                self._multi_level_cache_load_start_time,
+                float(start_time),
+            )
+        self._multi_level_cache_load_blocks += int(num_blocks)
+        self._multi_level_cache_load_bytes += int(num_bytes)
 
     def on_kv_cache_transfer_complete(
         self,
@@ -1841,6 +1882,10 @@ class Request(BaseEntity):
         self._decode_first_token_completed_at = 0.0
         self._kv_cache_transfer_start_time = None
         self._kv_cache_transfer_end_time = None
+        self._multi_level_cache_load_time = 0.0
+        self._multi_level_cache_load_start_time = None
+        self._multi_level_cache_load_blocks = 0
+        self._multi_level_cache_load_bytes = 0
         self._num_prefill_tokens_cached = 0
 
         self._scheduled = False
@@ -1949,6 +1994,10 @@ class Request(BaseEntity):
         self._kv_cache_transfer_time = 0.0
         self._kv_cache_transfer_start_time = None
         self._kv_cache_transfer_end_time = None
+        self._multi_level_cache_load_time = 0.0
+        self._multi_level_cache_load_start_time = None
+        self._multi_level_cache_load_blocks = 0
+        self._multi_level_cache_load_bytes = 0
         self._m2n_transfer_time_attn_to_ffn = 0.0
         self._m2n_transfer_time_ffn_to_attn = 0.0
         self._first_decode_token_completed_at = 0.0

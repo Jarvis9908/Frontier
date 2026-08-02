@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Sequence
 
 from frontier.config import (
+    BaseMultiLevelCacheConfig,
     BaseReplicaSchedulerConfig,
     BaseRequestGeneratorConfig,
     ReplicaConfig,
@@ -33,7 +34,8 @@ class BaseReplicaScheduler(ABC):
         cluster_type: ClusterType = None,
         dp_id: int = None,
         af_pipeline_num_micro_batch: int = -1,
-        cluster_scheduler = None
+        cluster_scheduler = None,
+        multi_level_cache_config: BaseMultiLevelCacheConfig = None,
     ) -> None:
         self._config = replica_scheduler_config
         self._replica_config = replica_config
@@ -47,6 +49,7 @@ class BaseReplicaScheduler(ABC):
         self._dp_id = dp_id
         self._af_pipeline_num_micro_batch = af_pipeline_num_micro_batch
         self._cluster_scheduler = cluster_scheduler
+        self._multi_level_cache_config = multi_level_cache_config
 
         self._max_blocks_per_sequence = (
             self._request_generator_config.max_tokens // self._config.block_size
@@ -57,6 +60,7 @@ class BaseReplicaScheduler(ABC):
             replica=replica,
             cluster_type=self._cluster_type,
         )
+        self._memory_planner = memory_planner
 
         num_blocks_mode = getattr(self._config, "num_blocks_mode", "memory_planner")
         if num_blocks_mode not in {
@@ -782,7 +786,7 @@ class BaseReplicaScheduler(ABC):
     def on_batch_end(self, batch: Batch) -> None:
         pass
 
-    def on_cluster_stage_end(self, _batch: Batch) -> None:
+    def on_cluster_stage_end(self, _batch: Batch, _time: float = None) -> None:
         """Hook for cluster-internal stage completion.
 
         Default implementation is a no-op. Concrete replica schedulers may override
@@ -790,6 +794,7 @@ class BaseReplicaScheduler(ABC):
         running-batch semantics defined by Solution A).
         """
         del _batch  # explicitly mark unused in default implementation
+        del _time  # explicitly mark unused in default implementation
         return
 
     @abstractmethod

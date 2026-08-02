@@ -253,6 +253,7 @@ class Simulator:
             predictors=self._predictors,
             kv_cache_transfer_predictor=kv_cache_transfer_predictor,
             m2n_transfer_predictor=m2n_transfer_predictor,
+            multi_level_cache_config=self._config.multi_level_cache_config,
             enable_parallel_mode=enable_parallel,
             max_inter_cluster_queue_size=self._config.max_inter_cluster_queue_size,
         )

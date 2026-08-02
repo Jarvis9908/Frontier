@@ -163,6 +163,7 @@ class RequestMetricsTimeDistributions(enum.Enum):
     TTFT = "ttft"  # Total time from arrival to prefill completion
     TTFT_PREFILL_ONLY = "ttft_prefill_only"  # Prefill execution time component
     TTFT_KV_TRANSFER = "ttft_kv_transfer"  # KV cache transfer time component (PD/PD+AF modes)
+    TTFT_MULTI_LEVEL_LOAD = "ttft_multi_level_load"  # Lower-tier KV load time component
     TTFT_DECODE_FIRST_TOKEN = (
         "ttft_decode_first_token"  # Legacy TTFT residual kept for backward reference only
     )

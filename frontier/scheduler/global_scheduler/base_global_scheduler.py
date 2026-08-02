@@ -27,6 +27,7 @@ class BaseGlobalScheduler(ABC):
         predictors: Dict[ClusterType, BaseExecutionTimePredictor] = None,
         kv_cache_transfer_predictor: Optional["BaseKVCacheTransferPredictor"] = None,
         m2n_transfer_predictor: Optional["BaseM2NTransferPredictor"] = None,
+        multi_level_cache_config=None,
         enable_parallel_mode: bool = False,
         max_inter_cluster_queue_size: int = 1000,
     ):
@@ -34,6 +35,7 @@ class BaseGlobalScheduler(ABC):
         self._cluster_schedulers = {}
         self._kv_cache_transfer_predictor = kv_cache_transfer_predictor
         self._m2n_transfer_predictor = m2n_transfer_predictor
+        self._multi_level_cache_config = multi_level_cache_config
         self._enable_parallel_mode = enable_parallel_mode
 
         assert predictors is not None, "Predictors are required for scheduler initialization"
@@ -51,6 +53,7 @@ class BaseGlobalScheduler(ABC):
                 kv_cache_transfer_predictor=kv_cache_transfer_predictor,
                 m2n_transfer_predictor=m2n_transfer_predictor,
                 available_clusters=set(clusters.keys()),  # Pass available cluster types
+                multi_level_cache_config=multi_level_cache_config,
             )
         self._request_queue = []  # List[Tuple[Request, ClusterType]]
         self._cluster_logical_times: Dict[ClusterType, float] = {

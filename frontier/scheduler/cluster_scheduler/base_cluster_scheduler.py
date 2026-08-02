@@ -240,6 +240,7 @@ class BaseClusterScheduler(ABC):
         kv_cache_transfer_predictor: Optional["BaseKVCacheTransferPredictor"] = None,
         m2n_transfer_predictor: Optional["BaseM2NTransferPredictor"] = None,
         available_clusters: Optional[set] = None,
+        multi_level_cache_config=None,
     ):
         self._config = config
         self._cluster = cluster
@@ -248,6 +249,7 @@ class BaseClusterScheduler(ABC):
         self._predictor = predictor
         self._kv_cache_transfer_predictor = kv_cache_transfer_predictor
         self._m2n_transfer_predictor = m2n_transfer_predictor
+        self._multi_level_cache_config = multi_level_cache_config
         self._replica_dp_size = self._config.replica_config.data_parallel_size
         self._available_clusters = available_clusters or set()
         self._request_generator_config = request_generator_config
@@ -302,6 +304,7 @@ class BaseClusterScheduler(ABC):
                         dp_id=ep_id,  # Use ep_id as dp_id for compatibility
                         af_pipeline_num_micro_batch=getattr(self._config, 'af_pipeline_num_micro_batch', -1),
                         cluster_scheduler=self,
+                        multi_level_cache_config=multi_level_cache_config,
                     )
         else:
             # For other clusters: use traditional DP concept
@@ -319,6 +322,7 @@ class BaseClusterScheduler(ABC):
                         dp_id=dp_id,
                         af_pipeline_num_micro_batch=getattr(self._config, 'af_pipeline_num_micro_batch', -1),
                         cluster_scheduler=self,
+                        multi_level_cache_config=multi_level_cache_config,
                     )
         self._request_queue = []
 

@@ -3,11 +3,17 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from math import ceil
+from collections import defaultdict
 from typing import Optional
 
 from frontier.entities.request import Request
 from frontier.kv_cache.kv_cache_block import KVCacheBlock
 from frontier.kv_cache.kv_cache_block_pool import BlockPool
+from frontier.kv_cache.tiered_cache_manager import (
+    TierLookupResult,
+    TieredCacheManager,
+)
+from frontier.kv_cache.types import PrefixLookupResult
 
 
 @dataclass
@@ -26,6 +32,7 @@ class KVCacheManager:
         enable_caching: bool,
         caching_hash_algo: str,
         num_preallocate_tokens: int,
+        multi_level_cache: Optional[TieredCacheManager] = None,
     ) -> None:
         self.block_size = int(block_size)
         self.num_gpu_blocks = int(num_gpu_blocks)
@@ -38,8 +45,10 @@ class KVCacheManager:
             else 0
         )
         self.block_pool = BlockPool(self.num_gpu_blocks, self.enable_caching)
+        self.multi_level_cache = multi_level_cache
         self.req_to_blocks: defaultdict[int, list[KVCacheBlock]] = defaultdict(list)
         self.num_cached_blocks: dict[int, int] = {}
+        self._newly_cached_block_hashes: defaultdict[int, list] = defaultdict(list)
         self.prefix_cache_stats = PrefixCacheStats()
 
     @property
@@ -78,11 +87,61 @@ class KVCacheManager:
         self.prefix_cache_stats.hits += len(computed_blocks)
         return computed_blocks, len(computed_blocks) * self.block_size
 
+    def lookup_prefix_blocks(self, request: Request) -> PrefixLookupResult:
+        """Multi-tier prefix lookup: GPU pool first, then CPU tier.
+
+        Returns contiguous GPU blocks followed by contiguous CPU hashes; the
+        scan stops at the first hash that is missing in every tier.
+        """
+        if not self.enable_caching:
+            return PrefixLookupResult()
+
+        block_hashes = self._get_request_block_hashes(request)
+        gpu_blocks: list[KVCacheBlock] = []
+        cpu_hashes: list = []
+        pending_tokens = 0
+
+        for block_hash in block_hashes:
+            cached_block = self.block_pool.get_cached_block(block_hash)
+            if cached_block is not None:
+                gpu_blocks.append(cached_block)
+                continue
+
+            if self.multi_level_cache is not None:
+                result = self.multi_level_cache.lookup(block_hash)
+                if result == TierLookupResult.HIT:
+                    cpu_hashes.append(block_hash)
+                    continue
+                if result == TierLookupResult.HIT_PENDING:
+                    pending_tokens += self.block_size
+                    continue
+            break
+
+        self.prefix_cache_stats.requests += 1
+        self.prefix_cache_stats.queries += len(block_hashes)
+        self.prefix_cache_stats.hits += (
+            len(gpu_blocks) + len(cpu_hashes)
+        )
+        return PrefixLookupResult(
+            gpu_blocks=gpu_blocks,
+            gpu_tokens=len(gpu_blocks) * self.block_size,
+            cpu_tokens=len(cpu_hashes) * self.block_size,
+            ssd_tokens=0,
+            pending_tokens=pending_tokens,
+            cpu_hashes=cpu_hashes,
+        )
+
+    def take_newly_cached_block_hashes(self, request: Request) -> list:
+        """Drain hashes of blocks that became full/cacheable since the last
+        drain for ``request`` (used to trigger write-through stores)."""
+        return list(self._newly_cached_block_hashes.pop(request.id, []))
+
     def _get_num_new_blocks_required(
         self,
         request: Request,
         num_tokens: int,
         new_computed_blocks: Optional[list[KVCacheBlock]] = None,
+        num_external_computed_tokens: int = 0,
     ) -> int:
         if num_tokens <= 0:
             raise ValueError("num_tokens must be > 0")
@@ -91,7 +150,14 @@ class KVCacheManager:
         num_computed_tokens = int(request.num_processed_tokens) + len(
             computed_blocks
         ) * self.block_size
-        num_required_blocks = ceil((num_computed_tokens + num_tokens) / self.block_size)
+        num_required_blocks = ceil(
+            (
+                num_computed_tokens
+                + num_external_computed_tokens
+                + num_tokens
+            )
+            / self.block_size
+        )
         current_blocks = self.req_to_blocks[request.id]
         return num_required_blocks - len(current_blocks) - len(computed_blocks)
 
@@ -100,11 +166,13 @@ class KVCacheManager:
         request: Request,
         num_tokens: int,
         new_computed_blocks: Optional[list[KVCacheBlock]] = None,
+        num_external_computed_tokens: int = 0,
     ) -> bool:
         num_new_blocks = self._get_num_new_blocks_required(
             request,
             num_tokens,
             new_computed_blocks,
+            num_external_computed_tokens,
         )
         evictable_computed_blocks = sum(
             1 for block in (new_computed_blocks or []) if block.ref_cnt == 0
@@ -118,9 +186,15 @@ class KVCacheManager:
         request: Request,
         num_tokens: int,
         new_computed_blocks: Optional[list[KVCacheBlock]] = None,
+        num_external_computed_tokens: int = 0,
     ) -> Optional[list[KVCacheBlock]]:
         computed_blocks = list(new_computed_blocks or [])
-        if not self.can_allocate_slots(request, num_tokens, computed_blocks):
+        if not self.can_allocate_slots(
+            request,
+            num_tokens,
+            computed_blocks,
+            num_external_computed_tokens,
+        ):
             return None
 
         if self.enable_caching:
@@ -134,6 +208,7 @@ class KVCacheManager:
             request,
             num_tokens,
             computed_blocks,
+            num_external_computed_tokens,
         )
         request_blocks = self.req_to_blocks[request.id]
         request_blocks.extend(computed_blocks)
@@ -153,7 +228,9 @@ class KVCacheManager:
         num_computed_tokens = int(request.num_processed_tokens) + len(
             computed_blocks
         ) * self.block_size
-        num_full_blocks = (num_computed_tokens + num_tokens) // self.block_size
+        num_full_blocks = (
+            num_computed_tokens + num_external_computed_tokens + num_tokens
+        ) // self.block_size
         num_cached_blocks = self.num_cached_blocks.get(request.id, len(computed_blocks))
         self.block_pool.cache_full_blocks(
             blocks=request_blocks,
@@ -161,6 +238,13 @@ class KVCacheManager:
             num_cached_blocks=num_cached_blocks,
             num_full_blocks=num_full_blocks,
         )
+        newly_cached = [
+            block.block_hash
+            for block in request_blocks[num_cached_blocks:num_full_blocks]
+            if block.block_hash is not None
+        ]
+        if newly_cached:
+            self._newly_cached_block_hashes[request.id].extend(newly_cached)
         self.num_cached_blocks[request.id] = num_full_blocks
         return new_blocks
 

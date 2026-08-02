@@ -359,6 +359,16 @@ class MetricsStore:
                 self._config.store_plots,
             ),
         }
+        # Initialize multi-level KV cache metrics
+        self._multi_level_cache_metrics = {
+            "store_count": 0,
+            "store_bytes": 0,
+            "store_time_ms": 0.0,
+            "store_failure_count": 0,
+            "load_count": 0,
+            "load_bytes": 0,
+            "load_time_ms": 0.0,
+        }
 
         # Initialize preemption statistics collector for system-level metrics
         # NOTE: Separation of Concerns - Request-Level vs. System-Level Metrics
@@ -2257,6 +2267,24 @@ class MetricsStore:
                     self._kv_cache_transfer_metrics["total_data_transferred"]
                 )
 
+        # 7b. Multi-level KV cache statistics (CPU/SSD tiers)
+        multi_level_cache_metrics = self._multi_level_cache_metrics
+        if (
+            multi_level_cache_metrics["store_count"] > 0
+            or multi_level_cache_metrics["load_count"] > 0
+        ):
+            system_metrics["multi_level_kv_cache_statistics"] = {
+                "store_count": multi_level_cache_metrics["store_count"],
+                "store_bytes": multi_level_cache_metrics["store_bytes"],
+                "store_time_ms": multi_level_cache_metrics["store_time_ms"],
+                "store_failure_count": multi_level_cache_metrics[
+                    "store_failure_count"
+                ],
+                "load_count": multi_level_cache_metrics["load_count"],
+                "load_bytes": multi_level_cache_metrics["load_bytes"],
+                "load_time_ms": multi_level_cache_metrics["load_time_ms"],
+            }
+
         # 8. M2N Transfer statistics (for PD+AF disaggregated mode)
         if hasattr(self, "_m2n_transfer_metrics") and self._m2n_transfer_metrics[
             "transfer_count"
@@ -2627,7 +2655,10 @@ class MetricsStore:
         self._last_request_arrived_at = request.arrived_at
 
     def _get_ttft_export_value(self, request: Request) -> float:
-        return request.ttft
+        # Phase 1 sync approximation: lower-tier load time is accounted at the
+        # metrics level without shifting the DES timeline. Phase 2 replaces
+        # this with a real scheduling wait.
+        return request.ttft + getattr(request, "multi_level_cache_load_time", 0.0)
 
     def _get_sj2q_pen_export_value(
         self,
@@ -2675,6 +2706,47 @@ class MetricsStore:
         self._request_metrics_histogram[
             RequestMetricsHistogram.REQUEST_PREFIX_CACHE_HIT_BLOCKS
         ].put(request.id, int(hit_blocks))
+
+    def _record_multi_level_cache_request_metrics(self, request: Request) -> None:
+        load_time = float(getattr(request, "multi_level_cache_load_time", 0.0))
+        load_start_time = getattr(request, "multi_level_cache_load_start_time", None)
+        if load_time <= 0:
+            return
+        self._multi_level_cache_metrics["load_count"] += 1
+        self._multi_level_cache_metrics["load_bytes"] += int(
+            getattr(request, "multi_level_cache_load_bytes", 0)
+        )
+        self._multi_level_cache_metrics["load_time_ms"] += load_time * 1e3
+
+        if self._trace_recorder is not None and load_start_time is not None:
+            self._trace_recorder.record_span(
+                SpanRecord(
+                    span_id=build_span_id(
+                        "TRANSFER",
+                        cluster="MONOLITHIC",
+                        batch_id=None,
+                        seq=int(self._multi_level_cache_metrics["load_count"]),
+                    ),
+                    kind="TRANSFER",
+                    name="kv_cache_load",
+                    ts=float(load_start_time),
+                    dur_ms=load_time * 1e3,
+                    parent_span_id=f"req:{request.id}",
+                    cluster="MONOLITHIC",
+                    request_ids=[str(request.id)],
+                    attrs={
+                        "tier": "cpu",
+                        "direction": "load",
+                        "blocks": int(
+                            getattr(request, "multi_level_cache_load_blocks", 0)
+                        ),
+                        "bytes": int(
+                            getattr(request, "multi_level_cache_load_bytes", 0)
+                        ),
+                        "transfer_time_ms": load_time * 1e3,
+                    },
+                )
+            )
 
     def _compute_prefix_cache_statistics(self) -> Optional[Dict[str, Any]]:
         cached_tokens_data = self._request_metrics_histogram.get(
@@ -3040,6 +3112,7 @@ class MetricsStore:
             ),
         )
         self._record_prefix_cache_request_metrics(request)
+        self._record_multi_level_cache_request_metrics(request)
 
         spec_total_iterations = int(getattr(request, "spec_total_iterations", 0))
         spec_accepted_drafts = int(getattr(request, "spec_total_accepted_drafts", 0))
@@ -3217,12 +3290,23 @@ class MetricsStore:
                     RequestMetricsTimeDistributions.TTFT_KV_TRANSFER
                 ].put(request.id, request.kv_cache_transfer_time)
 
+                # Multi-level KV cache load time (phase 1 sync approximation)
+                multi_level_load_time = getattr(
+                    request, "multi_level_cache_load_time", 0.0
+                )
+                self._request_metrics_time_distributions[
+                    RequestMetricsTimeDistributions.TTFT_MULTI_LEVEL_LOAD
+                ].put(request.id, multi_level_load_time)
+
                 # Legacy TTFT residual kept for backward-compatible reporting.
                 # This is no longer the canonical first pure decode latency.
                 # Use decode_first_token_latency for the actual first pure decode
                 # token duration after TTFT re-anchoring.
                 ttft_decode_first = (
-                    ttft_value - prefill_exec_time - request.kv_cache_transfer_time
+                    ttft_value
+                    - prefill_exec_time
+                    - request.kv_cache_transfer_time
+                    - multi_level_load_time
                 )
                 self._request_metrics_time_distributions[
                     RequestMetricsTimeDistributions.TTFT_DECODE_FIRST_TOKEN
@@ -4549,6 +4633,53 @@ class MetricsStore:
             return
 
         self._kv_cache_transfer_metrics["transfer_count"] += 1
+
+    def on_multi_level_cache_store(
+        self,
+        time: float,
+        replica_id: int,
+        dp_id: int,
+        cluster_type: ClusterType,
+        hashes: list,
+        size_bytes: int,
+        duration_ms: float,
+        request_ids: list,
+        failure_count: int = 0,
+    ) -> None:
+        """Record a write-through store into a lower tier (phase 1: CPU)."""
+        if not self._config.write_metrics:
+            return
+        self._multi_level_cache_metrics["store_count"] += 1
+        self._multi_level_cache_metrics["store_bytes"] += int(size_bytes)
+        self._multi_level_cache_metrics["store_time_ms"] += float(duration_ms)
+        self._multi_level_cache_metrics["store_failure_count"] += int(failure_count)
+
+        if self._trace_recorder is not None:
+            self._trace_recorder.record_span(
+                SpanRecord(
+                    span_id=build_span_id(
+                        "TRANSFER",
+                        cluster=cluster_type.name,
+                        replica_id=replica_id,
+                        batch_id=None,
+                        seq=int(self._multi_level_cache_metrics["store_count"]),
+                    ),
+                    kind="TRANSFER",
+                    name="kv_cache_store",
+                    ts=float(time),
+                    dur_ms=float(duration_ms),
+                    cluster=cluster_type.name,
+                    replica_id=replica_id,
+                    request_ids=[str(req_id) for req_id in request_ids],
+                    attrs={
+                        "tier": "cpu",
+                        "direction": "store",
+                        "blocks": len(hashes),
+                        "bytes": int(size_bytes),
+                        "transfer_time_ms": float(duration_ms),
+                    },
+                )
+            )
 
     def on_kv_cache_transfer_end(
         self,

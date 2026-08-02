@@ -115,6 +115,16 @@ class MemoryPlanner:
             * self._get_kv_cache_elements_per_token_per_worker()
         )
 
+    def get_kv_cache_bytes_per_block(self, block_size: int) -> int:
+        """Total KV cache bytes for one full block across all layers
+        (per worker), used for lower-tier capacity conversion."""
+        if self._cluster_type == ClusterType.DECODE_FFN:
+            return 0
+        return (
+            self._get_kv_cache_memory_per_layer_per_block(block_size)
+            * self._replica.num_layers
+        )
+
     def _get_parameter_memory_per_device(self) -> int:
         return 2 * self._param_counter.get_num_parameters_per_device()
 

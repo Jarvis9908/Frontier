@@ -32,6 +32,10 @@ from frontier.entities.batch import (
     SpecDecodeBatchMetadata,
 )
 from frontier.kv_cache.replica_kv_cache_manager import ReplicaKVCacheManager
+from frontier.kv_cache.tiered_cache_manager import TieredCacheManager
+from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
+    AnalyticalTierTransferPredictor,
+)
 from frontier.logger import get_cluster_logger
 from frontier.scheduler.replica_scheduler.base_replica_scheduler import (
     BaseReplicaScheduler,
@@ -42,7 +46,7 @@ from frontier.spec_decode import (
     is_spec_decode_enabled,
     method_uses_lookahead_slots,
 )
-from frontier.types import ClusterType
+from frontier.types import ClusterType, MultiLevelCacheType
 
 
 _FRONTIER_VLLM_V1_SCHED_DECISION_LOG_PATH = os.environ.get(
@@ -103,6 +107,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._waiting_requests: List[Request] = []
         # Requests waiting for prefill-side KV transfer completion.
         self._pending_kv_transfer_requests: set[int] = set()
+        self._pending_multi_level_store_metrics: List[Dict[str, Any]] = []
         self._scheduled_num_computed_tokens_by_request: Dict[int, int] = {}
         self._monolithic_pp_pending_terminal_release_iters: Dict[int, int] = {}
         self._monolithic_pp_waiting_sensitive_release_extensions: set[int] = set()
@@ -247,10 +252,42 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._prefill_iteration_reserved_tokens_remaining = 0
         self._decode_iteration_reserved_slots_remaining = 0
         self._kv_cache_manager: Optional[ReplicaKVCacheManager] = None
+        self._multi_level_cache: Optional[TieredCacheManager] = None
+        self._tier_transfer_predictor: Optional[AnalyticalTierTransferPredictor] = None
         if (
             bool(getattr(self._config, "enable_prefix_caching", False))
             and self._cluster_type in (ClusterType.MONOLITHIC, ClusterType.PREFILL)
         ):
+            multi_level_cache_config = getattr(
+                self, "_multi_level_cache_config", None
+            )
+            if (
+                multi_level_cache_config is not None
+                and getattr(
+                    multi_level_cache_config, "get_type", lambda: None
+                )()
+                == MultiLevelCacheType.ANALYTICAL
+                and self._cluster_type == ClusterType.MONOLITHIC
+            ):
+                bytes_per_block = self._memory_planner.get_kv_cache_bytes_per_block(
+                    int(self._config.block_size)
+                )
+                num_cpu_blocks = 0
+                if bytes_per_block > 0:
+                    num_cpu_blocks = int(
+                        multi_level_cache_config.cpu_capacity_gb
+                        * (1024**3)
+                        // bytes_per_block
+                    )
+                if num_cpu_blocks > 0:
+                    self._multi_level_cache = TieredCacheManager(
+                        config=multi_level_cache_config,
+                        num_cpu_blocks=num_cpu_blocks,
+                        bytes_per_block=bytes_per_block,
+                    )
+                    self._tier_transfer_predictor = AnalyticalTierTransferPredictor(
+                        multi_level_cache_config
+                    )
             self._kv_cache_manager = ReplicaKVCacheManager(
                 block_size=int(self._config.block_size),
                 num_gpu_blocks=int(self._config.num_blocks),
@@ -261,6 +298,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 num_preallocate_tokens=int(
                     getattr(self._config, "num_preallocate_tokens", 0)
                 ),
+                multi_level_cache=self._multi_level_cache,
             )
 
     def _create_batch(self, requests: List[Request], num_tokens: List[int]) -> Batch:
@@ -1177,24 +1215,81 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
 
     def _prepare_prefix_cache_admission(
         self, request: Request
-    ) -> Tuple[List[object], int, int]:
+    ) -> Tuple[List[object], int, int, List[object], int]:
         if not self._is_prefix_caching_enabled():
-            return [], 0, self._get_request_next_num_tokens(request)
+            return [], 0, self._get_request_next_num_tokens(request), [], 0
         if request.block_hash_ids is None:
             raise ValueError(
                 "block_hash_ids are required when enable_prefix_caching=True"
             )
         assert self._kv_cache_manager is not None
-        computed_blocks, num_computed_tokens = self._kv_cache_manager.get_computed_blocks(
-            request
-        )
+
+        if self._multi_level_cache is None:
+            computed_blocks, num_computed_tokens = (
+                self._kv_cache_manager.get_computed_blocks(request)
+            )
+            num_new_tokens = int(request.num_prefill_tokens) - int(
+                num_computed_tokens
+            )
+            if num_new_tokens == 0 and computed_blocks:
+                num_computed_tokens -= int(self._config.block_size)
+                num_new_tokens = int(self._config.block_size)
+                computed_blocks = list(computed_blocks[:-1])
+                self._kv_cache_manager.prefix_cache_stats.hits -= 1
+            return (
+                computed_blocks,
+                int(num_computed_tokens),
+                int(num_new_tokens),
+                [],
+                0,
+            )
+
+        result = self._kv_cache_manager.lookup_prefix_blocks(request)
+        computed_blocks = list(result.gpu_blocks)
+        cpu_hashes = list(result.cpu_hashes)
+        num_computed_tokens = int(result.gpu_tokens) + int(result.cpu_tokens)
         num_new_tokens = int(request.num_prefill_tokens) - int(num_computed_tokens)
-        if num_new_tokens == 0 and computed_blocks:
+        if num_new_tokens == 0 and (computed_blocks or cpu_hashes):
             num_computed_tokens -= int(self._config.block_size)
             num_new_tokens = int(self._config.block_size)
-            computed_blocks = list(computed_blocks[:-1])
+            if computed_blocks:
+                computed_blocks = list(computed_blocks[:-1])
+            else:
+                cpu_hashes = list(cpu_hashes[:-1])
             self._kv_cache_manager.prefix_cache_stats.hits -= 1
-        return computed_blocks, int(num_computed_tokens), int(num_new_tokens)
+        return (
+            computed_blocks,
+            int(num_computed_tokens),
+            int(num_new_tokens),
+            cpu_hashes,
+            len(cpu_hashes) * int(self._config.block_size),
+        )
+
+    def _record_multi_level_cache_load(
+        self,
+        request: Request,
+        cpu_hashes: List[object],
+        start_time: float,
+    ) -> None:
+        """Record a synchronous CPU -> GPU load for CPU-tier prefix hits."""
+        if (
+            self._multi_level_cache is None
+            or self._tier_transfer_predictor is None
+            or not cpu_hashes
+        ):
+            return
+        bytes_per_block = self._multi_level_cache.bytes_per_block
+        num_blocks = len(cpu_hashes)
+        load_time_ms = self._tier_transfer_predictor.get_load_time_ms(
+            num_blocks, bytes_per_block
+        )
+        self._multi_level_cache.touch(cpu_hashes)
+        request.on_multi_level_cache_load(
+            load_time_ms / 1e3,
+            float(start_time),
+            num_blocks,
+            num_blocks * bytes_per_block,
+        )
 
     def _build_decode_cuda_graph_metadata(
         self, batch: Batch
@@ -1766,6 +1861,48 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         _log_frontier_vllm_v1_schedule_decision(payload)
 
     # ========== Batch Completion Handling ==========
+
+    def on_cluster_stage_end(self, batch: Batch, time: float = None) -> None:
+        """Write-through store trigger: persist newly full blocks to the CPU
+        tier at batch end (phase 1 synchronous approximation)."""
+        if (
+            self._multi_level_cache is None
+            or self._tier_transfer_predictor is None
+            or self._kv_cache_manager is None
+            or self._cluster_type != ClusterType.MONOLITHIC
+        ):
+            return
+        bytes_per_block = self._multi_level_cache.bytes_per_block
+        store_time = float(time) if time is not None else 0.0
+        for request in batch.requests:
+            hashes = self._kv_cache_manager.take_newly_cached_block_hashes(request)
+            if not hashes:
+                continue
+            storing = self._multi_level_cache.begin_store(hashes)
+            self._multi_level_cache.complete_store(storing)
+            if not storing:
+                continue
+            duration_ms = self._tier_transfer_predictor.get_store_time_ms(
+                len(storing), bytes_per_block
+            )
+            self._pending_multi_level_store_metrics.append(
+                {
+                    "time": store_time,
+                    "replica_id": self._replica_id,
+                    "dp_id": self._dp_id,
+                    "cluster_type": self._cluster_type,
+                    "hashes": list(storing),
+                    "size_bytes": len(storing) * bytes_per_block,
+                    "duration_ms": duration_ms,
+                    "request_ids": [request.id],
+                    "failure_count": 0,
+                }
+            )
+
+    def take_multi_level_cache_store_metrics(self) -> List[Dict[str, Any]]:
+        metrics = list(self._pending_multi_level_store_metrics)
+        self._pending_multi_level_store_metrics = []
+        return metrics
 
     def on_batch_end(self, batch: Batch) -> None:
         """
@@ -2358,6 +2495,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         request: Request,
         num_new_tokens: int = 1,
         new_computed_blocks=None,
+        num_external_computed_tokens: int = 0,
     ) -> bool:
         """
         Check if memory can be allocated for a request.
@@ -2378,6 +2516,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 request,
                 num_new_tokens,
                 new_computed_blocks=new_computed_blocks,
+                num_external_computed_tokens=num_external_computed_tokens,
             )
 
         reserved_tokens = self._get_num_tokens_for_kv_reservation(
@@ -2419,6 +2558,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         request: Request,
         num_new_tokens: int = 1,
         new_computed_blocks=None,
+        num_external_computed_tokens: int = 0,
     ) -> None:
         """
         Allocate memory blocks for a request.
@@ -2439,6 +2579,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 request,
                 num_new_tokens,
                 new_computed_blocks=new_computed_blocks,
+                num_external_computed_tokens=num_external_computed_tokens,
             )
             if allocated_blocks is None:
                 raise ValueError(
@@ -3070,6 +3211,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             )
             computed_blocks = None
             prefix_cached_tokens = 0
+            cpu_hashes: List[object] = []
+            cpu_tokens = 0
 
             # Calculate number of new tokens to process
             if self._is_prefix_caching_enabled() and not request.is_prefill_complete:
@@ -3077,6 +3220,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     computed_blocks,
                     prefix_cached_tokens,
                     num_new_tokens,
+                    cpu_hashes,
+                    cpu_tokens,
                 ) = self._prepare_prefix_cache_admission(request)
                 max_allowed = self._max_model_len - prefix_cached_tokens
             else:
@@ -3146,6 +3291,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 request,
                 num_new_tokens,
                 new_computed_blocks=computed_blocks,
+                num_external_computed_tokens=cpu_tokens,
             ):
                 # Flow validation: log memory pressure for waiting queue admission
                 available_blocks = int(self._config.num_blocks - self._num_allocated_blocks)
@@ -3180,9 +3326,14 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 request,
                 num_new_tokens,
                 new_computed_blocks=computed_blocks,
+                num_external_computed_tokens=cpu_tokens,
             )
             if prefix_cached_tokens > 0:
                 request.on_cache_hit(prefix_cached_tokens)
+            if cpu_hashes:
+                self._record_multi_level_cache_load(
+                    request, cpu_hashes, self._current_schedule_time
+                )
             self._advance_scheduler_num_computed_tokens(request, num_new_tokens)
 
             # Add to running requests

@@ -84,7 +84,7 @@ class ClusterBatchEndEvent(BaseEvent):
         if hasattr(self._batch, "on_cluster_stage_end"):
             self._batch.on_cluster_stage_end(self.time, self._cluster_type)
         if hasattr(replica_scheduler, "on_cluster_stage_end"):
-            replica_scheduler.on_cluster_stage_end(self._batch)
+            replica_scheduler.on_cluster_stage_end(self._batch, self.time)
 
         if self._cluster_type == ClusterType.PREFILL:
             self._batch.on_batch_end(

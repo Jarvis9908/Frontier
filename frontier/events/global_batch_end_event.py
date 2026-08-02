@@ -177,6 +177,22 @@ class GlobalBatchEndEvent(BaseEvent):
         )
         replica_scheduler.on_batch_end(self._batch)  # decrement running batches
 
+        # Record multi-level KV cache write-through stores produced by this
+        # batch (phase 1: synchronous CPU stores collected by the scheduler).
+        if hasattr(replica_scheduler, "take_multi_level_cache_store_metrics"):
+            for store_metric in replica_scheduler.take_multi_level_cache_store_metrics():
+                metrics_store.on_multi_level_cache_store(
+                    time=store_metric["time"],
+                    replica_id=store_metric["replica_id"],
+                    dp_id=store_metric["dp_id"],
+                    cluster_type=store_metric["cluster_type"],
+                    hashes=store_metric["hashes"],
+                    size_bytes=store_metric["size_bytes"],
+                    duration_ms=store_metric["duration_ms"],
+                    request_ids=store_metric["request_ids"],
+                    failure_count=store_metric.get("failure_count", 0),
+                )
+
         thinking_requeue_events: List[BaseEvent] = []
         for index, request in pre_batch_request_entries:
             if (
