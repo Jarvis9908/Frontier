@@ -55,9 +55,12 @@ Frontier models an LLM serving system as a set of clusters and replicas processi
 - `co-location` and sequential `pd-disaggregation` system architectures for this release
 - Runtime guard for `pd-af-disaggregation`, parallel PDD clusters, and unsupported disaggregated research surfaces
 - MoE support (EP synchronization, routing and imbalance modeling)
-- Speculative decoding support via `frontier/spec_decode/` and `ReplicaConfig.speculative_decoding_config`
-- Prefix caching for supported replica schedulers (`vllm_v1`, `sglang`)
-- Pluggable **communication-cost backend**:
+  - Speculative decoding support via `frontier/spec_decode/` and `ReplicaConfig.speculative_decoding_config`
+  - Prefix caching for supported replica schedulers (`vllm_v1`, `sglang`)
+  - Multi-level KV cache (CPU/SSD tiers) with write-through copies, ordered
+    lookup, async promotion, bandwidth contention, and node-local cache
+    domains for multi-machine deployments
+  - Pluggable **communication-cost backend**:
   - ASTRA-Sim-inspired analytical backend (default for public examples and direct CLI defaults)
   - Collective-sim topology-aware backend (optional; requires explicit `--cc_backend_config_type collective_sim`)
   - Analytical backend
@@ -91,6 +94,37 @@ Important runtime constraints:
 - `decode_cuda_graph_mode` is intended for `co-location` and `pd-disaggregation`.
 - `use_cuda_graph=True` is not part of this release because the guarded PD+AF path previously owned that setting.
 - When speculative decoding is enabled, Frontier currently requires `decode_cuda_graph_mode='none'` unless the diagnostic opt-in is explicitly enabled.
+
+## Multi-level KV Cache
+
+Frontier models lower-tier KV cache on CPU memory and SSD as write-through
+copies of prefix-cache blocks:
+
+- **Write**: when a block becomes full, copies are stored on every enabled
+  lower tier of its cache domain (fan-out store at batch end).
+- **Read**: lookups proceed GPU -> CPU -> SSD; CPU hits load directly to GPU,
+  SSD hits use a two-stage `SSD -> CPU -> GPU` promotion that also refreshes
+  the CPU copy.
+- **Bandwidth**: concurrent transfers on the same link (PCIe, SSD read, SSD
+  write) share bandwidth (`enable_bandwidth_contention`, default on);
+  `bandwidth_efficiency` converts theoretical peaks to effective bandwidth.
+- **Multi-machine deployments**: one cache domain = one machine's local
+  CPU/SSD pool. DP multi-node deployments use one domain per replica;
+  single-engine cross-node deployments use `cache_domains_per_replica > 1`
+  with `session_hash` request mapping. Cross-domain copies are not visible
+  (no remote tier in this release).
+
+Release constraints:
+
+- Requires `co-location`, the `vllm_v1` replica scheduler, and
+  `enable_prefix_caching=True`; `pd-disaggregation` is guarded out.
+- Capacities and bandwidths are per-domain values; cluster totals are
+  `num_replicas * cache_domains_per_replica * per-domain value`.
+
+Configuration: `--multi_level_cache_config_type analytical` plus
+`--analytical_multi_level_cache_config_*` flags (see `docs/cli/README.md`).
+Design and phase documents: `docs/roadmap/multi-level-kv-cache-design.md`
+and `docs/roadmap/multi-level-kv-cache-phase*.md`.
 
 ## Repository Layout
 

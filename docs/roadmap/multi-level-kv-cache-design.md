@@ -1,6 +1,7 @@
 # 多级 KV Cache（HBM + CPU + SSD）设计与实施规划
 
-> 状态：设计稿 v2（按“写穿副本 + 读时提升”语义修订）
+> 状态：实现完成（阶段 0/1/2/3A/3C 已交付并验证，2026-08-02）
+> 设计稿 v2（按“写穿副本 + 读时提升”语义修订）
 > 适用范围：co-location（MONOLITHIC）下 `vllm_v1` replica scheduler + `enable_prefix_caching=True`
 > 参考实现：LMCache `lmcache/v1`（写穿副本、多后端查找、提升副作用）、vLLM `vllm/v1/kv_offload`（异步状态机与调度集成）
 

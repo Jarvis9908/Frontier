@@ -157,6 +157,44 @@ Dummy predictor mode is useful for smoke tests. For latency studies, disable dum
 | `--vllm_v1_scheduler_config_enable_prefix_caching` | Enable Prefix Caching on supported scheduler paths. |
 | `--speculative_decoding_config_enabled` | Enable Speculative Decoding / MTP modeling. |
 
+### Multi-level KV cache (CPU/SSD tiers)
+
+Multi-level KV cache extends prefix caching with lower-tier copies on CPU memory
+and SSD. When a KV block is produced, write-through copies are stored on every
+enabled lower tier; on a prefix miss in GPU, lookups proceed GPU -> CPU -> SSD
+and lower-tier hits are loaded back to GPU (SSD hits use a two-stage
+SSD -> CPU -> GPU promotion). Transfers share link bandwidth when contention is
+enabled.
+
+Requirements (enforced by release guards):
+
+- `--sys_arch co-location` with the `vllm_v1` replica scheduler;
+- `--vllm_v1_scheduler_config_enable_prefix_caching`;
+- a trace request source with `session_id` and `block_hash_ids` columns.
+
+Key flags (capacity and bandwidth are **per cache domain**; one domain = one
+machine's local CPU/SSD):
+
+| Option | Use |
+|--------|-----|
+| `--multi_level_cache_config_type none\|analytical` | Enable (`analytical`) or disable (`none`, default) the feature. |
+| `--analytical_multi_level_cache_config_cpu_capacity_gb` | CPU tier capacity in GiB per domain (0 disables the CPU tier). |
+| `--analytical_multi_level_cache_config_ssd_capacity_gb` | SSD tier capacity in GiB per domain (0 disables the SSD tier). |
+| `--analytical_multi_level_cache_config_enable_async_load` | Async load with a real scheduling wait (default True); False keeps phase-1-style accounting. |
+| `--analytical_multi_level_cache_config_enable_bandwidth_contention` | Share link bandwidth among concurrent transfers (default True). |
+| `--analytical_multi_level_cache_config_bandwidth_efficiency` | Theoretical-peak to effective bandwidth factor in (0, 1] (default 0.8). |
+| `--analytical_multi_level_cache_config_cache_domains_per_replica` | Node-local cache domains per replica (default 1). |
+| `--analytical_multi_level_cache_config_cache_domain_assignment` | Request->domain policy: `replica` (default), `session_hash`, or `round_robin`. |
+| `--analytical_multi_level_cache_config_store_threshold` | Minimum lookup count before a block is written through (default 1). |
+| `--analytical_multi_level_cache_config_gpu_to_ssd_bandwidth_gbps` | SSD sequential-write theoretical peak. |
+| `--analytical_multi_level_cache_config_cpu_to_ssd_bandwidth_gbps` | SSD sequential-read theoretical peak. |
+
+Deployment mapping: an 8-machine x 8-GPU DP deployment is
+`num_replicas=8` with one domain per replica; a single engine spanning machines
+is `num_replicas=1` with `cache_domains_per_replica=<nodes>` and
+`cache_domain_assignment=session_hash`. Each GPU can only access its own
+machine's CPU/SSD pools; cross-domain copies are invisible (no remote tier).
+
 ### Workload generation
 
 Synthetic fixed-length workload:
