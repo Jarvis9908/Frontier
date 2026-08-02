@@ -331,7 +331,8 @@ GC 期间 SSD 完全不服务 KV I/O：
 - 到达的传输入队（按 `reads_first` 优先级 + FIFO 序）；
 - GCEnd 释放：`end_time = max(emit_at, gc_end) + 全带宽时长`；
 - 排队期间不占 `TransferBandwidthLedger` 槽位（媒体被 GC 占用）；
-- 释放时重新 `begin` 链路槽位，End 事件正常 `end`，记账闭环。
+- 释放时不再重新 begin；End 记账中的 `ledger.end` 由 `TransferBandwidthLedger`
+  的 non-negative guard 兜底为空操作，记账闭环。
 
 **store defer 语义**
 
@@ -364,13 +365,14 @@ store 是后台异步流量。GC 期间（尤其 `reads_first` 下）store 允�
   - full_block 入队：`ledger.end("ssd_read")`（释放槽位），返回 `[]`；
   - degraded：构造带新 duration 的 End 事件返回。
 - `build_end` 闭包捕获 End 事件全部载荷（replica/dp/cluster/tier/segment/hashes/size/request_ids/
-  domain/layer_id/num_layers），释放时构造 `KVCacheLoadEndEvent(end_time)`，并在构造前重新
-  `ledger.begin("ssd_read")`（full_block 路径）。
+  domain/layer_id/num_layers），释放时构造 `KVCacheLoadEndEvent(end_time)`；
+- 带宽槽位：full_block 排队时立即 `ledger.end(link)` 释放槽位（媒体被 GC 占用），
+  释放时不再重新 begin，End 记账的 `ledger.end` 为 no-op 保护。
 
 **2. `KVCacheStoreStartEvent.handle_event`（tier == SSD）**
 
 - 同样经 `plan_io(direction="write", ...)`；store 在 `reads_first` 下可 defer；
-- 排队时同样释放 `ssd_write` 槽位，释放时重新 begin。
+- 排队时同样释放 `ssd_write` 槽位，释放时不重新 begin（与 load 一致）。
 
 **3. `KVCacheStoreEndEvent.handle_event`（tier == SSD）**
 
@@ -397,7 +399,7 @@ GC 只影响事件 **handle 时**的完成时间决策。
 | --- | --- |
 | layerwise | 每层 `ssd_to_cpu` 事件独立走 `plan_io`；GC 等待计入该层实际 duration，prefill 计算门控不变，流水线无法掩盖排队 |
 | `HIT_PENDING` | store 完成延迟会延迟等待该 block 的请求；是模型行为，需在文档明示 |
-| `TransferBandwidthLedger` | degraded 模式与并发共享叠加；full_block 排队期间不占槽位、释放时重新 begin |
+| `TransferBandwidthLedger` | degraded 模式与并发共享叠加；full_block 排队期间不占槽位、释放时不重新占用 |
 | cache domain | 每个 domain 独立 GC 状态与 RNG；`session_hash` 映射下不同 domain 相位错开 |
 | `enable_async_load=False` | 校验拒绝 `enable_ssd_gc=True`（GC 仅作用于事件驱动路径） |
 | CPU tier | 不建模（CPU 无 GC）；`cpu_to_gpu` 段不经过 `SsdGcState` |
@@ -437,7 +439,7 @@ GC 只影响事件 **handle 时**的完成时间决策。
   原因：现有 layerwise invariant R16 用 span 的 `end_ms` 判断"load 层必须在 compute 层之前完成"，
   若 span 保持计划时长，GC 等待会使该 invariant 假失败；
 - 系统级 `load_time_ms` / `store_time_ms` 以真实时长为准（end 事件携带），start 仅保留计划值；
-- 结构化 trace check 新增 invariant 见 §5.11（R19 起）。
+- 结构化 trace check 新增 invariant 见 §5.11（r20-r24）。
 
 ### 5.11 trace 记录格式与示例
 
@@ -508,15 +510,15 @@ python -m frontier.trace query <run_dir> \
 - diff：`python -m frontier.trace diff <gc_off_dir> <gc_on_dir>` 直接展示新增的 GC
   event/span 与请求级 TTFT 差异。
 
-**4. trace check 新增 invariant（R19 起）**
+**4. trace check 新增 invariant（r20-r24）**
 
 | 规则 | 内容 |
 | --- | --- |
-| R19 | `SSDGcStartEvent` 数 == `SSDGcEndEvent` 数 == `kind=GC` span 数 |
-| R20 | 每个 GC span 必须有 `stall_ms`、`domain_id` 且 `ts >= 0`、`dur_ms >= 0` |
-| R21 | `gc_blocked=true` 的传输 span `end_ms` 不得早于其所在 GC span 的 `end_ms`（按 replica+domain 关联） |
-| R22 | REQUEST span 的 `gc_wait_ms` 等于其关联传输 span `gc_wait_ms` 之和（容差内，可选） |
-| R23 | 运行元信息声明 `enable_ssd_gc=false` 时，GC event/span 数为 0（回归门） |
+| r20 | `SSDGcStartEvent` 数 == `SSDGcEndEvent` 数 == `kind=GC` span 数 |
+| r21 | 每个 GC span 必须有 `stall_ms`、`domain_id` 且 `ts >= 0`、`dur_ms >= 0` |
+| r22 | `gc_blocked=true` 的传输 span `end_ms` 不得早于其所在 GC span 的 `end_ms`（full_block 模式，按 replica+domain 关联） |
+| r23 | REQUEST span 的 `gc_wait_ms` 等于其关联 TRANSFER span `gc_wait_ms` 之和（容差内） |
+| r24 | system_metrics 报告 GC 次数为 0 时，GC event/span 数必须为 0（回归门） |
 
 ## 6. 理论模型与参数建议（无实测约束）
 
@@ -705,6 +707,7 @@ tests/unit/test_ssd_gc_e2e.py                     # 端到端因果与回归
 scripts/sweep_ssd_gc.py                           # 参数扫描
 examples/fixtures/ssd_gc_overlap_trace.csv        # GC 确定性重叠 fixture
 docs/roadmap/ssd-gc-long-tail-latency-design.md   # 本文档
+examples/architecture/co-location/offline/dense_ssd_gc_prefix_caching.sh  # GC 示例
 ```
 
 修改：
