@@ -65,6 +65,11 @@ repeatable what-if studies.
 Goal: deepen the core fidelity models so Frontier can study serving
 architectures and hardware that do not exist in the current stack.
 
+- **SSD GC long-tail latency simulation.** Model SSD garbage-collection
+  stalls in the multi-level KV cache path (design:
+  `docs/roadmap/ssd-gc-long-tail-latency-design.md`), with theoretical
+  trigger/stall/service models, default-off regression safety, and
+  low/base/high parameter sweeps.
 - **Serving Engines Integration**: Support for SGLang and TensorRT-LLM frameworks.
 - **Advanced KV-cache modeling.** Strengthen the `kv_cache` module so Frontier
   can simulate richer KV-cache scheduling and management policies, including
