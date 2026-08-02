@@ -67,6 +67,34 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
             )
         },
     )
+    enable_layerwise_load: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Load lower-tier KV cache layer-by-layer and overlap it with "
+                "prefill compute (requires enable_async_load=True)."
+            )
+        },
+    )
+    load_pipeline_depth: int = field(
+        default=2,
+        metadata={
+            "help": (
+                "Number of layers to prefetch ahead of prefill compute "
+                "(LMCache double-buffer equivalent is 2)."
+            )
+        },
+    )
+    load_compute_interference_factor: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Simple hardware-interference model: while any layerwise KV "
+                "load is still in flight, per-layer prefill compute time is "
+                "scaled by (1 + factor). 0.0 disables the model."
+            )
+        },
+    )
     enable_bandwidth_contention: bool = field(
         default=True,
         metadata={
@@ -160,6 +188,18 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
             )
         _require_positive(self.store_threshold, "store_threshold")
         _require_positive(self.blocks_per_transfer, "blocks_per_transfer")
+        _require_positive(self.load_pipeline_depth, "load_pipeline_depth")
+        if self.load_compute_interference_factor < 0.0 or (
+            self.load_compute_interference_factor > 1.0
+        ):
+            raise ValueError(
+                "load_compute_interference_factor must be in [0, 1], "
+                f"got {self.load_compute_interference_factor}"
+            )
+        if self.enable_layerwise_load and not self.enable_async_load:
+            raise ValueError(
+                "enable_layerwise_load=True requires enable_async_load=True"
+            )
         _require_positive(self.gpu_to_cpu_bandwidth_gbps, "gpu_to_cpu_bandwidth_gbps")
         _require_non_negative(self.gpu_to_cpu_latency_ms, "gpu_to_cpu_latency_ms")
         _require_positive(self.gpu_to_ssd_bandwidth_gbps, "gpu_to_ssd_bandwidth_gbps")

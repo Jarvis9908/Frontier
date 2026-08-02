@@ -39,6 +39,11 @@ class TierBlockRecord:
     ref_cnt: int = 0
     last_access: float = 0.0
     size_bytes: int = 0
+    # Layerwise-load progress accounting. Legacy whole-block records keep
+    # num_layers=1 and layer_progress=num_layers once READY.
+    num_layers: int = 1
+    layer_progress: int = 0
+    cpu_gpu_in_flight: int = 0
 
 
 class TieredCacheManager:
@@ -281,6 +286,8 @@ class TieredCacheManager:
             if success:
                 record.state = TierBlockState.READY
                 record.ref_cnt = 0
+                record.num_layers = max(int(record.num_layers), 1)
+                record.layer_progress = record.num_layers
                 self._lru(tier)[block_hash] = None
                 self.store_count += 1
             else:
@@ -295,57 +302,116 @@ class TieredCacheManager:
     # Load path (async, event-driven)
     # ------------------------------------------------------------------
 
-    def begin_cpu_load(self, hashes: List[Hashable]) -> List[Hashable]:
-        """Mark CPU READY copies as LOADING (pinned during CPU->GPU load)."""
+    def begin_cpu_load(
+        self,
+        hashes: List[Hashable],
+        num_layers: int = 1,
+        allow_partial: bool = False,
+    ) -> List[Hashable]:
+        """Mark CPU READY copies as LOADING (pinned during CPU->GPU load).
+
+        In layerwise mode ``num_layers`` is the total layer count; the record
+        stays LOADING until every layer has been transferred (see
+        ``on_cpu_load_complete``). With ``allow_partial`` the source may
+        already be a partially promoted CPU copy (SSD->CPU pipeline); its
+        layer progress is preserved and only the in-flight read counter is
+        incremented.
+        """
         loaded: List[Hashable] = []
+        num_layers = max(int(num_layers), 1)
         for block_hash in hashes:
             record = self._record(block_hash, KVCacheTier.CPU)
-            if record is None or record.state != TierBlockState.READY:
+            if record is None:
                 continue
-            record.state = TierBlockState.LOADING
-            record.ref_cnt = 1
-            self._cpu_lru.pop(block_hash, None)
-            loaded.append(block_hash)
+            if (
+                record.state == TierBlockState.READY
+                and record.layer_progress >= record.num_layers
+            ):
+                record.state = TierBlockState.LOADING
+                record.ref_cnt = 1
+                record.num_layers = num_layers
+                record.layer_progress = 0
+                record.cpu_gpu_in_flight += 1
+                self._cpu_lru.pop(block_hash, None)
+                loaded.append(block_hash)
+            elif allow_partial and record.state == TierBlockState.LOADING:
+                record.num_layers = num_layers
+                record.cpu_gpu_in_flight += 1
+                loaded.append(block_hash)
         return loaded
 
-    def begin_ssd_load(self, hashes: List[Hashable]) -> List[Hashable]:
+    def begin_ssd_load(
+        self, hashes: List[Hashable], num_layers: int = 1
+    ) -> List[Hashable]:
         """Mark SSD READY copies as LOADING (pinned during SSD->CPU read)."""
         loaded: List[Hashable] = []
+        num_layers = max(int(num_layers), 1)
         for block_hash in hashes:
             record = self._record(block_hash, KVCacheTier.SSD)
             if record is None or record.state != TierBlockState.READY:
                 continue
             record.state = TierBlockState.LOADING
             record.ref_cnt = 1
+            record.num_layers = num_layers
+            record.layer_progress = 0
             self._ssd_lru.pop(block_hash, None)
             loaded.append(block_hash)
         return loaded
 
     def on_ssd_to_cpu_complete(
-        self, hashes: List[Hashable]
+        self,
+        hashes: List[Hashable],
+        layer_id: int = 0,
+        num_layers: int = 1,
     ) -> tuple[List[Hashable], List[Hashable]]:
         """SSD->CPU segment finished.
 
-        SSD copies return to READY (copy retained). Each hash also gets a CPU
-        promotion copy (WRITING -> READY); if the CPU tier has no room and
-        nothing is evictable, the hash is reported as failed.
+        SSD copies stay LOADING until all layers are transferred (HIT_PENDING
+        while partially loaded; the copy is retained). Each hash also gets or
+        advances a CPU promotion copy. In layerwise mode the CPU copy is
+        created with ``layer_progress = layer_id + 1`` and stays LOADING until
+        every layer has been promoted. If the CPU tier has no room and nothing
+        is evictable, the hash is reported as failed.
 
         Returns ``(ok_hashes, failed_hashes)``.
         """
         ok: List[Hashable] = []
         failed: List[Hashable] = []
+        layer_id = max(int(layer_id), 0)
+        num_layers = max(int(num_layers), 1)
+        progress = min(layer_id + 1, num_layers)
         for block_hash in hashes:
             ssd_record = self._record(block_hash, KVCacheTier.SSD)
             if ssd_record is not None and ssd_record.state == TierBlockState.LOADING:
-                ssd_record.state = TierBlockState.READY
-                ssd_record.ref_cnt = 0
-                self._ssd_lru[block_hash] = None
+                ssd_record.layer_progress = max(
+                    int(ssd_record.layer_progress), progress
+                )
+                if ssd_record.layer_progress >= ssd_record.num_layers:
+                    ssd_record.state = TierBlockState.READY
+                    ssd_record.ref_cnt = 0
+                    self._ssd_lru[block_hash] = None
 
             cpu_record = self._record(block_hash, KVCacheTier.CPU)
             if cpu_record is not None and cpu_record.state in (
                 TierBlockState.READY,
                 TierBlockState.WRITING,
             ):
+                ok.append(block_hash)
+                continue
+            if (
+                cpu_record is not None
+                and cpu_record.state == TierBlockState.LOADING
+            ):
+                cpu_record.layer_progress = max(
+                    int(cpu_record.layer_progress), progress
+                )
+                if (
+                    cpu_record.layer_progress >= cpu_record.num_layers
+                    and cpu_record.cpu_gpu_in_flight == 0
+                ):
+                    cpu_record.state = TierBlockState.READY
+                    cpu_record.ref_cnt = 0
+                    self._cpu_lru[block_hash] = None
                 ok.append(block_hash)
                 continue
             if self._num_cpu_used_blocks >= self._num_cpu_blocks:
@@ -355,23 +421,61 @@ class TieredCacheManager:
             self._records[block_hash][KVCacheTier.CPU] = TierBlockRecord(
                 block_hash=block_hash,
                 tier=KVCacheTier.CPU,
-                state=TierBlockState.READY,
+                state=(
+                    TierBlockState.READY
+                    if progress >= num_layers
+                    else TierBlockState.LOADING
+                ),
                 ref_cnt=0,
                 last_access=1.0,
                 size_bytes=self._bytes_per_block,
+                num_layers=num_layers,
+                layer_progress=progress,
             )
             self._num_cpu_used_blocks += 1
-            self._cpu_lru[block_hash] = None
+            if progress >= num_layers:
+                self._cpu_lru[block_hash] = None
             ok.append(block_hash)
         return ok, failed
 
     def on_cpu_load_complete(
-        self, hashes: List[Hashable], success: bool = True
+        self,
+        hashes: List[Hashable],
+        layer_id: int = 0,
+        num_layers: int = 1,
+        success: bool = True,
     ) -> None:
-        """CPU->GPU segment finished; CPU copies stay resident."""
+        """CPU->GPU segment finished; CPU copies stay resident.
+
+        In layerwise mode each call advances one layer; the record only
+        returns to READY (unpinned) after the final layer completes.
+        """
+        layer_id = max(int(layer_id), 0)
+        num_layers = max(int(num_layers), 1)
+        progress = min(layer_id + 1, num_layers)
         for block_hash in hashes:
             record = self._record(block_hash, KVCacheTier.CPU)
             if record is None or record.state != TierBlockState.LOADING:
+                continue
+            if not success:
+                record.state = TierBlockState.READY
+                record.ref_cnt = 0
+                record.layer_progress = max(
+                    int(record.layer_progress), record.num_layers
+                )
+                record.cpu_gpu_in_flight = max(
+                    0, int(record.cpu_gpu_in_flight) - 1
+                )
+                self._cpu_lru[block_hash] = None
+                continue
+            record.cpu_gpu_in_flight = max(
+                0, int(record.cpu_gpu_in_flight) - 1
+            )
+            record.layer_progress = max(int(record.layer_progress), progress)
+            if (
+                record.layer_progress < record.num_layers
+                or record.cpu_gpu_in_flight > 0
+            ):
                 continue
             record.state = TierBlockState.READY
             record.ref_cnt = 0
@@ -385,6 +489,9 @@ class TieredCacheManager:
                 continue
             record.state = TierBlockState.READY
             record.ref_cnt = 0
+            record.layer_progress = max(
+                int(record.layer_progress), record.num_layers
+            )
             self._ssd_lru[block_hash] = None
 
     # ------------------------------------------------------------------
@@ -396,6 +503,8 @@ class TieredCacheManager:
         for block_hash in list(lru.keys()):
             record = self._record(block_hash, tier)
             if record is None or record.state != TierBlockState.READY:
+                continue
+            if record.layer_progress < record.num_layers:
                 continue
             if record.ref_cnt > 0:
                 continue

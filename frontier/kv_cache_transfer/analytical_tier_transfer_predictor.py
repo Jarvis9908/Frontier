@@ -60,6 +60,30 @@ class AnalyticalTierTransferPredictor:
             concurrency,
         )
 
+    def get_layer_load_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        num_layers: int,
+        concurrency: int = 1,
+    ) -> float:
+        """CPU -> GPU load latency for a single KV layer.
+
+        ``bytes_per_block`` is the whole-block (all-layers) byte count; the
+        per-layer byte count is derived by uniform division. This matches the
+        assumption that every transformer layer owns the same KV size.
+        """
+        num_layers = max(int(num_layers), 1)
+        per_layer_bytes = self._effective_size_bytes(
+            num_blocks, max(int(bytes_per_block) // num_layers, 1)
+        )
+        return self.get_transfer_time_ms(
+            per_layer_bytes,
+            self._config.gpu_to_cpu_bandwidth_gbps,
+            self._config.gpu_to_cpu_latency_ms,
+            concurrency,
+        )
+
     def get_store_time_ms(
         self,
         num_blocks: int,
@@ -100,6 +124,25 @@ class AnalyticalTierTransferPredictor:
         size_bytes = self._effective_size_bytes(num_blocks, bytes_per_block)
         return self.get_transfer_time_ms(
             size_bytes,
+            self._config.cpu_to_ssd_bandwidth_gbps,
+            self._config.cpu_to_ssd_latency_ms,
+            concurrency,
+        )
+
+    def get_ssd_to_cpu_layer_load_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        num_layers: int,
+        concurrency: int = 1,
+    ) -> float:
+        """SSD -> CPU segment latency for a single KV layer."""
+        num_layers = max(int(num_layers), 1)
+        per_layer_bytes = self._effective_size_bytes(
+            num_blocks, max(int(bytes_per_block) // num_layers, 1)
+        )
+        return self.get_transfer_time_ms(
+            per_layer_bytes,
             self._config.cpu_to_ssd_bandwidth_gbps,
             self._config.cpu_to_ssd_latency_ms,
             concurrency,
