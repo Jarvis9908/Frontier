@@ -167,6 +167,28 @@ def test_periodic_trigger_and_phase() -> None:
     assert gc_pass2.start_time == pytest.approx(1.5)
 
 
+def test_periodic_fire_on_io_arrival() -> None:
+    state = _state(
+        gc_trigger_mode="periodic",
+        gc_interval_sec=1.0,
+        gc_phase_offset=0.0,
+        gc_lognormal_sigma=1e-6,
+    )
+    queued, end_time, gc_wait, fired = state.plan_io(
+        direction="read", emit_at=0.0, duration_ms=1.0, build_end=lambda t: None
+    )
+    assert fired is not None
+    assert fired.start_time == pytest.approx(0.0)
+    released, chained = state.on_gc_end(fired.end_time)
+    assert chained is None
+    assert released == []
+    _, _, _, fired2 = state.plan_io(
+        direction="read", emit_at=1.0, duration_ms=1.0, build_end=lambda t: None
+    )
+    assert fired2 is not None
+    assert fired2.start_time == pytest.approx(1.0)
+
+
 # ----------------------------------------------------------------------
 # Service models
 # ----------------------------------------------------------------------
@@ -174,12 +196,13 @@ def test_periodic_trigger_and_phase() -> None:
 
 def test_idle_plan_io_returns_base_end() -> None:
     state = _state()
-    queued, end_time, gc_wait = state.plan_io(
+    queued, end_time, gc_wait, fired = state.plan_io(
         direction="read", emit_at=1.0, duration_ms=10.0, build_end=lambda t: None
     )
     assert queued is False
     assert end_time == pytest.approx(1.01)
     assert gc_wait == 0.0
+    assert fired is None
 
 
 def test_full_block_queues_and_releases_at_gc_end() -> None:
@@ -190,7 +213,7 @@ def test_full_block_queues_and_releases_at_gc_end() -> None:
     )
     state.on_ssd_write_completed(0.0, state.gc_threshold_bytes)
     ends = []
-    queued, end_time, gc_wait = state.plan_io(
+    queued, end_time, gc_wait, fired = state.plan_io(
         direction="read",
         emit_at=0.01,
         duration_ms=5.0,
@@ -199,6 +222,7 @@ def test_full_block_queues_and_releases_at_gc_end() -> None:
     assert queued is True
     assert end_time is None
     assert gc_wait == 0.0
+    assert fired is None
     gc_end = state._gc_free_at
     released, chained = state.on_gc_end(gc_end)
     assert chained is None
@@ -216,18 +240,20 @@ def test_reads_first_release_order() -> None:
     )
     state.on_ssd_write_completed(0.0, state.gc_threshold_bytes)
     order: list[str] = []
-    state.plan_io(
+    _, _, _, fired = state.plan_io(
         direction="write",
         emit_at=0.01,
         duration_ms=1.0,
         build_end=lambda t, direction="write": order.append(direction) or t,
     )
-    state.plan_io(
+    _, _, _, fired2 = state.plan_io(
         direction="read",
         emit_at=0.02,
         duration_ms=1.0,
         build_end=lambda t, direction="read": order.append(direction) or t,
     )
+    assert fired is None
+    assert fired2 is None
     released, _ = state.on_gc_end(state._gc_free_at)
     assert order == ["read", "write"]
     assert len(released) == 2
@@ -241,23 +267,25 @@ def test_degraded_bandwidth_scales_duration() -> None:
         gc_lognormal_sigma=1e-6,
     )
     state.on_ssd_write_completed(0.0, state.gc_threshold_bytes)
-    queued, end_time, gc_wait = state.plan_io(
+    queued, end_time, gc_wait, fired = state.plan_io(
         direction="read", emit_at=0.01, duration_ms=10.0, build_end=lambda t: None
     )
     assert queued is False
     assert end_time == pytest.approx(0.01 + 0.020)
     assert gc_wait == pytest.approx(10.0)
+    assert fired is None
     assert state.io_queue_depth == 0
 
 
 def test_full_block_does_not_queue_when_disabled() -> None:
     state = _state(enable_ssd_gc=False)
-    queued, end_time, gc_wait = state.plan_io(
+    queued, end_time, gc_wait, fired = state.plan_io(
         direction="read", emit_at=0.0, duration_ms=5.0, build_end=lambda t: None
     )
     assert queued is False
     assert end_time == pytest.approx(0.005)
     assert gc_wait == 0.0
+    assert fired is None
 
 
 # ----------------------------------------------------------------------

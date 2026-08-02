@@ -224,6 +224,26 @@ class SsdGcState:
     def gc_stalls_ms(self) -> List[float]:
         return list(self._gc_stalls_ms)
 
+    @property
+    def trigger_mode(self) -> str:
+        return self._trigger_mode
+
+    @property
+    def service_policy(self) -> str:
+        return self._policy
+
+    @property
+    def priority_policy(self) -> str:
+        return self._priority_policy
+
+    @property
+    def stall_mode(self) -> str:
+        return self._stall_mode
+
+    @property
+    def degraded_ratio(self) -> float:
+        return self._degraded_ratio
+
     # ------------------------------------------------------------------
     # I/O planning
     # ------------------------------------------------------------------
@@ -235,18 +255,24 @@ class SsdGcState:
         emit_at: float,
         duration_ms: float,
         build_end: Callable[[float], Optional[object]],
-    ) -> Tuple[bool, Optional[float], float]:
+    ) -> Tuple[bool, Optional[float], float, Optional[GcPass]]:
         """Plan one transport's End against the GC state.
 
-        Returns ``(queued, end_time, gc_wait_ms)``:
+        Returns ``(queued, end_time, gc_wait_ms, fired_pass)``:
         - idle (or GC disabled): ``(False, emit_at + duration, 0.0)``;
+          ``fired_pass`` is non-None when this arrival triggered a periodic GC
+          pass (the caller must emit the GC event pair);
         - busy + full_block: ``(True, None, 0.0)`` -- the caller emits no End;
           the ``build_end`` closure is released by :meth:`on_gc_end`;
-        - busy + degraded_bandwidth: ``(False, emit_at + duration/r, wait_ms)``.
+        - busy + degraded_bandwidth:
+          ``(False, emit_at + duration/r, wait_ms, fired_pass)``.
         """
         base = float(duration_ms)
+        fired = None
+        if self._enable and not self._gc_busy:
+            fired = self._maybe_fire_gc(float(emit_at), chained=False)
         if not self._enable or not self._gc_busy:
-            return False, float(emit_at) + base * 1e-3, 0.0
+            return False, float(emit_at) + base * 1e-3, 0.0, fired
 
         if self._policy == "full_block":
             if self._priority_policy == "reads_first":
@@ -273,7 +299,7 @@ class SsdGcState:
                 self._blocked_load_count += 1
             else:
                 self._blocked_store_count += 1
-            return True, None, 0.0
+            return True, None, 0.0, fired
 
         effective = self._effective_duration_ms(base)
         end_time = float(emit_at) + effective * 1e-3
@@ -285,7 +311,7 @@ class SsdGcState:
             else:
                 self._blocked_store_count += 1
                 self._extra_store_ms += gc_wait_ms
-        return False, end_time, gc_wait_ms
+        return False, end_time, gc_wait_ms, fired
 
     # ------------------------------------------------------------------
     # GC trigger / lifecycle
@@ -331,9 +357,15 @@ class SsdGcState:
         self._gc_stalls_ms.append(stall_ms)
         if self._trigger_mode == "periodic":
             interval = max(float(self._config.gc_interval_sec), 0.0)
-            self._next_periodic_time += interval
-            while self._next_periodic_time <= float(now):
-                self._next_periodic_time += interval
+            phase = (
+                float(self._config.gc_phase_offset) * interval
+                if interval > 0
+                else 0.0
+            )
+            # Align to the phase grid so periodic passes land on the same
+            # simulated times regardless of which write triggered the check.
+            k = math.floor((float(now) - phase) / interval) + 1
+            self._next_periodic_time = phase + k * interval
         return GcPass(
             start_time=float(now),
             end_time=self._gc_free_at,

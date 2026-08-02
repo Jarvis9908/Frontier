@@ -65,9 +65,13 @@ def to_perfetto(records: List[Dict[str, Any]]) -> Dict[str, Any]:
             else:
                 pid = int(span.get("replica_id") if span.get("replica_id") is not None else 0)
                 layer_id = span.get("layer_id")
-                tid = int(layer_id) if layer_id is not None else int(
-                    span.get("stage_id") if span.get("stage_id") is not None else 0
-                )
+                if kind == "GC":
+                    gc_attrs = span.get("attrs") or {}
+                    tid = int(gc_attrs.get("domain_id", 0))
+                else:
+                    tid = int(layer_id) if layer_id is not None else int(
+                        span.get("stage_id") if span.get("stage_id") is not None else 0
+                    )
                 replica_lanes.setdefault(
                     pid,
                     f"{span.get('cluster', 'cluster')}:replica{pid}",

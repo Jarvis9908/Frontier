@@ -2327,6 +2327,9 @@ class MetricsStore:
             ):
                 if final_stats.get(layerwise_key):
                     stats_block[layerwise_key] = final_stats[layerwise_key]
+            gc_stats = final_stats.get("ssd_gc")
+            if gc_stats and int(gc_stats.get("ssd_gc_count", 0) or 0) > 0:
+                stats_block["ssd_gc"] = gc_stats
             system_metrics["multi_level_kv_cache_statistics"] = stats_block
 
         # 8. M2N Transfer statistics (for PD+AF disaggregated mode)
@@ -2904,6 +2907,27 @@ class MetricsStore:
                     getattr(request, "num_preemptions", 0) or 0
                 ),
             }
+            gc_wait_total = float(
+                getattr(request, "multi_level_cache_gc_wait_time", 0.0)
+            )
+            if gc_wait_total > 0:
+                request_attrs["gc_wait_ms"] = gc_wait_total * 1000.0
+                request_attrs["gc_load_wait_ms"] = (
+                    float(
+                        getattr(
+                            request, "multi_level_cache_gc_load_wait_time", 0.0
+                        )
+                    )
+                    * 1000.0
+                )
+                request_attrs["gc_store_wait_ms"] = (
+                    float(
+                        getattr(
+                            request, "multi_level_cache_gc_store_wait_time", 0.0
+                        )
+                    )
+                    * 1000.0
+                )
             self._trace_recorder.record_span(
                 SpanRecord(
                     span_id=build_span_id(
@@ -4728,6 +4752,7 @@ class MetricsStore:
         failure_count: int = 0,
         tier: str = "cpu",
         domain_id: int = 0,
+        gc_wait_ms: float = 0.0,
     ) -> None:
         """Record a write-through store into a lower tier (phase 1: CPU)."""
         if not self._config.write_metrics:
@@ -4740,6 +4765,20 @@ class MetricsStore:
             self._multi_level_cache_metrics["ssd_store_count"] += 1
 
         if self._trace_recorder is not None:
+            attrs = {
+                "tier": tier,
+                "direction": "store",
+                "blocks": len(hashes),
+                "bytes": int(size_bytes),
+                "transfer_time_ms": float(duration_ms),
+                "domain_id": int(domain_id),
+            }
+            if gc_wait_ms > 0:
+                attrs["gc_wait_ms"] = float(gc_wait_ms)
+                attrs["planned_dur_ms"] = max(
+                    float(duration_ms) - float(gc_wait_ms), 0.0
+                )
+                attrs["gc_blocked"] = True
             self._trace_recorder.record_span(
                 SpanRecord(
                     span_id=build_span_id(
@@ -4756,14 +4795,7 @@ class MetricsStore:
                     cluster=cluster_type.name,
                     replica_id=replica_id,
                     request_ids=[str(req_id) for req_id in request_ids],
-                    attrs={
-                        "tier": tier,
-                        "direction": "store",
-                        "blocks": len(hashes),
-                        "bytes": int(size_bytes),
-                        "transfer_time_ms": float(duration_ms),
-                        "domain_id": int(domain_id),
-                    },
+                    attrs=attrs,
                 )
             )
 
@@ -4783,6 +4815,7 @@ class MetricsStore:
         domain_id: int = 0,
         layer_id: Optional[int] = None,
         num_layers: int = 1,
+        gc_wait_ms: float = 0.0,
     ) -> None:
         """Record a lower-tier load segment (async path).
 
@@ -4800,6 +4833,23 @@ class MetricsStore:
                 self._multi_level_cache_metrics["ssd_load_count"] += 1
 
         if self._trace_recorder is not None:
+            attrs = {
+                "tier": tier,
+                "segment": segment,
+                "direction": "load",
+                "blocks": len(hashes),
+                "bytes": int(size_bytes),
+                "transfer_time_ms": float(duration_ms),
+                "domain_id": int(domain_id),
+                "layer_id": layer_id,
+                "num_layers": int(num_layers),
+            }
+            if gc_wait_ms > 0:
+                attrs["gc_wait_ms"] = float(gc_wait_ms)
+                attrs["planned_dur_ms"] = max(
+                    float(duration_ms) - float(gc_wait_ms), 0.0
+                )
+                attrs["gc_blocked"] = True
             self._trace_recorder.record_span(
                 SpanRecord(
                     span_id=build_span_id(
@@ -4817,16 +4867,59 @@ class MetricsStore:
                     replica_id=replica_id,
                     layer_id=layer_id,
                     request_ids=[str(req_id) for req_id in request_ids],
+                    attrs=attrs,
+                )
+            )
+
+    def on_ssd_gc(
+        self,
+        *,
+        gc_pass,
+        replica_id: int,
+        dp_id: int,
+        cluster_type,
+        domain_id: int,
+        ssd_gc_state,
+    ) -> None:
+        """Record an SSD GC window span (kind=GC) with stall metadata."""
+        if not self._config.write_metrics:
+            return
+        if self._trace_recorder is not None:
+            self._trace_recorder.record_span(
+                SpanRecord(
+                    span_id=build_span_id(
+                        "GC",
+                        cluster=cluster_type.name,
+                        replica_id=replica_id,
+                        domain_id=int(domain_id),
+                        seq=self._next_multi_level_cache_span_seq(),
+                    ),
+                    kind="GC",
+                    name="ssd_gc",
+                    ts=float(gc_pass.start_time),
+                    dur_ms=float(gc_pass.stall_ms),
+                    cluster=cluster_type.name,
+                    replica_id=replica_id,
                     attrs={
-                        "tier": tier,
-                        "segment": segment,
-                        "direction": "load",
-                        "blocks": len(hashes),
-                        "bytes": int(size_bytes),
-                        "transfer_time_ms": float(duration_ms),
                         "domain_id": int(domain_id),
-                        "layer_id": layer_id,
-                        "num_layers": int(num_layers),
+                        "stall_ms": float(gc_pass.stall_ms),
+                        "gc_trigger_mode": ssd_gc_state.trigger_mode,
+                        "gc_service_policy": ssd_gc_state.service_policy,
+                        "gc_priority_policy": ssd_gc_state.priority_policy,
+                        "gc_degraded_bandwidth_ratio": float(
+                            ssd_gc_state.degraded_ratio
+                        ),
+                        "gc_stall_mode": ssd_gc_state.stall_mode,
+                        "gc_threshold_bytes": int(
+                            ssd_gc_state.gc_threshold_bytes
+                        ),
+                        "write_counter_at_fire": int(
+                            gc_pass.write_counter_at_fire
+                        ),
+                        "io_queue_depth_at_start": int(
+                            gc_pass.io_queue_depth_at_start
+                        ),
+                        "chained": bool(gc_pass.chained),
                     },
                 )
             )

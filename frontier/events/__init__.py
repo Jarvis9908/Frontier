@@ -21,6 +21,7 @@ from frontier.events.kv_cache_store_end_event import KVCacheStoreEndEvent
 from frontier.events.kv_cache_store_start_event import KVCacheStoreStartEvent
 from frontier.events.thinking_round_requeue_event import ThinkingRoundRequeueEvent
 from frontier.events.prefill_layer_end_event import PrefillLayerEndEvent
+from frontier.events.ssd_gc_events import SSDGcStartEvent, SSDGcEndEvent
 
 
 __all__ = [
@@ -47,4 +48,6 @@ __all__ = [
     "KVCacheStoreStartEvent",
     "ThinkingRoundRequeueEvent",
     "PrefillLayerEndEvent",
+    "SSDGcStartEvent",
+    "SSDGcEndEvent",
 ]

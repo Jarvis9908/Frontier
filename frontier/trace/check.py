@@ -369,6 +369,165 @@ def _r19_layerwise_layer_ids_in_range(conn, ctx) -> List[Dict[str, Any]]:
     )
 
 
+def _r20_gc_event_parity(conn, ctx) -> List[Dict[str, Any]]:
+    """GC: SSDGcStartEvent count == SSDGcEndEvent count == GC span count."""
+    start_count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM events WHERE event_type = 'SSDGcStartEvent'"
+        ).fetchone()[0]
+    )
+    end_count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM events WHERE event_type = 'SSDGcEndEvent'"
+        ).fetchone()[0]
+    )
+    span_count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM spans WHERE kind = 'GC'"
+        ).fetchone()[0]
+    )
+    violations: List[Dict[str, Any]] = []
+    if start_count != end_count:
+        violations.append(
+            {
+                "location": "-",
+                "message": (
+                    f"SSDGcStartEvent={start_count} != "
+                    f"SSDGcEndEvent={end_count}"
+                ),
+            }
+        )
+    if start_count != span_count:
+        violations.append(
+            {
+                "location": "-",
+                "message": (
+                    f"GC spans={span_count} != GC start events={start_count}"
+                ),
+            }
+        )
+    return violations
+
+
+def _r21_gc_span_attrs(conn, ctx) -> List[Dict[str, Any]]:
+    """GC: every GC span carries stall_ms/domain_id and valid times."""
+    return _violations(
+        conn,
+        """
+        SELECT span_id AS location,
+               'missing stall_ms/domain_id or invalid times' AS message
+        FROM spans
+        WHERE kind = 'GC'
+          AND (json_extract(attrs_json, '$.stall_ms') IS NULL
+               OR json_extract(attrs_json, '$.domain_id') IS NULL
+               OR ts_ms < 0
+               OR dur_ms < 0)
+        """,
+    )
+
+
+def _r22_gc_blocked_transfers_end_after_gc(conn, ctx) -> List[Dict[str, Any]]:
+    """GC (full_block): a blocked transfer must not end inside its GC window."""
+    return _violations(
+        conn,
+        f"""
+        SELECT s.span_id AS location,
+               'blocked transfer ends before its GC window' AS message
+        FROM spans s
+        JOIN spans g
+          ON g.kind = 'GC'
+         AND g.replica_id = s.replica_id
+         AND json_extract(g.attrs_json, '$.domain_id')
+             = json_extract(s.attrs_json, '$.domain_id')
+        WHERE json_extract(s.attrs_json, '$.gc_blocked') = 1
+          AND json_extract(g.attrs_json, '$.gc_service_policy') = 'full_block'
+          AND s.ts_ms >= g.ts_ms - {_TIME_TOLERANCE_MS}
+          AND s.ts_ms < g.end_ms
+          AND s.end_ms < g.end_ms - {_TIME_TOLERANCE_MS}
+        """,
+    )
+
+
+def _r23_request_gc_wait_consistency(conn, ctx) -> List[Dict[str, Any]]:
+    """GC: REQUEST span gc_wait_ms equals the sum of transfer gc_wait_ms."""
+    rows = conn.execute(
+        """
+        SELECT sr.request_id AS request_id,
+               COALESCE(SUM(json_extract(s.attrs_json, '$.gc_wait_ms')), 0)
+                 AS sum_wait
+        FROM span_requests sr
+        JOIN spans s ON s.span_id = sr.span_id
+        WHERE s.kind = 'TRANSFER'
+          AND json_extract(s.attrs_json, '$.gc_wait_ms') IS NOT NULL
+        GROUP BY sr.request_id
+        """
+    ).fetchall()
+    violations: List[Dict[str, Any]] = []
+    tolerance_ms = 0.05
+    for row in rows:
+        request_span = conn.execute(
+            """
+            SELECT json_extract(attrs_json, '$.gc_wait_ms') AS gc_wait
+            FROM spans
+            WHERE kind = 'REQUEST' AND span_id = ?
+            """,
+            (f"req:{row['request_id']}",),
+        ).fetchone()
+        if request_span is None or request_span["gc_wait"] is None:
+            continue
+        if (
+            abs(float(request_span["gc_wait"]) - float(row["sum_wait"]))
+            > tolerance_ms
+        ):
+            violations.append(
+                {
+                    "location": f"request {row['request_id']}",
+                    "message": (
+                        f"REQUEST gc_wait_ms={request_span['gc_wait']} != "
+                        f"transfer sum={row['sum_wait']}"
+                    ),
+                }
+            )
+    return violations
+
+
+def _r24_gc_zero_when_disabled(conn, ctx) -> List[Dict[str, Any]]:
+    """GC: when system metrics report zero GC passes, trace must have none."""
+    metrics_path = os.path.join(ctx.get("run_dir", ""), "system_metrics.json")
+    if not os.path.isfile(metrics_path):
+        return []
+    with open(metrics_path, encoding="utf-8") as handle:
+        metrics = json.load(handle)
+    gc_stats = metrics.get("multi_level_kv_cache_statistics", {}).get("ssd_gc")
+    gc_count = int((gc_stats or {}).get("ssd_gc_count", 0) or 0)
+    if gc_count > 0:
+        return []
+    n_events = int(
+        conn.execute(
+            """
+            SELECT COUNT(*) FROM events
+            WHERE event_type IN ('SSDGcStartEvent', 'SSDGcEndEvent')
+            """
+        ).fetchone()[0]
+    )
+    n_spans = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM spans WHERE kind = 'GC'"
+        ).fetchone()[0]
+    )
+    if n_events or n_spans:
+        return [
+            {
+                "location": "-",
+                "message": (
+                    f"gc disabled in metrics but trace has {n_events} "
+                    f"events / {n_spans} spans"
+                ),
+            }
+        ]
+    return []
+
+
 RULES: List[Dict[str, Any]] = [
     {"id": "r1", "level": "error", "name": "meta_present", "check": _r1_meta_present},
     {"id": "r2", "level": "error", "name": "span_id_unique", "check": _r2_span_id_unique},
@@ -389,6 +548,11 @@ RULES: List[Dict[str, Any]] = [
     {"id": "r17", "level": "error", "name": "layerwise_compute_chain_serial", "check": _r17_layerwise_compute_chain_serial},
     {"id": "r18", "level": "warn", "name": "layerwise_load_layers_ordered", "check": _r18_layerwise_load_layers_ordered},
     {"id": "r19", "level": "warn", "name": "layerwise_layer_ids_in_range", "check": _r19_layerwise_layer_ids_in_range},
+    {"id": "r20", "level": "error", "name": "gc_event_parity", "check": _r20_gc_event_parity},
+    {"id": "r21", "level": "warn", "name": "gc_span_attrs", "check": _r21_gc_span_attrs},
+    {"id": "r22", "level": "error", "name": "gc_blocked_transfers_end_after_gc", "check": _r22_gc_blocked_transfers_end_after_gc},
+    {"id": "r23", "level": "warn", "name": "request_gc_wait_consistency", "check": _r23_request_gc_wait_consistency},
+    {"id": "r24", "level": "error", "name": "gc_zero_when_disabled", "check": _r24_gc_zero_when_disabled},
 ]
 
 RULE_BY_ID = {rule["id"]: rule for rule in RULES}

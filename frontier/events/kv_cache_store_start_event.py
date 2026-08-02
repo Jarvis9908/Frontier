@@ -42,27 +42,99 @@ class KVCacheStoreStartEvent(BaseEvent):
         scheduler: "BaseGlobalScheduler",
         metrics_store: "MetricsStore",
     ) -> List[BaseEvent]:
-        metrics_store.on_multi_level_cache_store(
-            time=self.time,
-            replica_id=self._replica_id,
-            dp_id=self._dp_id,
-            cluster_type=self._cluster_type,
-            tier=self._tier.value,
-            hashes=self._hashes,
-            size_bytes=self._size_bytes,
-            duration_ms=self._transfer_time_ms,
-            request_ids=self._request_ids,
-            domain_id=self._domain_id,
-        )
-        return [
+        replica_scheduler = None
+        gc_state = None
+        if self._tier == KVCacheTier.SSD:
+            cluster_scheduler = scheduler.get_cluster_scheduler(
+                self._cluster_type
+            )
+            replica_scheduler = cluster_scheduler.get_dp_replica_scheduler(
+                self._replica_id, self._dp_id
+            )
+            get_state = getattr(
+                replica_scheduler, "get_ssd_gc_state", lambda domain: None
+            )
+            gc_state = get_state(self._domain_id)
+        queued = False
+        end_time = self.time + self._transfer_time_ms * 1e-3
+        gc_wait_ms = 0.0
+        fired_pass = None
+        if gc_state is not None and gc_state.enable_gc:
+
+            def build_end(release_time: float):
+                actual_ms = max((release_time - self.time) * 1e3, 0.0)
+                wait_ms = max(actual_ms - self._transfer_time_ms, 0.0)
+                return KVCacheStoreEndEvent(
+                    release_time,
+                    self._replica_id,
+                    self._dp_id,
+                    self._cluster_type,
+                    self._tier,
+                    self._hashes,
+                    self._domain_id,
+                    self._size_bytes,
+                    self.time,
+                    actual_ms,
+                    self._request_ids,
+                    wait_ms,
+                )
+
+            queued, end_time, gc_wait_ms, fired_pass = gc_state.plan_io(
+                direction="write",
+                emit_at=self.time,
+                duration_ms=self._transfer_time_ms,
+                build_end=build_end,
+            )
+
+        gc_events: List[BaseEvent] = []
+        if fired_pass is not None:
+            from frontier.events.ssd_gc_events import build_gc_event_pair
+
+            gc_events = build_gc_event_pair(
+                fired_pass,
+                gc_state,
+                replica_id=self._replica_id,
+                dp_id=self._dp_id,
+                cluster_type=self._cluster_type,
+                domain_id=self._domain_id,
+            )
+
+        if gc_wait_ms <= 0 and not queued:
+            metrics_store.on_multi_level_cache_store(
+                time=self.time,
+                replica_id=self._replica_id,
+                dp_id=self._dp_id,
+                cluster_type=self._cluster_type,
+                tier=self._tier.value,
+                hashes=self._hashes,
+                size_bytes=self._size_bytes,
+                duration_ms=self._transfer_time_ms,
+                request_ids=self._request_ids,
+                domain_id=self._domain_id,
+            )
+
+        if queued:
+            release_slot = getattr(
+                replica_scheduler, "release_ssd_io_slot", None
+            )
+            if release_slot is not None:
+                release_slot(self._domain_id, "write")
+            return gc_events
+
+        return gc_events + [
             KVCacheStoreEndEvent(
-                self.time + self._transfer_time_ms * 1e-3,
+                end_time,
                 self._replica_id,
                 self._dp_id,
                 self._cluster_type,
                 self._tier,
                 self._hashes,
                 self._domain_id,
+                self._size_bytes,
+                self.time,
+                (end_time - self.time) * 1e3,
+                self._request_ids,
+                gc_wait_ms,
             )
         ]
 

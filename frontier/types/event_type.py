@@ -32,3 +32,5 @@ class EventType(BaseIntEnum):
     KV_CACHE_STORE_START = 28
     KV_CACHE_STORE_END = 29
     PREFILL_LAYER_END = 30
+    GC_START = 31
+    GC_END = 32

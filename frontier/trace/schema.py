@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional
 TRACE_SCHEMA_VERSION = 1
 
 # Span kinds emitted by Phase 0 collectors.
-TRACE_SPAN_KINDS = ("REQUEST", "STAGE", "OP", "COMM", "TRANSFER")
+TRACE_SPAN_KINDS = ("REQUEST", "STAGE", "OP", "COMM", "TRANSFER", "GC")
 
 
 @dataclass
@@ -86,6 +86,7 @@ def build_span_id(
     batch_id: Optional[int] = None,
     stage_id: Optional[int] = None,
     request_id: Optional[str] = None,
+    domain_id: Optional[int] = None,
     seq: Optional[int] = None,
 ) -> str:
     """Build deterministic span ids following the Phase 0 id rules."""
@@ -99,4 +100,6 @@ def build_span_id(
         )
     if kind == "TRANSFER":
         return f"transfer:{cluster}:{batch_id}:{seq}"
+    if kind == "GC":
+        return f"gc:{cluster}:{replica_id}:{domain_id}:{seq}"
     raise ValueError(f"Unsupported span kind for id building: {kind}")

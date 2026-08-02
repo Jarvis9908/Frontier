@@ -155,6 +155,10 @@ class Request(BaseEntity):
         self._multi_level_cache_load_blocks: int = 0
         self._multi_level_cache_load_bytes: int = 0
         self._multi_level_cache_load_accounted_in_timeline: bool = False
+        # SSD GC long-tail wait attribution (enable_ssd_gc=True only).
+        self._multi_level_cache_gc_wait_time: float = 0.0
+        self._multi_level_cache_gc_load_wait_time: float = 0.0
+        self._multi_level_cache_gc_store_wait_time: float = 0.0
         # Layerwise load metrics (enable_layerwise_load=True).
         self._layerwise_load_total_time: float = 0.0
         self._layerwise_load_serial_time: float = 0.0
@@ -861,6 +865,18 @@ class Request(BaseEntity):
         self._multi_level_cache_load_accounted_in_timeline = bool(value)
 
     @property
+    def multi_level_cache_gc_wait_time(self) -> float:
+        return self._multi_level_cache_gc_wait_time
+
+    @property
+    def multi_level_cache_gc_load_wait_time(self) -> float:
+        return self._multi_level_cache_gc_load_wait_time
+
+    @property
+    def multi_level_cache_gc_store_wait_time(self) -> float:
+        return self._multi_level_cache_gc_store_wait_time
+
+    @property
     def layerwise_load_total_time(self) -> float:
         return self._layerwise_load_total_time
 
@@ -1004,6 +1020,17 @@ class Request(BaseEntity):
             )
         self._multi_level_cache_load_blocks += int(num_blocks)
         self._multi_level_cache_load_bytes += int(num_bytes)
+
+    def on_multi_level_cache_gc_wait(
+        self, wait_time: float, direction: str = "load"
+    ) -> None:
+        """Record GC-induced extra wait for this request (seconds)."""
+        wait_time = max(float(wait_time), 0.0)
+        self._multi_level_cache_gc_wait_time += wait_time
+        if direction == "store":
+            self._multi_level_cache_gc_store_wait_time += wait_time
+        else:
+            self._multi_level_cache_gc_load_wait_time += wait_time
 
     def on_kv_cache_transfer_complete(
         self,

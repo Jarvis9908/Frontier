@@ -1375,6 +1375,27 @@ class Simulator:
                         aggregated.get("layerwise_max_overlap_ms", 0.0),
                         stats.get("layerwise_max_overlap_ms", 0.0),
                     )
+                gc_stats = stats.get("ssd_gc")
+                if gc_stats:
+                    aggregated_gc = aggregated.setdefault("ssd_gc", {})
+                    for key in (
+                        "ssd_gc_count",
+                        "ssd_gc_stall_total_ms",
+                        "ssd_gc_blocked_load_count",
+                        "ssd_gc_blocked_store_count",
+                        "ssd_gc_extra_load_ms",
+                        "ssd_gc_extra_store_ms",
+                    ):
+                        aggregated_gc[key] = float(
+                            aggregated_gc.get(key, 0) or 0
+                        ) + float(gc_stats.get(key, 0) or 0)
+                    aggregated_gc["ssd_io_queue_depth_peak"] = max(
+                        int(
+                            aggregated_gc.get("ssd_io_queue_depth_peak", 0)
+                            or 0
+                        ),
+                        int(gc_stats.get("ssd_io_queue_depth_peak", 0) or 0),
+                    )
                 domains = stats.get("domains") or []
                 if not domains:
                     continue

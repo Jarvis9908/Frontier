@@ -37,6 +37,7 @@ from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
     AnalyticalTierTransferPredictor,
 )
 from frontier.kv_cache_transfer.bandwidth_ledger import TransferBandwidthLedger
+from frontier.kv_cache_transfer.ssd_gc_state import SsdGcState
 from frontier.kv_cache.domain_resolver import resolve_cache_domain_id
 from frontier.logger import get_cluster_logger
 from frontier.scheduler.replica_scheduler.base_replica_scheduler import (
@@ -269,6 +270,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._multi_level_cache_domains: Dict[int, TieredCacheManager] = {}
         self._tier_transfer_predictor: Optional[AnalyticalTierTransferPredictor] = None
         self._tier_bandwidth_ledgers: Dict[int, TransferBandwidthLedger] = {}
+        self._ssd_gc_states: Dict[int, SsdGcState] = {}
         self._multi_level_cache_async_load: bool = False
         if (
             bool(getattr(self._config, "enable_prefix_caching", False))
@@ -352,6 +354,13 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         self._tier_bandwidth_ledgers[domain_id] = (
                             TransferBandwidthLedger()
                         )
+                        self._ssd_gc_states[domain_id] = SsdGcState(
+                            multi_level_cache_config,
+                            capacity_bytes=(
+                                num_ssd_blocks * bytes_per_block
+                            ),
+                            domain_id=domain_id,
+                        )
                     self._multi_level_cache_async_load = bool(
                         multi_level_cache_config.enable_async_load
                     )
@@ -401,6 +410,34 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self, domain_id: int
     ) -> Optional[TransferBandwidthLedger]:
         return self._tier_bandwidth_ledgers.get(int(domain_id))
+
+    def get_ssd_gc_state(self, domain_id: int) -> Optional[SsdGcState]:
+        """Return the per-domain SSD GC state machine (None when disabled)."""
+        return self._ssd_gc_states.get(int(domain_id))
+
+    def release_ssd_io_slot(self, domain_id: int, direction: str) -> None:
+        """Release a bandwidth ledger slot while an SSD IO waits on GC."""
+        ledger = self._tier_ledger_for_domain(domain_id)
+        if ledger is None:
+            return
+        link = "ssd_read" if direction == "read" else "ssd_write"
+        ledger.end(link)
+
+    def record_ssd_gc_wait(
+        self,
+        request_ids: List[int],
+        gc_wait_ms: float,
+        direction: str = "load",
+    ) -> None:
+        """Attribute GC-induced extra wait to requests (load or store)."""
+        if gc_wait_ms <= 0:
+            return
+        for request_id in request_ids:
+            request = self._find_request_by_id(request_id)
+            if request is not None:
+                request.on_multi_level_cache_gc_wait(
+                    float(gc_wait_ms) / 1e3, direction
+                )
 
     def _ensure_request_cache_domain(self, request: Request) -> None:
         """Assign the request's node-local cache domain (cache_domain_id)."""
@@ -2419,6 +2456,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         domain_id: int = 0,
         layer_id: Optional[int] = None,
         num_layers: int = 1,
+        gc_wait_ms: float = 0.0,
     ) -> List[Any]:
         from frontier.events.kv_cache_load_start_event import KVCacheLoadStartEvent
         from frontier.events.prefill_layer_end_event import PrefillLayerEndEvent
@@ -2450,6 +2488,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 multi_level_cache=multi_level_cache,
                 ledger=ledger,
                 bytes_per_block=bytes_per_block,
+                gc_wait_ms=gc_wait_ms,
             )
 
         if segment == "ssd_to_cpu":
@@ -2471,6 +2510,10 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         len(hashes),
                         len(hashes) * bytes_per_block,
                     )
+                    if gc_wait_ms > 0:
+                        request.on_multi_level_cache_gc_wait(
+                            gc_wait_ms / 1e3, "load"
+                        )
             if not ok_hashes:
                 return []
             concurrency = ledger.begin("cpu") if ledger is not None else 1
@@ -2508,6 +2551,10 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         len(hashes),
                         len(hashes) * bytes_per_block,
                     )
+                    if gc_wait_ms > 0:
+                        request.on_multi_level_cache_gc_wait(
+                            gc_wait_ms / 1e3, "load"
+                        )
                 self._pending_multi_level_load_requests.discard(request_id)
             _log_frontier_vllm_v1_schedule_decision(
                 {
@@ -2545,6 +2592,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         multi_level_cache,
         ledger,
         bytes_per_block: int,
+        gc_wait_ms: float = 0.0,
     ) -> List[Any]:
         """Layerwise load completion: advance tier/plan state, chain the next
         layer load, and resume any prefill compute chain paused on this layer.
@@ -2574,6 +2622,10 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         len(hashes),
                         len(hashes) * bytes_per_block,
                     )
+                    if gc_wait_ms > 0:
+                        request.on_multi_level_cache_gc_wait(
+                            gc_wait_ms / 1e3, "load"
+                        )
                 plan = self._layerwise_load_plans.get(request_id)
                 if plan is not None:
                     plan.ssd_loaded_upto = max(
@@ -2683,6 +2735,10 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     len(hashes),
                     len(hashes) * bytes_per_block,
                 )
+                if gc_wait_ms > 0:
+                    request.on_multi_level_cache_gc_wait(
+                        gc_wait_ms / 1e3, "load"
+                    )
 
         plan.loaded_upto = max(plan.loaded_upto, layer_id)
         plan.load_bytes += len(hashes) * bytes_per_block
@@ -2884,6 +2940,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
 
     def make_multi_level_cache_stats(self) -> Dict[str, Any]:
         domains = []
+        aggregated_gc: Dict[str, object] = {}
         for domain_id, multi_level_cache in sorted(
             self._multi_level_cache_domains.items()
         ):
@@ -2892,13 +2949,41 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             ledger = self._tier_ledger_for_domain(domain_id)
             if ledger is not None:
                 entry["bandwidth_contention_peak"] = ledger.make_stats()
+            gc_state = self._ssd_gc_states.get(domain_id)
+            if gc_state is not None and gc_state.enable_gc:
+                gc_stats = gc_state.make_stats()
+                entry["ssd_gc"] = gc_stats
+                for key in (
+                    "ssd_gc_count",
+                    "ssd_gc_stall_total_ms",
+                    "ssd_gc_blocked_load_count",
+                    "ssd_gc_blocked_store_count",
+                    "ssd_gc_extra_load_ms",
+                    "ssd_gc_extra_store_ms",
+                ):
+                    value = float(gc_stats.get(key, 0) or 0)
+                    aggregated_gc[key] = (
+                        float(aggregated_gc.get(key, 0) or 0) + value
+                    )
+                aggregated_gc["ssd_io_queue_depth_peak"] = max(
+                    int(
+                        aggregated_gc.get("ssd_io_queue_depth_peak", 0) or 0
+                    ),
+                    int(gc_stats.get("ssd_io_queue_depth_peak", 0) or 0),
+                )
             domains.append(entry)
-        return {
+        result: Dict[str, Any] = {
             "domains": domains,
             "layerwise_load_count": self._layerwise_load_count,
             "layerwise_layers_loaded": self._layerwise_layers_loaded,
             "layerwise_max_overlap_ms": self._layerwise_max_overlap_ms,
         }
+        if aggregated_gc:
+            result["ssd_gc"] = {
+                key: round(float(value), 6)
+                for key, value in aggregated_gc.items()
+            }
+        return result
 
     def on_batch_end(self, batch: Batch) -> None:
         """
