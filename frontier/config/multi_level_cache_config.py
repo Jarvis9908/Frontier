@@ -67,6 +67,24 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
             )
         },
     )
+    enable_bandwidth_contention: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Model bandwidth sharing between concurrent transfers on the "
+                "same link (PCIe / SSD read / SSD write). Default True."
+            )
+        },
+    )
+    bandwidth_efficiency: float = field(
+        default=0.8,
+        metadata={
+            "help": (
+                "Effective-bandwidth factor applied to theoretical peak "
+                "bandwidth (0, 1]. 1.0 means the hardware reaches its peak."
+            )
+        },
+    )
     store_threshold: int = field(
         default=1,
         metadata={
@@ -128,6 +146,11 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
         _require_positive(self.cpu_to_ssd_bandwidth_gbps, "cpu_to_ssd_bandwidth_gbps")
         _require_non_negative(self.cpu_to_ssd_latency_ms, "cpu_to_ssd_latency_ms")
         _require_at_least_one(self.compression_ratio, "compression_ratio")
+        if self.bandwidth_efficiency <= 0 or self.bandwidth_efficiency > 1.0:
+            raise ValueError(
+                "bandwidth_efficiency must be in (0, 1], "
+                f"got {self.bandwidth_efficiency}"
+            )
 
     @classmethod
     def get_type(cls) -> MultiLevelCacheType:

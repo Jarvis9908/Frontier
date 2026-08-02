@@ -25,11 +25,18 @@ class AnalyticalTierTransferPredictor:
         size_bytes: int,
         bandwidth_gbps: float,
         latency_ms: float,
+        concurrency: int = 1,
     ) -> float:
         size_bytes = max(int(size_bytes), 0)
         if size_bytes <= 0:
             return float(latency_ms)
-        bandwidth_bytes_per_ms = (bandwidth_gbps * 1e9) / (8.0 * 1e3)
+        effective_bandwidth_gbps = (
+            bandwidth_gbps * self._config.bandwidth_efficiency
+        )
+        concurrency = max(int(concurrency), 1)
+        if self._config.enable_bandwidth_contention:
+            effective_bandwidth_gbps /= concurrency
+        bandwidth_bytes_per_ms = (effective_bandwidth_gbps * 1e9) / (8.0 * 1e3)
         return latency_ms + (size_bytes / bandwidth_bytes_per_ms)
 
     def _effective_size_bytes(self, num_blocks: int, bytes_per_block: int) -> int:
@@ -38,35 +45,56 @@ class AnalyticalTierTransferPredictor:
             return max(int(size_bytes / self._config.compression_ratio), 0)
         return size_bytes
 
-    def get_load_time_ms(self, num_blocks: int, bytes_per_block: int) -> float:
+    def get_load_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        concurrency: int = 1,
+    ) -> float:
         """CPU -> GPU load latency (single segment in phase 1)."""
         size_bytes = self._effective_size_bytes(num_blocks, bytes_per_block)
         return self.get_transfer_time_ms(
             size_bytes,
             self._config.gpu_to_cpu_bandwidth_gbps,
             self._config.gpu_to_cpu_latency_ms,
+            concurrency,
         )
 
-    def get_store_time_ms(self, num_blocks: int, bytes_per_block: int) -> float:
+    def get_store_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        concurrency: int = 1,
+    ) -> float:
         """GPU -> CPU store latency."""
         size_bytes = self._effective_size_bytes(num_blocks, bytes_per_block)
         return self.get_transfer_time_ms(
             size_bytes,
             self._config.gpu_to_cpu_bandwidth_gbps,
             self._config.gpu_to_cpu_latency_ms,
+            concurrency,
         )
 
-    def get_ssd_store_time_ms(self, num_blocks: int, bytes_per_block: int) -> float:
-        """GPU -> SSD store latency."""
+    def get_ssd_store_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        concurrency: int = 1,
+    ) -> float:
+        """GPU -> SSD store latency (SSD sequential write link)."""
         size_bytes = self._effective_size_bytes(num_blocks, bytes_per_block)
         return self.get_transfer_time_ms(
             size_bytes,
             self._config.gpu_to_ssd_bandwidth_gbps,
             self._config.gpu_to_ssd_latency_ms,
+            concurrency,
         )
 
     def get_ssd_to_cpu_load_time_ms(
-        self, num_blocks: int, bytes_per_block: int
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        concurrency: int = 1,
     ) -> float:
         """SSD -> CPU segment latency (two-stage load, segment 1)."""
         size_bytes = self._effective_size_bytes(num_blocks, bytes_per_block)
@@ -74,4 +102,5 @@ class AnalyticalTierTransferPredictor:
             size_bytes,
             self._config.cpu_to_ssd_bandwidth_gbps,
             self._config.cpu_to_ssd_latency_ms,
+            concurrency,
         )

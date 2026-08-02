@@ -28,7 +28,8 @@ def _make_manager(
 def test_lookup_miss_when_empty() -> None:
     manager = _make_manager()
     assert manager.lookup("h1") == TierLookupResult.MISS
-    assert manager.cpu_lookup_count == 0  # miss before any record does not count
+    assert manager.cpu_lookup_count == 1  # probe counted even on miss
+    assert manager.cpu_hit_count == 0
 
 
 def test_store_then_lookup_hit() -> None:
@@ -174,3 +175,16 @@ def test_store_threshold_filters_cold_blocks() -> None:
     manager.lookup("h1")
     manager.lookup("h1")
     assert manager.begin_store(["h1", "h2"]) == ["h1"]
+
+
+def test_unique_blocks_count_once_across_tiers() -> None:
+    manager = _make_manager(num_cpu_blocks=4, num_ssd_blocks=4)
+    manager.complete_store(manager.begin_store(["h1"]), KVCacheTier.CPU)
+    manager.complete_store(manager.begin_store(["h1"]), KVCacheTier.SSD)
+    manager.complete_store(manager.begin_store(["h2"]), KVCacheTier.SSD)
+    # Promotion copies must not add to unique count.
+    manager.begin_ssd_load(["h2"])
+    manager.on_ssd_to_cpu_complete(["h2"])
+
+    assert manager.unique_blocks == 2
+    assert manager.unique_bytes == 200

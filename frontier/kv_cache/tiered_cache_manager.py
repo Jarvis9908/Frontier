@@ -74,11 +74,15 @@ class TieredCacheManager:
         self._ssd_write_pending = 0
         # lookup counts for store_threshold filtering (only used when >= 2)
         self._lookup_counts: Dict[Hashable, int] = {}
+        # hashes stored at least once in any tier (write-amplification basis)
+        self._unique_hashes: set = set()
 
         # Statistics
         self.store_count = 0
         self.store_failure_count = 0
         self.evict_count = 0
+        self.cpu_evict_count = 0
+        self.ssd_evict_count = 0
         self.cpu_lookup_count = 0
         self.cpu_hit_count = 0
         self.ssd_lookup_count = 0
@@ -177,13 +181,13 @@ class TieredCacheManager:
             self._lookup_counts[block_hash] = (
                 self._lookup_counts.get(block_hash, 0) + 1
             )
-        record = self._record(block_hash, tier)
-        if record is None:
-            return TierLookupResult.MISS
         if tier == KVCacheTier.CPU:
             self.cpu_lookup_count += 1
         else:
             self.ssd_lookup_count += 1
+        record = self._record(block_hash, tier)
+        if record is None:
+            return TierLookupResult.MISS
         if record.state == TierBlockState.READY:
             if tier == KVCacheTier.CPU:
                 self.cpu_hit_count += 1
@@ -240,6 +244,8 @@ class TieredCacheManager:
                 if not self._evict_lru_block(tier):
                     self.store_failure_count += 1
                     continue
+            if not self._records.get(block_hash):
+                self._unique_hashes.add(block_hash)
             self._records[block_hash][tier] = TierBlockRecord(
                 block_hash=block_hash,
                 tier=tier,
@@ -398,8 +404,10 @@ class TieredCacheManager:
             self._maybe_cleanup_hash(block_hash)
             if tier == KVCacheTier.CPU:
                 self._num_cpu_used_blocks -= 1
+                self.cpu_evict_count += 1
             else:
                 self._num_ssd_used_blocks -= 1
+                self.ssd_evict_count += 1
             self.evict_count += 1
             return True
         return False
@@ -407,6 +415,14 @@ class TieredCacheManager:
     def _maybe_cleanup_hash(self, block_hash: Hashable) -> None:
         if not self._records[block_hash]:
             del self._records[block_hash]
+
+    @property
+    def unique_blocks(self) -> int:
+        return len(self._unique_hashes)
+
+    @property
+    def unique_bytes(self) -> int:
+        return self.unique_blocks * self._bytes_per_block
 
     # ------------------------------------------------------------------
     # Stats
@@ -423,8 +439,12 @@ class TieredCacheManager:
             "store_count": self.store_count,
             "store_failure_count": self.store_failure_count,
             "evict_count": self.evict_count,
+            "cpu_evict_count": self.cpu_evict_count,
+            "ssd_evict_count": self.ssd_evict_count,
             "cpu_lookup_count": self.cpu_lookup_count,
             "cpu_hit_count": self.cpu_hit_count,
             "ssd_lookup_count": self.ssd_lookup_count,
             "ssd_hit_count": self.ssd_hit_count,
+            "unique_blocks": self.unique_blocks,
+            "unique_bytes": self.unique_bytes,
         }

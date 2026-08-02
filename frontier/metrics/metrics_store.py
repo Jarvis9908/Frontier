@@ -371,6 +371,7 @@ class MetricsStore:
             "ssd_store_count": 0,
             "ssd_load_count": 0,
         }
+        self._multi_level_cache_final_stats: Optional[dict] = None
 
         # Initialize preemption statistics collector for system-level metrics
         # NOTE: Separation of Concerns - Request-Level vs. System-Level Metrics
@@ -2275,7 +2276,7 @@ class MetricsStore:
             multi_level_cache_metrics["store_count"] > 0
             or multi_level_cache_metrics["load_count"] > 0
         ):
-            system_metrics["multi_level_kv_cache_statistics"] = {
+            stats_block = {
                 "store_count": multi_level_cache_metrics["store_count"],
                 "store_bytes": multi_level_cache_metrics["store_bytes"],
                 "store_time_ms": multi_level_cache_metrics["store_time_ms"],
@@ -2288,6 +2289,35 @@ class MetricsStore:
                 "ssd_store_count": multi_level_cache_metrics["ssd_store_count"],
                 "ssd_load_count": multi_level_cache_metrics["ssd_load_count"],
             }
+            final_stats = self._multi_level_cache_final_stats or {}
+            per_tier = {}
+            for tier in ("cpu", "ssd"):
+                tier_stats = final_stats.get(tier)
+                if tier_stats:
+                    per_tier[tier] = {
+                        "lookup_count": int(tier_stats.get("lookup_count", 0)),
+                        "hit_count": int(tier_stats.get("hit_count", 0)),
+                        "evict_count": int(tier_stats.get("evict_count", 0)),
+                        "used_blocks": int(tier_stats.get("used_blocks", 0)),
+                        "capacity_blocks": int(
+                            tier_stats.get("capacity_blocks", 0)
+                        ),
+                    }
+            if per_tier:
+                stats_block["per_tier"] = per_tier
+            if final_stats.get("unique_bytes"):
+                stats_block["unique_bytes"] = int(final_stats["unique_bytes"])
+                if multi_level_cache_metrics["store_bytes"] > 0:
+                    stats_block["write_amplification"] = round(
+                        multi_level_cache_metrics["store_bytes"]
+                        / int(final_stats["unique_bytes"]),
+                        3,
+                    )
+            if final_stats.get("bandwidth_contention_peak"):
+                stats_block["bandwidth_contention_peak"] = final_stats[
+                    "bandwidth_contention_peak"
+                ]
+            system_metrics["multi_level_kv_cache_statistics"] = stats_block
 
         # 8. M2N Transfer statistics (for PD+AF disaggregated mode)
         if hasattr(self, "_m2n_transfer_metrics") and self._m2n_transfer_metrics[
@@ -4755,6 +4785,10 @@ class MetricsStore:
                     },
                 )
             )
+
+    def set_multi_level_cache_stats(self, stats: Optional[dict]) -> None:
+        """Inject final per-tier cache statistics collected after the run."""
+        self._multi_level_cache_final_stats = dict(stats or {})
 
     def on_kv_cache_transfer_end(
         self,

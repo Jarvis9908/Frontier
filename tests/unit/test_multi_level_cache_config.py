@@ -71,6 +71,16 @@ def test_analytical_config_validates_parameters() -> None:
         AnalyticalMultiLevelCacheConfig(cpu_capacity_gb=8.0, gpu_to_cpu_bandwidth_gbps=0.0)
     with pytest.raises(ValueError, match="compression_ratio"):
         AnalyticalMultiLevelCacheConfig(cpu_capacity_gb=8.0, compression_ratio=0.5)
+    with pytest.raises(ValueError, match="bandwidth_efficiency"):
+        AnalyticalMultiLevelCacheConfig(cpu_capacity_gb=8.0, bandwidth_efficiency=0.0)
+    with pytest.raises(ValueError, match="bandwidth_efficiency"):
+        AnalyticalMultiLevelCacheConfig(cpu_capacity_gb=8.0, bandwidth_efficiency=1.5)
+
+
+def test_bandwidth_contention_defaults_on() -> None:
+    config = AnalyticalMultiLevelCacheConfig(cpu_capacity_gb=8.0)
+    assert config.enable_bandwidth_contention is True
+    assert config.bandwidth_efficiency == 0.8
 
 
 def test_disabled_config_skips_all_guards() -> None:

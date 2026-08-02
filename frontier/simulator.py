@@ -1240,6 +1240,17 @@ class Simulator:
             f"enable_chrome_trace={self._config.metrics_config.enable_chrome_trace}"
         )
 
+        # Inject final per-tier multi-level KV cache statistics (collected
+        # from replica schedulers) before system metrics are written.
+        try:
+            multi_level_stats = self._collect_multi_level_cache_stats()
+            if multi_level_stats:
+                self._metric_store.set_multi_level_cache_stats(multi_level_stats)
+        except Exception as exc:  # pragma: no cover - defensive metrics path
+            logger.warning(
+                "Failed to collect multi-level KV cache stats: %s", exc
+            )
+
         # Only call plot() if metrics writing is enabled
         # Note: MetricsStore.plot() is decorated with @if_write_metrics which checks write_metrics
         # The store_plots flag is checked internally by individual plotting methods
@@ -1324,6 +1335,56 @@ class Simulator:
             and self._config.metrics_config.enable_structured_trace_check
         ):
             self._run_structured_trace_check(structured_trace_path)
+
+    def _collect_multi_level_cache_stats(self) -> dict:
+        """Aggregate per-replica lower-tier cache stats for system metrics."""
+        aggregated: dict = {}
+        cluster_schedulers = getattr(
+            self._global_scheduler, "_cluster_schedulers", {}
+        )
+        for cluster_scheduler in cluster_schedulers.values():
+            replica_schedulers = getattr(
+                cluster_scheduler, "_dp_replica_schedulers", {}
+            )
+            for replica_scheduler in replica_schedulers.values():
+                collector = getattr(
+                    replica_scheduler, "make_multi_level_cache_stats", None
+                )
+                if collector is None:
+                    continue
+                stats = collector()
+                if not stats:
+                    continue
+                aggregated["replica_count"] = (
+                    aggregated.get("replica_count", 0) + 1
+                )
+                for tier in ("cpu", "ssd"):
+                    bucket = aggregated.setdefault(tier, {})
+                    for key in (
+                        "lookup_count",
+                        "hit_count",
+                        "evict_count",
+                        "used_blocks",
+                        "capacity_blocks",
+                        "write_pending",
+                    ):
+                        field = f"{tier}_{key}"
+                        bucket[key] = bucket.get(key, 0) + int(
+                            stats.get(field, 0)
+                        )
+                for key in ("unique_blocks", "unique_bytes"):
+                    aggregated[key] = aggregated.get(key, 0) + int(
+                        stats.get(key, 0)
+                    )
+                peaks = stats.get("bandwidth_contention_peak") or {}
+                aggregated_peaks = aggregated.setdefault(
+                    "bandwidth_contention_peak", {}
+                )
+                for link, peak in peaks.items():
+                    aggregated_peaks[link] = max(
+                        int(aggregated_peaks.get(link, 0)), int(peak)
+                    )
+        return aggregated
 
     def _add_event(self, event: BaseEvent) -> None:
         heapq.heappush(self._event_queue, (event._priority_number, event))
