@@ -1,4 +1,6 @@
 from dataclasses import dataclass, field
+import math
+from typing import Optional
 
 from frontier.config.base_poly_config import BasePolyConfig
 from frontier.types import MultiLevelCacheType
@@ -178,6 +180,171 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
             "help": "Compression ratio for lower-tier transfers (1.0 = no compression)."
         },
     )
+    # ------------------------------------------------------------------
+    # SSD GC long-tail latency simulation (default off; see
+    # docs/roadmap/ssd-gc-long-tail-latency-design.md).
+    # ------------------------------------------------------------------
+    enable_ssd_gc: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Enable SSD garbage-collection long-tail latency simulation. "
+                "Requires ssd_capacity_gb > 0 and enable_async_load=True. "
+                "False keeps current behavior byte-identical."
+            )
+        },
+    )
+    gc_trigger_mode: str = field(
+        default="write_volume",
+        metadata={
+            "help": (
+                "GC trigger mode: 'write_volume' (physical write threshold), "
+                "'periodic' (fixed simulation-time interval), or 'off'."
+            ),
+            "choices": ["write_volume", "periodic", "off"],
+        },
+    )
+    overprovisioning_ratio: float = field(
+        default=0.2,
+        metadata={
+            "help": (
+                "SSD over-provisioning space ratio (0, 1). Used to derive the "
+                "write-volume GC trigger threshold: threshold = "
+                "overprovisioning_bytes * write_amplification."
+            )
+        },
+    )
+    write_amplification: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "SSD write amplification factor. <= 0 derives it from "
+                "over-provisioning via WA = 1/(1-u), u = 1 - "
+                "overprovisioning_ratio."
+            )
+        },
+    )
+    gc_trigger_write_gb: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Absolute host-write interval between GC passes in GiB. "
+                "When > 0 it overrides the over-provisioning derivation; "
+                "use it for large SSDs in short simulations."
+            )
+        },
+    )
+    gc_interval_sec: float = field(
+        default=0.0,
+        metadata={
+            "help": "GC trigger interval in seconds for gc_trigger_mode='periodic'."
+        },
+    )
+    gc_phase_offset: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Initial periodic-GC phase in [0, 1) of the interval; staggers "
+                "multiple cache domains so they do not all GC at the same time."
+            )
+        },
+    )
+    gc_service_policy: str = field(
+        default="degraded_bandwidth",
+        metadata={
+            "help": (
+                "How SSD I/O is served during a GC pass: 'degraded_bandwidth' "
+                "serves I/O at reduced bandwidth; 'full_block' queues all I/O "
+                "until the GC pass ends."
+            ),
+            "choices": ["degraded_bandwidth", "full_block"],
+        },
+    )
+    gc_degraded_bandwidth_ratio: float = field(
+        default=0.5,
+        metadata={
+            "help": (
+                "Effective-to-nominal bandwidth ratio r in (0, 1] during GC "
+                "under 'degraded_bandwidth'; transfer time scales by 1/r."
+            )
+        },
+    )
+    gc_priority_policy: str = field(
+        default="reads_first",
+        metadata={
+            "help": (
+                "Queue ordering during full_block GC: 'reads_first' releases "
+                "loads before stores; 'fifo' releases in arrival order."
+            ),
+            "choices": ["reads_first", "fifo"],
+        },
+    )
+    gc_stall_mode: str = field(
+        default="structured_jitter",
+        metadata={
+            "help": (
+                "GC stall sampling: 'structured_jitter' derives a base stall "
+                "from valid bytes / copy bandwidth plus a lognormal jitter "
+                "centered at 1; 'lognormal' samples the lognormal directly."
+            ),
+            "choices": ["structured_jitter", "lognormal"],
+        },
+    )
+    gc_copy_bandwidth_gbps: float = field(
+        default=2.0,
+        metadata={
+            "help": "GC copy bandwidth in Gbps for 'structured_jitter' stall mode."
+        },
+    )
+    gc_fixed_overhead_ms: float = field(
+        default=0.0,
+        metadata={"help": "Fixed per-pass overhead in ms for structured stall mode."},
+    )
+    gc_valid_ratio: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Fraction of SSD capacity copied per GC pass. <= 0 derives it "
+                "as 1 - overprovisioning_ratio."
+            )
+        },
+    )
+    gc_lognormal_mu: float = field(
+        default=math.log(5.0),
+        metadata={
+            "help": (
+                "Lognormal GC stall mu in log-space ms; median single stall = "
+                "exp(mu) ms. Inert while enable_ssd_gc=False."
+            )
+        },
+    )
+    gc_lognormal_sigma: float = field(
+        default=1.0,
+        metadata={
+            "help": (
+                "Lognormal GC stall sigma in log-space ms; tail-thickness knob. "
+                "Inert while enable_ssd_gc=False."
+            )
+        },
+    )
+    gc_random_seed: Optional[int] = field(
+        default=None,
+        metadata={
+            "help": (
+                "RNG seed for GC stall sampling. None uses a fixed default "
+                "(42 + domain_id) so runs are reproducible by default."
+            )
+        },
+    )
+    gc_max_consecutive_passes: int = field(
+        default=0,
+        metadata={
+            "help": (
+                "Upper bound on consecutive (chained) GC passes. 0 = unlimited "
+                "(defensive knob against runaway chained fire)."
+            )
+        },
+    )
 
     def __post_init__(self) -> None:
         _require_non_negative(self.cpu_capacity_gb, "cpu_capacity_gb")
@@ -232,6 +399,73 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
                 "bandwidth_efficiency must be in (0, 1], "
                 f"got {self.bandwidth_efficiency}"
             )
+        if self.enable_ssd_gc:
+            if self.ssd_capacity_gb <= 0:
+                raise ValueError(
+                    "enable_ssd_gc=True requires ssd_capacity_gb > 0"
+                )
+            if not self.enable_async_load:
+                raise ValueError(
+                    "enable_ssd_gc=True requires enable_async_load=True "
+                    "(GC is modeled on the event-driven async path)"
+                )
+        if self.gc_trigger_mode not in ("write_volume", "periodic", "off"):
+            raise ValueError(
+                "gc_trigger_mode must be one of ('write_volume', 'periodic', "
+                f"'off'), got {self.gc_trigger_mode!r}"
+            )
+        if self.gc_trigger_mode == "periodic" and self.gc_interval_sec <= 0:
+            raise ValueError(
+                "gc_trigger_mode='periodic' requires gc_interval_sec > 0"
+            )
+        _require_non_negative(self.gc_trigger_write_gb, "gc_trigger_write_gb")
+        _require_non_negative(self.overprovisioning_ratio, "overprovisioning_ratio")
+        _require_non_negative(self.write_amplification, "write_amplification")
+        if self.gc_service_policy not in ("degraded_bandwidth", "full_block"):
+            raise ValueError(
+                "gc_service_policy must be one of ('degraded_bandwidth', "
+                f"'full_block'), got {self.gc_service_policy!r}"
+            )
+        if self.gc_degraded_bandwidth_ratio <= 0 or (
+            self.gc_degraded_bandwidth_ratio > 1.0
+        ):
+            raise ValueError(
+                "gc_degraded_bandwidth_ratio must be in (0, 1], "
+                f"got {self.gc_degraded_bandwidth_ratio}"
+            )
+        if self.gc_priority_policy not in ("reads_first", "fifo"):
+            raise ValueError(
+                "gc_priority_policy must be one of ('reads_first', 'fifo'), "
+                f"got {self.gc_priority_policy!r}"
+            )
+        if self.gc_stall_mode not in ("structured_jitter", "lognormal"):
+            raise ValueError(
+                "gc_stall_mode must be one of ('structured_jitter', "
+                f"'lognormal'), got {self.gc_stall_mode!r}"
+            )
+        if self.gc_stall_mode == "structured_jitter" and (
+            self.gc_copy_bandwidth_gbps <= 0
+        ):
+            raise ValueError(
+                "gc_stall_mode='structured_jitter' requires "
+                "gc_copy_bandwidth_gbps > 0"
+            )
+        _require_non_negative(self.gc_copy_bandwidth_gbps, "gc_copy_bandwidth_gbps")
+        _require_non_negative(self.gc_fixed_overhead_ms, "gc_fixed_overhead_ms")
+        _require_non_negative(self.gc_valid_ratio, "gc_valid_ratio")
+        if self.gc_lognormal_sigma <= 0:
+            raise ValueError(
+                "gc_lognormal_sigma must be > 0, "
+                f"got {self.gc_lognormal_sigma}"
+            )
+        if not 0.0 <= self.gc_phase_offset < 1.0:
+            raise ValueError(
+                "gc_phase_offset must be in [0, 1), "
+                f"got {self.gc_phase_offset}"
+            )
+        _require_non_negative(
+            self.gc_max_consecutive_passes, "gc_max_consecutive_passes"
+        )
 
     @classmethod
     def get_type(cls) -> MultiLevelCacheType:
