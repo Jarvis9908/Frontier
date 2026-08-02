@@ -27,6 +27,7 @@ This directory contains one-click architecture entrypoints for Frontier's releas
 | `co-location/offline/thinking_mode_basic.sh` | Offline Thinking Mode v1 co-location | Analytical backend; one hidden round plus one final round; CSV/JSON metrics |
 | `co-location/offline/moe_spec_dec.sh` | Offline MoE Speculative Decoding / MTP | Speculative Decoding / MTP enabled; uses `decode_cuda_graph_mode=none` to avoid the current conflict |
 | `co-location/offline/moe_prefix_caching.sh` | Offline MoE Prefix Caching | Prefix Caching enabled with `examples/fixtures/prefix_cache_shared_session_trace.csv` |
+| `co-location/offline/dense_layerwise_prefix_caching.sh` | Offline dense Layerwise KV Load | Prefix Caching + multi-level cache with `enable_layerwise_load`; uses `examples/fixtures/prefix_cache_eviction_trace.csv` to force a CPU-tier hit; emits a structured trace for Perfetto verification |
 | `co-location/online/dense_model_basic_online.sh` | Online dense co-location baseline | Mirrors dense offline settings with analytical backend and `--simulation_mode online` |
 | `co-location/online/moe_model_basic_online.sh` | Online MoE co-location baseline | Mirrors MoE offline settings with analytical backend and `--simulation_mode online` |
 | `co-location/online/thinking_mode_basic_online.sh` | Online Thinking Mode v1 co-location | Mirrors Thinking Mode offline settings with `--simulation_mode online` |
@@ -106,6 +107,13 @@ bash examples/architecture/co-location/offline/thinking_mode_basic.sh
 bash examples/architecture/co-location/offline/moe_spec_dec.sh
 bash examples/architecture/co-location/offline/moe_prefix_caching.sh
 
+# Layerwise KV load (advanced): overlap lower-tier loads with prefill compute.
+bash examples/architecture/co-location/offline/dense_layerwise_prefix_caching.sh
+
+# Verify with the structured trace tooling:
+# python -m frontier.trace check  outputs/examples/co-location/offline/dense_layerwise_prefix_caching
+# python -m frontier.trace export outputs/examples/co-location/offline/dense_layerwise_prefix_caching --format perfetto
+
 # Online cases.
 bash examples/architecture/co-location/online/dense_model_basic_online.sh
 bash examples/architecture/co-location/online/moe_model_basic_online.sh
@@ -114,7 +122,7 @@ bash examples/architecture/co-location/online/moe_spec_dec_online.sh
 bash examples/architecture/co-location/online/moe_prefix_caching_online.sh
 ```
 
-Use the dense baseline scripts first, then use the Thinking Mode, Speculative Decoding / MTP, and Prefix Caching recipes as advanced cases.
+Use the dense baseline scripts first, then use the Thinking Mode, Speculative Decoding / MTP, Prefix Caching, and Layerwise KV Load recipes as advanced cases.
 
 ## Cross-validation Criteria
 

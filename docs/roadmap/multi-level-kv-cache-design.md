@@ -528,7 +528,8 @@ Release guards（`SimulationConfig.__post_init__` 或 cluster 校验）：
 ### 阶段 3：增强（可选，6 周以上，按需启动）
 
 - 带宽争用 / 并发模型；
-- load 与 prefill overlap；
+- load 与 prefill overlap（**已实现**：见 `layerwise-kv-load-design.md`，
+  支持 CPU/SSD 逐层加载、跨链路流水线与 `load_compute_interference_factor`）；
 - `pd-disaggregation` 支持（decode 侧读取 + 与 PDD transfer 叠加语义）；
 - 多 replica 共享低层缓存语义、ARC、压缩精细化。
 
@@ -542,7 +543,9 @@ Release guards（`SimulationConfig.__post_init__` 或 cluster 校验）：
    后续可用开关对比。
 3. **时间模型校准**：没有 profiling 数据时，load/store 延迟只有趋势意义；建议参数先按
    PCIe/NVMe 典型值，后续用真实测量校准。
-4. **并发传输争用**：多路 store/load 同时发生时带宽会被瓜分，第一版不建模；阶段 3 补充。
+4. **并发传输争用**：多路 store/load 同时发生时带宽会被瓜分，第一版不建模；
+   阶段 3 已通过 `TransferBandwidthLedger` 实现（layerwise 逐层事件与 store
+   同链路并发均分带宽）。
 5. **per-replica 私有 vs 共享**：第一版 per-replica 私有（与 GPU block 一致，且现有
    prefix caching 要求 sticky cluster scheduler），共享语义后置。
 6. **与 PDD 的交互**：PDD 下 prefill→decode 已有 transfer，多级缓存叠加会改变 TTFT 分解，
@@ -577,7 +580,7 @@ python -m pytest tests/unit/test_prefix_cache_cluster_validation.py \
 | 阶段 0（骨架） | 默认关闭，全量现有测试通过；guard 测试覆盖：开启但 prefix caching 关闭 / 非 vllm_v1 / PDD / 空容量 → 全部报错；`none` 配置下 trace 与改动前 diff 为零 |
 | 阶段 1（CPU-only 同步） | 单元：写穿不变量（store 后 CPU 有副本）、LRU、容量记账、store 去重；集成（prefix fixture）：开关对比 hit 率不变，`TTFT(on) - TTFT(off) ≈ 预期 load 时间`，CPU 容量调小后命中率下降；trace 中出现 `kv_cache_store` span |
 | 阶段 2（异步 + SSD） | 状态机单元测试（四态、pin、驱逐保护、同 hash 并发拒绝）；集成：等待加载不占 token budget、LoadEnd 重新调度、reserved_blocks 防死锁、SSD 两段 load 顺序、CPU 驱逐后 SSD 仍命中；metrics per-tier 计数与 TTFT 分解正确；Perfetto 中可见 store/load span 与四个事件标记；全量回归通过 |
-| 阶段 3（增强，可选） | 带宽争用 / overlap / PDD 各自设计对比实验与指标门槛，另行制定 |
+| 阶段 3（增强，可选） | 带宽争用与 load/prefill overlap 已实现（`layerwise-kv-load-design.md`）；PDD 各自设计对比实验与指标门槛另行制定 |
 
 ### 15.3 一次性完成（不推荐）的验收标准
 

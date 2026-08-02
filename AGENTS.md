@@ -59,7 +59,8 @@ Frontier models an LLM serving system as a set of clusters and replicas processi
   - Prefix caching for supported replica schedulers (`vllm_v1`, `sglang`)
   - Multi-level KV cache (CPU/SSD tiers) with write-through copies, ordered
     lookup, async promotion, bandwidth contention, and node-local cache
-    domains for multi-machine deployments
+    domains for multi-machine deployments; optional layerwise load that
+    overlaps per-layer KV transfer with prefill compute
   - Pluggable **communication-cost backend**:
   - ASTRA-Sim-inspired analytical backend (default for public examples and direct CLI defaults)
   - Collective-sim topology-aware backend (optional; requires explicit `--cc_backend_config_type collective_sim`)
@@ -108,6 +109,12 @@ copies of prefix-cache blocks:
 - **Bandwidth**: concurrent transfers on the same link (PCIe, SSD read, SSD
   write) share bandwidth (`enable_bandwidth_contention`, default on);
   `bandwidth_efficiency` converts theoretical peaks to effective bandwidth.
+- **Layerwise load** (`enable_layerwise_load`, default off): lower-tier KV is
+  transferred one transformer layer at a time and overlapped with prefill
+  compute (LMCache-style), so TTFT approaches
+  `max(total_load, total_compute) + pipeline_fill` instead of their sum.
+  Both the SSD->CPU and CPU->GPU segments are layerwise and pipeline across
+  links; prefill compute waits per layer (`load_i.end <= compute_i.start`).
 - **Multi-machine deployments**: one cache domain = one machine's local
   CPU/SSD pool. DP multi-node deployments use one domain per replica;
   single-engine cross-node deployments use `cache_domains_per_replica > 1`
@@ -122,9 +129,13 @@ Release constraints:
   `num_replicas * cache_domains_per_replica * per-domain value`.
 
 Configuration: `--multi_level_cache_config_type analytical` plus
-`--analytical_multi_level_cache_config_*` flags (see `docs/cli/README.md`).
+`--analytical_multi_level_cache_config_*` flags (see `docs/cli/README.md`),
+including `--analytical_multi_level_cache_config_enable_layerwise_load`,
+`--analytical_multi_level_cache_config_load_pipeline_depth`, and
+`--analytical_multi_level_cache_config_load_compute_interference_factor`.
 Design and phase documents: `docs/roadmap/multi-level-kv-cache-design.md`
-and `docs/roadmap/multi-level-kv-cache-phase*.md`.
+and `docs/roadmap/multi-level-kv-cache-phase*.md`; layerwise design and
+verification: `docs/roadmap/layerwise-kv-load-design.md`.
 
 ## Repository Layout
 
