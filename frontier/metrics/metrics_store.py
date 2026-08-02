@@ -368,6 +368,8 @@ class MetricsStore:
             "load_count": 0,
             "load_bytes": 0,
             "load_time_ms": 0.0,
+            "ssd_store_count": 0,
+            "ssd_load_count": 0,
         }
 
         # Initialize preemption statistics collector for system-level metrics
@@ -2283,6 +2285,8 @@ class MetricsStore:
                 "load_count": multi_level_cache_metrics["load_count"],
                 "load_bytes": multi_level_cache_metrics["load_bytes"],
                 "load_time_ms": multi_level_cache_metrics["load_time_ms"],
+                "ssd_store_count": multi_level_cache_metrics["ssd_store_count"],
+                "ssd_load_count": multi_level_cache_metrics["ssd_load_count"],
             }
 
         # 8. M2N Transfer statistics (for PD+AF disaggregated mode)
@@ -2658,6 +2662,11 @@ class MetricsStore:
         # Phase 1 sync approximation: lower-tier load time is accounted at the
         # metrics level without shifting the DES timeline. Phase 2 replaces
         # this with a real scheduling wait.
+        if getattr(
+            request, "multi_level_cache_load_accounted_in_timeline", False
+        ):
+            # Async mode: the wait is already part of request.ttft.
+            return request.ttft
         return request.ttft + getattr(request, "multi_level_cache_load_time", 0.0)
 
     def _get_sj2q_pen_export_value(
@@ -2711,6 +2720,12 @@ class MetricsStore:
         load_time = float(getattr(request, "multi_level_cache_load_time", 0.0))
         load_start_time = getattr(request, "multi_level_cache_load_start_time", None)
         if load_time <= 0:
+            return
+        if getattr(
+            request, "multi_level_cache_load_accounted_in_timeline", False
+        ):
+            # Async mode: counters and spans are already recorded by the
+            # load events; only the TTFT distribution is emitted elsewhere.
             return
         self._multi_level_cache_metrics["load_count"] += 1
         self._multi_level_cache_metrics["load_bytes"] += int(
@@ -4645,6 +4660,7 @@ class MetricsStore:
         duration_ms: float,
         request_ids: list,
         failure_count: int = 0,
+        tier: str = "cpu",
     ) -> None:
         """Record a write-through store into a lower tier (phase 1: CPU)."""
         if not self._config.write_metrics:
@@ -4653,6 +4669,8 @@ class MetricsStore:
         self._multi_level_cache_metrics["store_bytes"] += int(size_bytes)
         self._multi_level_cache_metrics["store_time_ms"] += float(duration_ms)
         self._multi_level_cache_metrics["store_failure_count"] += int(failure_count)
+        if tier == "ssd":
+            self._multi_level_cache_metrics["ssd_store_count"] += 1
 
         if self._trace_recorder is not None:
             self._trace_recorder.record_span(
@@ -4672,8 +4690,65 @@ class MetricsStore:
                     replica_id=replica_id,
                     request_ids=[str(req_id) for req_id in request_ids],
                     attrs={
-                        "tier": "cpu",
+                        "tier": tier,
                         "direction": "store",
+                        "blocks": len(hashes),
+                        "bytes": int(size_bytes),
+                        "transfer_time_ms": float(duration_ms),
+                    },
+                )
+            )
+
+    def on_multi_level_cache_load_start(
+        self,
+        time: float,
+        replica_id: int,
+        dp_id: int,
+        cluster_type: ClusterType,
+        tier: str,
+        segment: str,
+        hashes: list,
+        size_bytes: int,
+        duration_ms: float,
+        request_ids: list,
+        first_segment: bool = True,
+    ) -> None:
+        """Record a lower-tier load segment (async path).
+
+        Counters are recorded on the first segment of each load operation;
+        every segment gets a Perfetto span.
+        """
+        if not self._config.write_metrics:
+            return
+        is_first_segment = bool(first_segment)
+        self._multi_level_cache_metrics["load_time_ms"] += float(duration_ms)
+        if is_first_segment:
+            self._multi_level_cache_metrics["load_count"] += 1
+            self._multi_level_cache_metrics["load_bytes"] += int(size_bytes)
+            if tier == "ssd":
+                self._multi_level_cache_metrics["ssd_load_count"] += 1
+
+        if self._trace_recorder is not None:
+            self._trace_recorder.record_span(
+                SpanRecord(
+                    span_id=build_span_id(
+                        "TRANSFER",
+                        cluster=cluster_type.name,
+                        replica_id=replica_id,
+                        batch_id=None,
+                        seq=int(self._multi_level_cache_metrics["load_count"]),
+                    ),
+                    kind="TRANSFER",
+                    name="kv_cache_load",
+                    ts=float(time),
+                    dur_ms=float(duration_ms),
+                    cluster=cluster_type.name,
+                    replica_id=replica_id,
+                    request_ids=[str(req_id) for req_id in request_ids],
+                    attrs={
+                        "tier": tier,
+                        "segment": segment,
+                        "direction": "load",
                         "blocks": len(hashes),
                         "bytes": int(size_bytes),
                         "transfer_time_ms": float(duration_ms),

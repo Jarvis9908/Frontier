@@ -154,6 +154,7 @@ class Request(BaseEntity):
         self._multi_level_cache_load_start_time: Optional[float] = None
         self._multi_level_cache_load_blocks: int = 0
         self._multi_level_cache_load_bytes: int = 0
+        self._multi_level_cache_load_accounted_in_timeline: bool = False
         self._m2n_transfer_time_attn_to_ffn: float = 0.0  # Total A→F transfer time
         self._m2n_transfer_time_ffn_to_attn: float = 0.0  # Total F→A transfer time
 
@@ -839,6 +840,15 @@ class Request(BaseEntity):
     @property
     def multi_level_cache_load_bytes(self) -> int:
         return self._multi_level_cache_load_bytes
+
+    @property
+    def multi_level_cache_load_accounted_in_timeline(self) -> bool:
+        """True when load waits are already part of the DES timeline (async)."""
+        return self._multi_level_cache_load_accounted_in_timeline
+
+    @multi_level_cache_load_accounted_in_timeline.setter
+    def multi_level_cache_load_accounted_in_timeline(self, value: bool) -> None:
+        self._multi_level_cache_load_accounted_in_timeline = bool(value)
 
     @property
     def total_m2n_transfer_time(self) -> float:
@@ -1886,6 +1896,7 @@ class Request(BaseEntity):
         self._multi_level_cache_load_start_time = None
         self._multi_level_cache_load_blocks = 0
         self._multi_level_cache_load_bytes = 0
+        self._multi_level_cache_load_accounted_in_timeline = False
         self._num_prefill_tokens_cached = 0
 
         self._scheduled = False
@@ -1998,6 +2009,7 @@ class Request(BaseEntity):
         self._multi_level_cache_load_start_time = None
         self._multi_level_cache_load_blocks = 0
         self._multi_level_cache_load_bytes = 0
+        self._multi_level_cache_load_accounted_in_timeline = False
         self._m2n_transfer_time_attn_to_ffn = 0.0
         self._m2n_transfer_time_ffn_to_attn = 0.0
         self._first_decode_token_completed_at = 0.0

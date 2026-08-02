@@ -55,3 +55,23 @@ class AnalyticalTierTransferPredictor:
             self._config.gpu_to_cpu_bandwidth_gbps,
             self._config.gpu_to_cpu_latency_ms,
         )
+
+    def get_ssd_store_time_ms(self, num_blocks: int, bytes_per_block: int) -> float:
+        """GPU -> SSD store latency."""
+        size_bytes = self._effective_size_bytes(num_blocks, bytes_per_block)
+        return self.get_transfer_time_ms(
+            size_bytes,
+            self._config.gpu_to_ssd_bandwidth_gbps,
+            self._config.gpu_to_ssd_latency_ms,
+        )
+
+    def get_ssd_to_cpu_load_time_ms(
+        self, num_blocks: int, bytes_per_block: int
+    ) -> float:
+        """SSD -> CPU segment latency (two-stage load, segment 1)."""
+        size_bytes = self._effective_size_bytes(num_blocks, bytes_per_block)
+        return self.get_transfer_time_ms(
+            size_bytes,
+            self._config.cpu_to_ssd_bandwidth_gbps,
+            self._config.cpu_to_ssd_latency_ms,
+        )

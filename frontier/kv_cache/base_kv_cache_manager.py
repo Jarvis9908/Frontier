@@ -49,6 +49,8 @@ class KVCacheManager:
         self.req_to_blocks: defaultdict[int, list[KVCacheBlock]] = defaultdict(list)
         self.num_cached_blocks: dict[int, int] = {}
         self._newly_cached_block_hashes: defaultdict[int, list] = defaultdict(list)
+        self._pending_load_hashes: set = set()
+        self._pending_load_blocks: dict = {}
         self.prefix_cache_stats = PrefixCacheStats()
 
     @property
@@ -99,37 +101,70 @@ class KVCacheManager:
         block_hashes = self._get_request_block_hashes(request)
         gpu_blocks: list[KVCacheBlock] = []
         cpu_hashes: list = []
+        ssd_hashes: list = []
         pending_tokens = 0
 
         for block_hash in block_hashes:
             cached_block = self.block_pool.get_cached_block(block_hash)
             if cached_block is not None:
+                if block_hash in self._pending_load_hashes:
+                    pending_tokens += self.block_size
+                    break
                 gpu_blocks.append(cached_block)
                 continue
 
             if self.multi_level_cache is not None:
-                result = self.multi_level_cache.lookup(block_hash)
-                if result == TierLookupResult.HIT:
+                from frontier.kv_cache.tiered_cache_manager import KVCacheTier
+
+                cpu_result = self.multi_level_cache.lookup_tier(
+                    block_hash, KVCacheTier.CPU
+                )
+                if cpu_result == TierLookupResult.HIT:
                     cpu_hashes.append(block_hash)
                     continue
-                if result == TierLookupResult.HIT_PENDING:
+                if cpu_result == TierLookupResult.HIT_PENDING:
                     pending_tokens += self.block_size
+                    break
+                ssd_result = self.multi_level_cache.lookup_tier(
+                    block_hash, KVCacheTier.SSD
+                )
+                if ssd_result == TierLookupResult.HIT:
+                    ssd_hashes.append(block_hash)
                     continue
+                if ssd_result == TierLookupResult.HIT_PENDING:
+                    pending_tokens += self.block_size
+                    break
             break
 
         self.prefix_cache_stats.requests += 1
         self.prefix_cache_stats.queries += len(block_hashes)
         self.prefix_cache_stats.hits += (
-            len(gpu_blocks) + len(cpu_hashes)
+            len(gpu_blocks) + len(cpu_hashes) + len(ssd_hashes)
         )
         return PrefixLookupResult(
             gpu_blocks=gpu_blocks,
             gpu_tokens=len(gpu_blocks) * self.block_size,
             cpu_tokens=len(cpu_hashes) * self.block_size,
-            ssd_tokens=0,
+            ssd_tokens=len(ssd_hashes) * self.block_size,
             pending_tokens=pending_tokens,
             cpu_hashes=cpu_hashes,
+            ssd_hashes=ssd_hashes,
         )
+
+    def on_load_complete(
+        self, hashes: list, success: bool = True
+    ) -> None:
+        """Finalize lower-tier loads (async path).
+
+        On success the GPU blocks keep their hashes (already assigned at
+        allocation) and the pending gate is removed. On failure the pending
+        GPU hashes are reset so the tokens are recomputed on re-admission.
+        """
+        for block_hash in hashes:
+            self._pending_load_hashes.discard(block_hash)
+            block = self._pending_load_blocks.pop(block_hash, None)
+            if not success and block is not None:
+                self.block_pool._maybe_evict_cached_block(block)
 
     def take_newly_cached_block_hashes(self, request: Request) -> list:
         """Drain hashes of blocks that became full/cacheable since the last
@@ -187,6 +222,7 @@ class KVCacheManager:
         num_tokens: int,
         new_computed_blocks: Optional[list[KVCacheBlock]] = None,
         num_external_computed_tokens: int = 0,
+        register_pending_load: bool = False,
     ) -> Optional[list[KVCacheBlock]]:
         computed_blocks = list(new_computed_blocks or [])
         if not self.can_allocate_slots(
@@ -246,6 +282,22 @@ class KVCacheManager:
         if newly_cached:
             self._newly_cached_block_hashes[request.id].extend(newly_cached)
         self.num_cached_blocks[request.id] = num_full_blocks
+
+        if register_pending_load and num_external_computed_tokens > 0:
+            block_hashes = self._get_request_block_hashes(request)
+            num_external_blocks = ceil(
+                num_external_computed_tokens / self.block_size
+            )
+            external_start = len(computed_blocks)
+            for offset in range(num_external_blocks):
+                block_index = external_start + offset
+                if block_index >= len(request_blocks):
+                    break
+                block_hash = block_hashes[block_index]
+                if block_hash is None:
+                    continue
+                self._pending_load_hashes.add(block_hash)
+                self._pending_load_blocks[block_hash] = request_blocks[block_index]
         return new_blocks
 
     def free(self, request: Request) -> None:

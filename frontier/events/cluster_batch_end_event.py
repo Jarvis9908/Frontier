@@ -271,6 +271,15 @@ class ClusterBatchEndEvent(BaseEvent):
                     thinking_round_start_times=self._thinking_round_start_times,
                 )
             )
+            if hasattr(replica_scheduler, "take_pending_multi_level_store_events"):
+                next_events.extend(
+                    replica_scheduler.take_pending_multi_level_store_events(
+                        self.time,
+                        self._replica_id,
+                        self._dp_id,
+                        self._cluster_type,
+                    )
+                )
             return next_events
 
         # Fallback - should never reach here

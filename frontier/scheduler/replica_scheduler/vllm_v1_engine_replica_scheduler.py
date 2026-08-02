@@ -32,7 +32,7 @@ from frontier.entities.batch import (
     SpecDecodeBatchMetadata,
 )
 from frontier.kv_cache.replica_kv_cache_manager import ReplicaKVCacheManager
-from frontier.kv_cache.tiered_cache_manager import TieredCacheManager
+from frontier.kv_cache.tiered_cache_manager import KVCacheTier, TieredCacheManager
 from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
     AnalyticalTierTransferPredictor,
 )
@@ -108,6 +108,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         # Requests waiting for prefill-side KV transfer completion.
         self._pending_kv_transfer_requests: set[int] = set()
         self._pending_multi_level_store_metrics: List[Dict[str, Any]] = []
+        self._pending_multi_level_store_events: List[Dict[str, Any]] = []
+        self._pending_multi_level_load_requests: set[int] = set()
+        self._pending_multi_level_load_plans: Dict[int, Dict[str, Any]] = {}
         self._scheduled_num_computed_tokens_by_request: Dict[int, int] = {}
         self._monolithic_pp_pending_terminal_release_iters: Dict[int, int] = {}
         self._monolithic_pp_waiting_sensitive_release_extensions: set[int] = set()
@@ -254,6 +257,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._kv_cache_manager: Optional[ReplicaKVCacheManager] = None
         self._multi_level_cache: Optional[TieredCacheManager] = None
         self._tier_transfer_predictor: Optional[AnalyticalTierTransferPredictor] = None
+        self._multi_level_cache_async_load: bool = False
         if (
             bool(getattr(self._config, "enable_prefix_caching", False))
             and self._cluster_type in (ClusterType.MONOLITHIC, ClusterType.PREFILL)
@@ -273,20 +277,30 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     int(self._config.block_size)
                 )
                 num_cpu_blocks = 0
+                num_ssd_blocks = 0
                 if bytes_per_block > 0:
                     num_cpu_blocks = int(
                         multi_level_cache_config.cpu_capacity_gb
                         * (1024**3)
                         // bytes_per_block
                     )
-                if num_cpu_blocks > 0:
+                    num_ssd_blocks = int(
+                        multi_level_cache_config.ssd_capacity_gb
+                        * (1024**3)
+                        // bytes_per_block
+                    )
+                if num_cpu_blocks > 0 or num_ssd_blocks > 0:
                     self._multi_level_cache = TieredCacheManager(
                         config=multi_level_cache_config,
                         num_cpu_blocks=num_cpu_blocks,
+                        num_ssd_blocks=num_ssd_blocks,
                         bytes_per_block=bytes_per_block,
                     )
                     self._tier_transfer_predictor = AnalyticalTierTransferPredictor(
                         multi_level_cache_config
+                    )
+                    self._multi_level_cache_async_load = bool(
+                        multi_level_cache_config.enable_async_load
                     )
             self._kv_cache_manager = ReplicaKVCacheManager(
                 block_size=int(self._config.block_size),
@@ -1215,9 +1229,11 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
 
     def _prepare_prefix_cache_admission(
         self, request: Request
-    ) -> Tuple[List[object], int, int, List[object], int]:
+    ) -> Tuple[
+        List[object], int, int, List[object], int, List[object], int, bool
+    ]:
         if not self._is_prefix_caching_enabled():
-            return [], 0, self._get_request_next_num_tokens(request), [], 0
+            return [], 0, self._get_request_next_num_tokens(request), [], 0, [], 0, False
         if request.block_hash_ids is None:
             raise ValueError(
                 "block_hash_ids are required when enable_prefix_caching=True"
@@ -1242,53 +1258,154 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 int(num_new_tokens),
                 [],
                 0,
+                [],
+                0,
+                False,
             )
 
         result = self._kv_cache_manager.lookup_prefix_blocks(request)
+        _log_frontier_vllm_v1_schedule_decision(
+            {
+                "event": "prefix_lookup",
+                "request_id": request.id,
+                "gpu_tokens": int(result.gpu_tokens),
+                "cpu_hashes": list(result.cpu_hashes),
+                "ssd_hashes": list(result.ssd_hashes),
+                "pending_tokens": int(result.pending_tokens),
+                "pending_load_hashes": sorted(
+                    getattr(
+                        self._kv_cache_manager, "_pending_load_hashes", set()
+                    )
+                ),
+            }
+        )
         computed_blocks = list(result.gpu_blocks)
         cpu_hashes = list(result.cpu_hashes)
-        num_computed_tokens = int(result.gpu_tokens) + int(result.cpu_tokens)
+        ssd_hashes = list(result.ssd_hashes)
+        num_computed_tokens = (
+            int(result.gpu_tokens)
+            + int(result.cpu_tokens)
+            + int(result.ssd_tokens)
+        )
         num_new_tokens = int(request.num_prefill_tokens) - int(num_computed_tokens)
-        if num_new_tokens == 0 and (computed_blocks or cpu_hashes):
+        if num_new_tokens < 0:
+            # Prematurely hashed trailing blocks (assigned at allocation time)
+            # can exceed the prefill length on re-admission. Drop the excess
+            # trailing blocks from the computed prefix.
+            excess_blocks = (-num_new_tokens) // int(self._config.block_size)
+            for _ in range(excess_blocks):
+                prefix_blocks = (
+                    len(computed_blocks) + len(cpu_hashes) + len(ssd_hashes)
+                )
+                tail_hash = self._get_request_block_hashes(request)[
+                    prefix_blocks - 1
+                ]
+                if not self._drop_trailing_prefix_block(
+                    computed_blocks, cpu_hashes, ssd_hashes, tail_hash
+                ):
+                    break
+                num_computed_tokens -= int(self._config.block_size)
+            num_new_tokens = int(request.num_prefill_tokens) - int(
+                num_computed_tokens
+            )
+        defer = result.pending_tokens > 0
+        if num_new_tokens == 0 and (computed_blocks or cpu_hashes or ssd_hashes):
             num_computed_tokens -= int(self._config.block_size)
             num_new_tokens = int(self._config.block_size)
-            if computed_blocks:
-                computed_blocks = list(computed_blocks[:-1])
-            else:
-                cpu_hashes = list(cpu_hashes[:-1])
-            self._kv_cache_manager.prefix_cache_stats.hits -= 1
+            prefill_blocks = ceil(
+                int(request.num_prefill_tokens) / int(self._config.block_size)
+            )
+            tail_hash = self._get_request_block_hashes(request)[prefill_blocks - 1]
+            self._drop_trailing_prefix_block(
+                computed_blocks, cpu_hashes, ssd_hashes, tail_hash
+            )
         return (
             computed_blocks,
             int(num_computed_tokens),
             int(num_new_tokens),
             cpu_hashes,
             len(cpu_hashes) * int(self._config.block_size),
+            ssd_hashes,
+            len(ssd_hashes) * int(self._config.block_size),
+            defer,
         )
+
+    def _drop_trailing_prefix_block(
+        self,
+        computed_blocks: List[object],
+        cpu_hashes: List[object],
+        ssd_hashes: List[object],
+        tail_hash: object,
+    ) -> bool:
+        """Drop the trailing block of a multi-tier prefix.
+
+        The trailing block is the last hit in the request's hash sequence,
+        which may live in any tier (GPU/CPU/SSD).
+        """
+        if tail_hash in ssd_hashes:
+            ssd_hashes.remove(tail_hash)
+        elif tail_hash in cpu_hashes:
+            cpu_hashes.remove(tail_hash)
+        elif any(
+            getattr(block, "block_hash", None) == tail_hash
+            for block in computed_blocks
+        ):
+            for index, block in enumerate(computed_blocks):
+                if getattr(block, "block_hash", None) == tail_hash:
+                    computed_blocks.pop(index)
+                    break
+        else:
+            return False
+        self._kv_cache_manager.prefix_cache_stats.hits -= 1
+        return True
+
+    def _get_request_block_hashes(self, request: Request) -> List[object]:
+        return list(request.block_hash_ids or [])
 
     def _record_multi_level_cache_load(
         self,
         request: Request,
         cpu_hashes: List[object],
+        ssd_hashes: List[object],
         start_time: float,
     ) -> None:
-        """Record a synchronous CPU -> GPU load for CPU-tier prefix hits."""
+        """Record synchronous lower-tier load time (enable_async_load=False)."""
         if (
             self._multi_level_cache is None
             or self._tier_transfer_predictor is None
-            or not cpu_hashes
         ):
             return
         bytes_per_block = self._multi_level_cache.bytes_per_block
-        num_blocks = len(cpu_hashes)
-        load_time_ms = self._tier_transfer_predictor.get_load_time_ms(
-            num_blocks, bytes_per_block
-        )
-        self._multi_level_cache.touch(cpu_hashes)
+        num_cpu_blocks = len(cpu_hashes)
+        num_ssd_blocks = len(ssd_hashes)
+        if num_cpu_blocks == 0 and num_ssd_blocks == 0:
+            return
+        load_time_ms = 0.0
+        total_blocks = 0
+        if num_cpu_blocks > 0:
+            load_time_ms += self._tier_transfer_predictor.get_load_time_ms(
+                num_cpu_blocks, bytes_per_block
+            )
+            total_blocks += num_cpu_blocks
+        if num_ssd_blocks > 0:
+            load_time_ms += self._tier_transfer_predictor.get_ssd_to_cpu_load_time_ms(
+                num_ssd_blocks, bytes_per_block
+            )
+            load_time_ms += self._tier_transfer_predictor.get_load_time_ms(
+                num_ssd_blocks, bytes_per_block
+            )
+            total_blocks += num_ssd_blocks
+        from frontier.kv_cache.tiered_cache_manager import KVCacheTier
+
+        if num_cpu_blocks > 0:
+            self._multi_level_cache.touch(cpu_hashes, KVCacheTier.CPU)
+        if num_ssd_blocks > 0:
+            self._multi_level_cache.touch(ssd_hashes, KVCacheTier.SSD)
         request.on_multi_level_cache_load(
             load_time_ms / 1e3,
             float(start_time),
-            num_blocks,
-            num_blocks * bytes_per_block,
+            total_blocks,
+            total_blocks * bytes_per_block,
         )
 
     def _build_decode_cuda_graph_metadata(
@@ -1863,8 +1980,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
     # ========== Batch Completion Handling ==========
 
     def on_cluster_stage_end(self, batch: Batch, time: float = None) -> None:
-        """Write-through store trigger: persist newly full blocks to the CPU
-        tier at batch end (phase 1 synchronous approximation)."""
+        """Write-through store trigger: persist newly full blocks to every
+        enabled lower tier at batch end (async events in phase 2)."""
         if (
             self._multi_level_cache is None
             or self._tier_transfer_predictor is None
@@ -1878,26 +1995,242 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             hashes = self._kv_cache_manager.take_newly_cached_block_hashes(request)
             if not hashes:
                 continue
-            storing = self._multi_level_cache.begin_store(hashes)
-            self._multi_level_cache.complete_store(storing)
-            if not storing:
-                continue
-            duration_ms = self._tier_transfer_predictor.get_store_time_ms(
-                len(storing), bytes_per_block
+            if self._multi_level_cache_async_load:
+                for tier, store_fn, duration_fn in (
+                    (
+                        KVCacheTier.CPU,
+                        self._multi_level_cache.begin_store,
+                        self._tier_transfer_predictor.get_store_time_ms,
+                    ),
+                    (
+                        KVCacheTier.SSD,
+                        self._multi_level_cache.begin_store,
+                        self._tier_transfer_predictor.get_ssd_store_time_ms,
+                    ),
+                ):
+                    if not self._multi_level_cache.is_tier_enabled(tier):
+                        continue
+                    storing = store_fn(hashes, tier)
+                    if not storing:
+                        continue
+                    duration_ms = duration_fn(len(storing), bytes_per_block)
+                    self._pending_multi_level_store_events.append(
+                        {
+                            "tier": tier,
+                            "hashes": list(storing),
+                            "size_bytes": len(storing) * bytes_per_block,
+                            "duration_ms": duration_ms,
+                            "request_ids": [request.id],
+                        }
+                    )
+            else:
+                storing = self._multi_level_cache.begin_store(hashes)
+                self._multi_level_cache.complete_store(storing)
+                if not storing:
+                    continue
+                duration_ms = self._tier_transfer_predictor.get_store_time_ms(
+                    len(storing), bytes_per_block
+                )
+                self._pending_multi_level_store_metrics.append(
+                    {
+                        "time": store_time,
+                        "replica_id": self._replica_id,
+                        "dp_id": self._dp_id,
+                        "cluster_type": self._cluster_type,
+                        "hashes": list(storing),
+                        "size_bytes": len(storing) * bytes_per_block,
+                        "duration_ms": duration_ms,
+                        "request_ids": [request.id],
+                        "failure_count": 0,
+                    }
+                )
+
+    def take_pending_multi_level_store_events(
+        self, time: float, replica_id: int, dp_id: int, cluster_type: ClusterType
+    ) -> List[Any]:
+        from frontier.events.kv_cache_store_start_event import (
+            KVCacheStoreStartEvent,
+        )
+
+        events = [
+            KVCacheStoreStartEvent(
+                time,
+                replica_id,
+                dp_id,
+                cluster_type,
+                descriptor["tier"],
+                descriptor["hashes"],
+                descriptor["size_bytes"],
+                descriptor["duration_ms"],
+                descriptor["request_ids"],
             )
-            self._pending_multi_level_store_metrics.append(
+            for descriptor in self._pending_multi_level_store_events
+        ]
+        self._pending_multi_level_store_events = []
+        return events
+
+    def on_multi_level_cache_store_complete(
+        self, hashes: List[object], tier
+    ) -> None:
+        if self._multi_level_cache is not None:
+            self._multi_level_cache.complete_store(hashes, tier)
+
+    def take_pending_multi_level_load_events(
+        self, time: float, replica_id: int, dp_id: int, cluster_type: ClusterType
+    ) -> List[Any]:
+        from frontier.events.kv_cache_load_start_event import KVCacheLoadStartEvent
+        from frontier.kv_cache.tiered_cache_manager import KVCacheTier
+
+        if self._multi_level_cache is None or self._tier_transfer_predictor is None:
+            return []
+        bytes_per_block = self._multi_level_cache.bytes_per_block
+        events: List[Any] = []
+        for request_id in list(self._pending_multi_level_load_requests):
+            plan = self._pending_multi_level_load_plans.pop(request_id, None)
+            if plan is None:
+                continue
+            cpu_hashes = plan["cpu_hashes"]
+            ssd_hashes = plan["ssd_hashes"]
+            if cpu_hashes:
+                duration_ms = self._tier_transfer_predictor.get_load_time_ms(
+                    len(cpu_hashes), bytes_per_block
+                )
+                events.append(
+                    KVCacheLoadStartEvent(
+                        time,
+                        replica_id,
+                        dp_id,
+                        cluster_type,
+                        KVCacheTier.CPU,
+                        "cpu_to_gpu",
+                        cpu_hashes,
+                        len(cpu_hashes) * bytes_per_block,
+                        duration_ms,
+                        [request_id],
+                    )
+                )
+            if ssd_hashes:
+                duration_ms = self._tier_transfer_predictor.get_ssd_to_cpu_load_time_ms(
+                    len(ssd_hashes), bytes_per_block
+                )
+                events.append(
+                    KVCacheLoadStartEvent(
+                        time,
+                        replica_id,
+                        dp_id,
+                        cluster_type,
+                        KVCacheTier.SSD,
+                        "ssd_to_cpu",
+                        ssd_hashes,
+                        len(ssd_hashes) * bytes_per_block,
+                        duration_ms,
+                        [request_id],
+                    )
+                )
+        return events
+
+    def on_multi_level_cache_load_segment_start(
+        self, hashes: List[object], tier, segment: str
+    ) -> None:
+        if self._multi_level_cache is None:
+            return
+        if segment == "ssd_to_cpu":
+            self._multi_level_cache.begin_ssd_load(hashes)
+        elif segment == "cpu_to_gpu":
+            self._multi_level_cache.begin_cpu_load(hashes)
+
+    def on_multi_level_cache_load_segment_end(
+        self,
+        hashes: List[object],
+        tier,
+        segment: str,
+        end_time: float,
+        start_time: float,
+        duration_ms: float,
+        request_ids: List[int],
+    ) -> List[Any]:
+        from frontier.events.kv_cache_load_start_event import KVCacheLoadStartEvent
+        from frontier.events.replica_schedule_event import ReplicaScheduleEvent
+        from frontier.kv_cache.tiered_cache_manager import KVCacheTier
+
+        if (
+            self._multi_level_cache is None
+            or self._tier_transfer_predictor is None
+            or self._kv_cache_manager is None
+        ):
+            return []
+        bytes_per_block = self._multi_level_cache.bytes_per_block
+
+        if segment == "ssd_to_cpu":
+            ok_hashes, failed_hashes = self._multi_level_cache.on_ssd_to_cpu_complete(
+                hashes
+            )
+            if failed_hashes:
+                self._kv_cache_manager.on_load_complete(
+                    failed_hashes, success=False
+                )
+            for request_id in request_ids:
+                request = self._find_request_by_id(request_id)
+                if request is not None:
+                    request.on_multi_level_cache_load(
+                        duration_ms / 1e3,
+                        float(start_time),
+                        len(hashes),
+                        len(hashes) * bytes_per_block,
+                    )
+            if not ok_hashes:
+                return []
+            segment2_ms = self._tier_transfer_predictor.get_load_time_ms(
+                len(ok_hashes), bytes_per_block
+            )
+            return [
+                KVCacheLoadStartEvent(
+                    end_time,
+                    self._replica_id,
+                    self._dp_id,
+                    self._cluster_type,
+                    KVCacheTier.CPU,
+                    "cpu_to_gpu",
+                    ok_hashes,
+                    len(ok_hashes) * bytes_per_block,
+                    segment2_ms,
+                    request_ids,
+                    False,
+                )
+            ]
+
+        if segment == "cpu_to_gpu":
+            self._multi_level_cache.on_cpu_load_complete(hashes)
+            self._kv_cache_manager.on_load_complete(hashes, success=True)
+            for request_id in request_ids:
+                request = self._find_request_by_id(request_id)
+                if request is not None:
+                    request.on_multi_level_cache_load(
+                        duration_ms / 1e3,
+                        float(start_time),
+                        len(hashes),
+                        len(hashes) * bytes_per_block,
+                    )
+                self._pending_multi_level_load_requests.discard(request_id)
+            _log_frontier_vllm_v1_schedule_decision(
                 {
-                    "time": store_time,
-                    "replica_id": self._replica_id,
-                    "dp_id": self._dp_id,
-                    "cluster_type": self._cluster_type,
-                    "hashes": list(storing),
-                    "size_bytes": len(storing) * bytes_per_block,
-                    "duration_ms": duration_ms,
-                    "request_ids": [request.id],
-                    "failure_count": 0,
+                    "event": "multi_level_load_segment_end",
+                    "segment": segment,
+                    "request_ids": list(request_ids),
+                    "pending_after": sorted(
+                        self._pending_multi_level_load_requests
+                    ),
                 }
             )
+            return [
+                ReplicaScheduleEvent(
+                    end_time,
+                    self._replica_id,
+                    self._cluster_type,
+                    self._dp_id,
+                )
+            ]
+        return []
 
     def take_multi_level_cache_store_metrics(self) -> List[Dict[str, Any]]:
         metrics = list(self._pending_multi_level_store_metrics)
@@ -2559,6 +2892,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         num_new_tokens: int = 1,
         new_computed_blocks=None,
         num_external_computed_tokens: int = 0,
+        register_pending_load: bool = False,
     ) -> None:
         """
         Allocate memory blocks for a request.
@@ -2580,6 +2914,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 num_new_tokens,
                 new_computed_blocks=new_computed_blocks,
                 num_external_computed_tokens=num_external_computed_tokens,
+                register_pending_load=register_pending_load,
             )
             if allocated_blocks is None:
                 raise ValueError(
@@ -3193,6 +3528,17 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 break
 
             request = waiting_queue[0]
+            if request.id in self._pending_multi_level_load_requests:
+                # Waiting for a lower-tier KV load: keep the request at the
+                # front of the queue and stop admitting until it is ready
+                # (vLLM prepend semantics avoid later requests overtaking it).
+                _log_frontier_vllm_v1_schedule_decision(
+                    {
+                        "event": "multi_level_load_pending_skip",
+                        "request_id": request.id,
+                    }
+                )
+                break
             if self._should_defer_monolithic_pp_waiting_admission(request):
                 logger.debug(
                     "[VLLMv1Engine][MONOLITHIC] Phase 2: delaying req=%s "
@@ -3213,6 +3559,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             prefix_cached_tokens = 0
             cpu_hashes: List[object] = []
             cpu_tokens = 0
+            ssd_hashes: List[object] = []
+            ssd_tokens = 0
+            defer_load = False
 
             # Calculate number of new tokens to process
             if self._is_prefix_caching_enabled() and not request.is_prefill_complete:
@@ -3222,6 +3571,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     num_new_tokens,
                     cpu_hashes,
                     cpu_tokens,
+                    ssd_hashes,
+                    ssd_tokens,
+                    defer_load,
                 ) = self._prepare_prefix_cache_admission(request)
                 max_allowed = self._max_model_len - prefix_cached_tokens
             else:
@@ -3286,12 +3638,49 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 waiting_queue.popleft()
                 continue
 
+            if defer_load:
+                # HIT_PENDING (a copy is being written/loaded): retry later.
+                break
+
+            external_tokens = cpu_tokens + ssd_tokens
+
+            # Async lower-tier load path: allocate GPU blocks, register the
+            # pending load, and keep the request in the waiting queue until
+            # the load events complete (WAITING_FOR_KV_LOAD semantics).
+            if (
+                self._multi_level_cache_async_load
+                and external_tokens > 0
+            ):
+                if not self._can_allocate_request(
+                    request,
+                    num_new_tokens,
+                    new_computed_blocks=computed_blocks,
+                    num_external_computed_tokens=external_tokens,
+                ):
+                    break
+                self._allocate_request(
+                    request,
+                    num_new_tokens,
+                    new_computed_blocks=computed_blocks,
+                    num_external_computed_tokens=external_tokens,
+                    register_pending_load=True,
+                )
+                self._pending_multi_level_load_plans[request.id] = {
+                    "cpu_hashes": list(cpu_hashes),
+                    "ssd_hashes": list(ssd_hashes),
+                    "cpu_tokens": int(cpu_tokens),
+                    "ssd_tokens": int(ssd_tokens),
+                }
+                self._pending_multi_level_load_requests.add(request.id)
+                request.multi_level_cache_load_accounted_in_timeline = True
+                break
+
             # Try to allocate (no preemption for waiting requests in Phase 2)
             if not self._can_allocate_request(
                 request,
                 num_new_tokens,
                 new_computed_blocks=computed_blocks,
-                num_external_computed_tokens=cpu_tokens,
+                num_external_computed_tokens=external_tokens,
             ):
                 # Flow validation: log memory pressure for waiting queue admission
                 available_blocks = int(self._config.num_blocks - self._num_allocated_blocks)
@@ -3326,13 +3715,16 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 request,
                 num_new_tokens,
                 new_computed_blocks=computed_blocks,
-                num_external_computed_tokens=cpu_tokens,
+                num_external_computed_tokens=external_tokens,
             )
             if prefix_cached_tokens > 0:
                 request.on_cache_hit(prefix_cached_tokens)
-            if cpu_hashes:
+            if cpu_hashes or ssd_hashes:
                 self._record_multi_level_cache_load(
-                    request, cpu_hashes, self._current_schedule_time
+                    request,
+                    cpu_hashes,
+                    ssd_hashes,
+                    self._current_schedule_time,
                 )
             self._advance_scheduler_num_computed_tokens(request, num_new_tokens)
 

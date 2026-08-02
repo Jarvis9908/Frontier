@@ -23,3 +23,4 @@ class PrefixLookupResult:
     ssd_tokens: int = 0
     pending_tokens: int = 0
     cpu_hashes: List[Hashable] = field(default_factory=list)
+    ssd_hashes: List[Hashable] = field(default_factory=list)

@@ -86,8 +86,23 @@ class ReplicaScheduleEvent(BaseEvent):
         # also consider current running batch in pipeline stage
         self._batches = replica_scheduler.on_schedule(self.time)
 
+        load_events = []
+        if hasattr(replica_scheduler, "take_pending_multi_level_load_events"):
+            load_events = replica_scheduler.take_pending_multi_level_load_events(
+                self.time,
+                self._replica_id,
+                self._dp_id,
+                self._cluster_type,
+            )
+
         # if there are no batches, we return an empty list
         if not self._batches:
+            if load_events:
+                logger.info(
+                    f"Replica scheduling completed: no batches, emitting "
+                    f"{len(load_events)} multi-level KV load event(s)"
+                )
+                return load_events
             logger.info(f"Replica scheduling completed: no batches formed for replica {self._replica_id}")
             if (
                 hasattr(
@@ -173,7 +188,7 @@ class ReplicaScheduleEvent(BaseEvent):
                 self._dp_id,
             )
             for batch in self._batches
-        ]
+        ] + load_events
 
     def to_dict(self):
         return {

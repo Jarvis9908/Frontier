@@ -7,7 +7,7 @@ import pytest
 
 from frontier.config.multi_level_cache_config import AnalyticalMultiLevelCacheConfig
 from frontier.kv_cache.base_kv_cache_manager import KVCacheManager
-from frontier.kv_cache.tiered_cache_manager import TieredCacheManager
+from frontier.kv_cache.tiered_cache_manager import KVCacheTier, TieredCacheManager
 
 
 def _make_request(request_id: int, block_hash_ids, num_prefill_tokens: int):
@@ -20,12 +20,15 @@ def _make_request(request_id: int, block_hash_ids, num_prefill_tokens: int):
 
 
 def _make_manager(
-    num_gpu_blocks: int = 16, num_cpu_blocks: int = 8
+    num_gpu_blocks: int = 16,
+    num_cpu_blocks: int = 8,
+    num_ssd_blocks: int = 0,
 ) -> KVCacheManager:
     tiered = TieredCacheManager(
         config=AnalyticalMultiLevelCacheConfig(cpu_capacity_gb=1.0),
         num_cpu_blocks=num_cpu_blocks,
         bytes_per_block=100,
+        num_ssd_blocks=num_ssd_blocks,
     )
     return KVCacheManager(
         block_size=16,
@@ -145,3 +148,46 @@ def test_can_allocate_slots_requires_external_blocks() -> None:
         new_computed_blocks=result.gpu_blocks,
         num_external_computed_tokens=result.cpu_tokens,
     )
+
+
+def test_ssd_hit_returns_ssd_hashes() -> None:
+    manager = _make_manager(num_cpu_blocks=0, num_ssd_blocks=8)
+    assert manager.multi_level_cache is not None
+    manager.multi_level_cache.complete_store(
+        manager.multi_level_cache.begin_store([11], KVCacheTier.SSD),
+        KVCacheTier.SSD,
+    )
+    request = _make_request(1, [11, 22], num_prefill_tokens=32)
+    result = manager.lookup_prefix_blocks(request)
+    assert result.cpu_hashes == []
+    assert result.ssd_hashes == [11]
+    assert result.ssd_tokens == 16
+
+
+def test_pending_load_gate_hides_gpu_block() -> None:
+    manager = _make_manager()
+    _seed_gpu_block(manager, 11)
+    _seed_cpu_block(manager, 22)
+    request = _make_request(1, [11, 22, 33], num_prefill_tokens=48)
+    result = manager.lookup_prefix_blocks(request)
+    assert manager.allocate_slots(
+        request,
+        num_tokens=16,
+        new_computed_blocks=result.gpu_blocks,
+        num_external_computed_tokens=result.cpu_tokens,
+        register_pending_load=True,
+    ) is not None
+
+    # A second request must not see the pending GPU block as a ready hit.
+    other = _make_request(2, [11, 22, 33], num_prefill_tokens=48)
+    pending_result = manager.lookup_prefix_blocks(other)
+    assert len(pending_result.gpu_blocks) == 1  # block 11 is ready
+    assert pending_result.pending_tokens == 16
+    assert pending_result.cpu_hashes == []
+
+    # After load completes the GPU block becomes visible.
+    manager.on_load_complete([22], success=True)
+    hit_result = manager.lookup_prefix_blocks(other)
+    assert len(hit_result.gpu_blocks) == 3
+    assert hit_result.gpu_tokens == 48
+    assert hit_result.pending_tokens == 0
