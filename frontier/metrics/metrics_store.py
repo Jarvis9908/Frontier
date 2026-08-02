@@ -371,6 +371,7 @@ class MetricsStore:
             "ssd_store_count": 0,
             "ssd_load_count": 0,
         }
+        self._multi_level_cache_span_seq = 0
         self._multi_level_cache_final_stats: Optional[dict] = None
 
         # Initialize preemption statistics collector for system-level metrics
@@ -2319,6 +2320,13 @@ class MetricsStore:
                 stats_block["bandwidth_contention_peak"] = final_stats[
                     "bandwidth_contention_peak"
                 ]
+            for layerwise_key in (
+                "layerwise_load_count",
+                "layerwise_layers_loaded",
+                "layerwise_max_overlap_ms",
+            ):
+                if final_stats.get(layerwise_key):
+                    stats_block[layerwise_key] = final_stats[layerwise_key]
             system_metrics["multi_level_kv_cache_statistics"] = stats_block
 
         # 8. M2N Transfer statistics (for PD+AF disaggregated mode)
@@ -2772,7 +2780,7 @@ class MetricsStore:
                         "TRANSFER",
                         cluster="MONOLITHIC",
                         batch_id=None,
-                        seq=int(self._multi_level_cache_metrics["load_count"]),
+                        seq=self._next_multi_level_cache_span_seq(),
                     ),
                     kind="TRANSFER",
                     name="kv_cache_load",
@@ -3337,13 +3345,33 @@ class MetricsStore:
                     RequestMetricsTimeDistributions.TTFT_KV_TRANSFER
                 ].put(request.id, request.kv_cache_transfer_time)
 
-                # Multi-level KV cache load time (phase 1 sync approximation)
+                # Multi-level KV cache load time. Layerwise mode reports the
+                # serial (pipeline-fill) portion as the TTFT component and
+                # exposes total/overlap breakdowns separately.
                 multi_level_load_time = getattr(
                     request, "multi_level_cache_load_time", 0.0
                 )
-                self._request_metrics_time_distributions[
-                    RequestMetricsTimeDistributions.TTFT_MULTI_LEVEL_LOAD
-                ].put(request.id, multi_level_load_time)
+                layerwise_total = getattr(
+                    request, "layerwise_load_total_time", 0.0
+                )
+                if layerwise_total > 0.0:
+                    layerwise_serial = getattr(
+                        request, "layerwise_load_serial_time", 0.0
+                    )
+                    self._request_metrics_time_distributions[
+                        RequestMetricsTimeDistributions.TTFT_MULTI_LEVEL_LOAD
+                    ].put(request.id, layerwise_serial)
+                    self._request_metrics_time_distributions[
+                        RequestMetricsTimeDistributions.TTFT_LAYERWISE_LOAD_TOTAL
+                    ].put(request.id, layerwise_total)
+                    self._request_metrics_time_distributions[
+                        RequestMetricsTimeDistributions.TTFT_LAYERWISE_LOAD_OVERLAP
+                    ].put(request.id, max(layerwise_total - layerwise_serial, 0.0))
+                    multi_level_load_time = layerwise_serial
+                else:
+                    self._request_metrics_time_distributions[
+                        RequestMetricsTimeDistributions.TTFT_MULTI_LEVEL_LOAD
+                    ].put(request.id, multi_level_load_time)
 
                 # Legacy TTFT residual kept for backward-compatible reporting.
                 # This is no longer the canonical first pure decode latency.
@@ -4681,6 +4709,12 @@ class MetricsStore:
 
         self._kv_cache_transfer_metrics["transfer_count"] += 1
 
+    def _next_multi_level_cache_span_seq(self) -> int:
+        """Monotonic sequence for transfer span ids (load/store share one
+        namespace so per-layer load spans never collide with store spans)."""
+        self._multi_level_cache_span_seq += 1
+        return self._multi_level_cache_span_seq
+
     def on_multi_level_cache_store(
         self,
         time: float,
@@ -4713,7 +4747,7 @@ class MetricsStore:
                         cluster=cluster_type.name,
                         replica_id=replica_id,
                         batch_id=None,
-                        seq=int(self._multi_level_cache_metrics["store_count"]),
+                        seq=self._next_multi_level_cache_span_seq(),
                     ),
                     kind="TRANSFER",
                     name="kv_cache_store",
@@ -4747,6 +4781,8 @@ class MetricsStore:
         request_ids: list,
         first_segment: bool = True,
         domain_id: int = 0,
+        layer_id: Optional[int] = None,
+        num_layers: int = 1,
     ) -> None:
         """Record a lower-tier load segment (async path).
 
@@ -4771,7 +4807,7 @@ class MetricsStore:
                         cluster=cluster_type.name,
                         replica_id=replica_id,
                         batch_id=None,
-                        seq=int(self._multi_level_cache_metrics["load_count"]),
+                        seq=self._next_multi_level_cache_span_seq(),
                     ),
                     kind="TRANSFER",
                     name="kv_cache_load",
@@ -4779,6 +4815,7 @@ class MetricsStore:
                     dur_ms=float(duration_ms),
                     cluster=cluster_type.name,
                     replica_id=replica_id,
+                    layer_id=layer_id,
                     request_ids=[str(req_id) for req_id in request_ids],
                     attrs={
                         "tier": tier,
@@ -4788,6 +4825,8 @@ class MetricsStore:
                         "bytes": int(size_bytes),
                         "transfer_time_ms": float(duration_ms),
                         "domain_id": int(domain_id),
+                        "layer_id": layer_id,
+                        "num_layers": int(num_layers),
                     },
                 )
             )
@@ -4795,6 +4834,64 @@ class MetricsStore:
     def set_multi_level_cache_stats(self, stats: Optional[dict]) -> None:
         """Inject final per-tier cache statistics collected after the run."""
         self._multi_level_cache_final_stats = dict(stats or {})
+
+    def on_prefill_layer_end(
+        self,
+        time: float,
+        replica_id: int,
+        stage_id: int,
+        batch,
+        dp_id: int,
+        layer_id: int,
+        layer_execution_time: float,
+        cluster_type: ClusterType,
+    ) -> None:
+        """Advance per-request layer progress and record a per-layer compute
+        span for the layerwise prefill chain (visible in Perfetto lanes)."""
+        for request in getattr(batch, "requests", []) or []:
+            if hasattr(request, "on_prefill_layer_complete"):
+                request.on_prefill_layer_complete(layer_id)
+        if self._trace_recorder is None:
+            return
+        structured_batch_id = getattr(batch, "id", None)
+        if structured_batch_id is None:
+            structured_batch_id = getattr(batch, "_batch_id", None)
+        stage_span_id = build_span_id(
+            "STAGE",
+            cluster=cluster_type.name,
+            replica_id=replica_id,
+            batch_id=structured_batch_id,
+            stage_id=stage_id,
+        )
+        layer_start = float(time) - float(layer_execution_time)
+        self._trace_recorder.record_span(
+            SpanRecord(
+                span_id=build_span_id(
+                    "OP",
+                    cluster=cluster_type.name,
+                    replica_id=replica_id,
+                    batch_id=structured_batch_id,
+                    stage_id=stage_id,
+                    seq=int(layer_id),
+                ),
+                kind="OP",
+                name="prefill_layer",
+                ts=layer_start,
+                dur_ms=float(layer_execution_time) * 1e3,
+                parent_span_id=stage_span_id,
+                cluster=cluster_type.name,
+                replica_id=replica_id,
+                stage_id=stage_id,
+                layer_id=int(layer_id),
+                batch_id=structured_batch_id,
+                request_ids=[str(req.id) for req in (batch.requests or [])],
+                attrs={
+                    "op_type": "COMPUTE",
+                    "layerwise": True,
+                    "dp_id": int(dp_id),
+                },
+            )
+        )
 
     def on_kv_cache_transfer_end(
         self,

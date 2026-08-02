@@ -908,6 +908,14 @@ class Simulator:
         """Emit inferred per-layer completion markers for monolithic aggregated stages."""
         if details.get("cluster") != ClusterType.MONOLITHIC.name:
             return
+        if getattr(
+            getattr(self._config, "multi_level_cache_config", None),
+            "enable_layerwise_load",
+            False,
+        ):
+            # Layerwise mode emits real per-layer events; the inferred
+            # markers would duplicate them with different timings.
+            return
         if event.__class__.__name__ != "BatchStageEndEvent":
             return
 
@@ -1353,6 +1361,20 @@ class Simulator:
                 if collector is None:
                     continue
                 stats = collector()
+                layerwise_count = stats.get("layerwise_load_count", 0)
+                if layerwise_count:
+                    aggregated["layerwise_load_count"] = (
+                        aggregated.get("layerwise_load_count", 0)
+                        + layerwise_count
+                    )
+                    aggregated["layerwise_layers_loaded"] = (
+                        aggregated.get("layerwise_layers_loaded", 0)
+                        + stats.get("layerwise_layers_loaded", 0)
+                    )
+                    aggregated["layerwise_max_overlap_ms"] = max(
+                        aggregated.get("layerwise_max_overlap_ms", 0.0),
+                        stats.get("layerwise_max_overlap_ms", 0.0),
+                    )
                 domains = stats.get("domains") or []
                 if not domains:
                     continue

@@ -275,6 +275,100 @@ def _r15_metrics_consistency(conn, ctx) -> List[Dict[str, Any]]:
     return violations
 
 
+def _r16_layerwise_load_before_compute(conn, ctx) -> List[Dict[str, Any]]:
+    """Layerwise: compute layer i must not start before load layer i ends."""
+    return _violations(
+        conn,
+        f"""
+        SELECT l.span_id AS location,
+               'load layer ' || l.layer_id || ' ends after compute starts'
+                 AS message
+        FROM spans l
+        JOIN spans c
+          ON c.name = 'prefill_layer'
+         AND c.layer_id = l.layer_id
+        JOIN span_requests lr ON lr.span_id = l.span_id
+        JOIN span_requests cr
+          ON cr.span_id = c.span_id
+         AND cr.request_id = lr.request_id
+        WHERE l.name = 'kv_cache_load'
+          AND l.layer_id IS NOT NULL
+          AND c.ts_ms < l.end_ms - {_TIME_TOLERANCE_MS}
+        """,
+    )
+
+
+def _r17_layerwise_compute_chain_serial(conn, ctx) -> List[Dict[str, Any]]:
+    """Layerwise: per-batch compute layers must be strictly serial."""
+    return _violations(
+        conn,
+        f"""
+        SELECT c2.span_id AS location,
+               'layer ' || c2.layer_id || ' starts before layer '
+               || c1.layer_id || ' ends' AS message
+        FROM spans c1
+        JOIN spans c2
+          ON c2.name = 'prefill_layer'
+         AND c2.layer_id = c1.layer_id + 1
+         AND c2.batch_id = c1.batch_id
+         AND c2.replica_id = c1.replica_id
+        WHERE c1.name = 'prefill_layer'
+          AND c2.ts_ms < c1.end_ms - {_TIME_TOLERANCE_MS}
+        """,
+    )
+
+
+def _r18_layerwise_load_layers_ordered(conn, ctx) -> List[Dict[str, Any]]:
+    """Layerwise: per (request, replica, segment) loads must be layer-ordered
+    and non-overlapping (serial on the same physical link)."""
+    return _violations(
+        conn,
+        f"""
+        SELECT l2.span_id AS location,
+               'load layer ' || l2.layer_id || ' starts before layer '
+               || l1.layer_id || ' ends' AS message
+        FROM spans l1
+        JOIN spans l2
+          ON l2.name = 'kv_cache_load'
+         AND l2.layer_id = l1.layer_id + 1
+         AND l2.replica_id = l1.replica_id
+         AND l2.cluster = l1.cluster
+         AND json_extract(l2.attrs_json, '$.segment')
+             = json_extract(l1.attrs_json, '$.segment')
+        JOIN span_requests l1r ON l1r.span_id = l1.span_id
+        JOIN span_requests l2r
+          ON l2r.span_id = l2.span_id
+         AND l2r.request_id = l1r.request_id
+        WHERE l1.name = 'kv_cache_load'
+          AND l1.layer_id IS NOT NULL
+          AND l2.ts_ms < l1.end_ms - {_TIME_TOLERANCE_MS}
+        """,
+    )
+
+
+def _r19_layerwise_layer_ids_in_range(conn, ctx) -> List[Dict[str, Any]]:
+    """Layerwise: layer ids must be non-negative and below num_layers."""
+    return _violations(
+        conn,
+        """
+        SELECT span_id AS location,
+               'layer_id ' || layer_id || ' out of range' AS message
+        FROM spans
+        WHERE name IN ('kv_cache_load', 'prefill_layer')
+          AND layer_id IS NOT NULL
+          AND (
+            layer_id < 0
+            OR (
+              json_extract(attrs_json, '$.num_layers') IS NOT NULL
+              AND layer_id >= CAST(
+                  json_extract(attrs_json, '$.num_layers') AS INTEGER
+              )
+            )
+          )
+        """,
+    )
+
+
 RULES: List[Dict[str, Any]] = [
     {"id": "r1", "level": "error", "name": "meta_present", "check": _r1_meta_present},
     {"id": "r2", "level": "error", "name": "span_id_unique", "check": _r2_span_id_unique},
@@ -291,6 +385,10 @@ RULES: List[Dict[str, Any]] = [
     {"id": "r13", "level": "warn", "name": "request_attrs_complete", "check": _r13_request_attrs_complete},
     {"id": "r14", "level": "warn", "name": "dur_non_negative", "check": _r14_dur_non_negative},
     {"id": "r15", "level": "warn", "name": "metrics_consistency", "check": _r15_metrics_consistency},
+    {"id": "r16", "level": "error", "name": "layerwise_load_before_compute", "check": _r16_layerwise_load_before_compute},
+    {"id": "r17", "level": "error", "name": "layerwise_compute_chain_serial", "check": _r17_layerwise_compute_chain_serial},
+    {"id": "r18", "level": "warn", "name": "layerwise_load_layers_ordered", "check": _r18_layerwise_load_layers_ordered},
+    {"id": "r19", "level": "warn", "name": "layerwise_layer_ids_in_range", "check": _r19_layerwise_layer_ids_in_range},
 ]
 
 RULE_BY_ID = {rule["id"]: rule for rule in RULES}
