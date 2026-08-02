@@ -18,6 +18,10 @@ from frontier.config.m2n_transfer_config import (
     BaseM2NTransferConfig,
     AnalyticalM2NTransferConfig,
 )
+from frontier.config.multi_level_cache_config import (
+    BaseMultiLevelCacheConfig,
+    NoneMultiLevelCacheConfig,
+)
 
 # Use TYPE_CHECKING to avoid circular imports at runtime
 # The actual imports are done lazily when needed
@@ -56,6 +60,7 @@ from frontier.types import (
     RequestIntervalGeneratorType,
     RequestLengthGeneratorType,
     CCBackendType,
+    MultiLevelCacheType,
 )
 from frontier.utils.output_paths import (
     build_metrics_run_output_dir,
@@ -5833,6 +5838,15 @@ class SimulationConfig(ABC):
             "help": "M2N transfer predictor config for decode cluster communication."
         },
     )
+    multi_level_cache_config: BaseMultiLevelCacheConfig = field(
+        default_factory=NoneMultiLevelCacheConfig,
+        metadata={
+            "help": (
+                "Multi-level KV cache config (CPU/SSD tiers with prefix caching). "
+                "Type 'none' disables the feature; 'analytical' enables it."
+            )
+        },
+    )
     op_quantization_config_file: Optional[str] = field(
         default=None,
         metadata={
@@ -5942,6 +5956,7 @@ class SimulationConfig(ABC):
 
     def __post_init__(self):
         self._validate_open_source_release_architecture_guard()
+        self._validate_multi_level_cache_config()
         self.performance_profiling_output_file = validate_output_filename(
             self.performance_profiling_output_file,
             "performance_profiling_output_file",
@@ -6066,6 +6081,53 @@ class SimulationConfig(ABC):
             != default_m2n_transfer_config
         ):
             raise ValueError(DISAGGREGATED_ARCHITECTURE_RELEASE_ERROR)
+
+    def _validate_multi_level_cache_config(self) -> None:
+        """Validate multi-level KV cache release constraints (Phase 0)."""
+        multi_level_cache_config = getattr(
+            self, "multi_level_cache_config", NoneMultiLevelCacheConfig()
+        )
+        if (
+            multi_level_cache_config is None
+            or multi_level_cache_config.get_type() == MultiLevelCacheType.NONE
+        ):
+            return
+
+        if self.sys_arch != "co-location":
+            raise ValueError(
+                "multi-level KV cache is only supported with --sys_arch co-location "
+                "in this release. pd-disaggregation support is not included."
+            )
+
+        replica_scheduler_config = getattr(
+            self.cluster_config, "replica_scheduler_config", None
+        )
+        if (
+            replica_scheduler_config is None
+            or getattr(replica_scheduler_config, "get_type", lambda: None)()
+            != ReplicaSchedulerType.VLLM_V1
+        ):
+            raise ValueError(
+                "multi-level KV cache requires replica_scheduler_config_type=vllm_v1 "
+                f"in this release, got {getattr(replica_scheduler_config, 'get_type', lambda: None)()!r}."
+            )
+
+        if not bool(
+            getattr(replica_scheduler_config, "enable_prefix_caching", False)
+        ):
+            raise ValueError(
+                "multi-level KV cache requires enable_prefix_caching=True "
+                "on the vllm_v1 replica scheduler config."
+            )
+
+        if (
+            multi_level_cache_config.cpu_capacity_gb == 0
+            and multi_level_cache_config.ssd_capacity_gb == 0
+        ):
+            raise ValueError(
+                "multi-level KV cache requires at least one of "
+                "cpu_capacity_gb or ssd_capacity_gb to be > 0"
+            )
 
     def _validate_simulation_mode_arch_compatibility(self) -> None:
         """

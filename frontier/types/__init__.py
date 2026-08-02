@@ -9,6 +9,7 @@ from .cluster_scheduler_type import ClusterSchedulerType
 from .kv_cache_transfer_type import KVCacheTransferType
 from .m2n_transfer_type import M2NTransferType
 from .measurement_type import MeasurementType
+from .multi_level_cache_type import MultiLevelCacheType
 from .node_sku_type import NodeSKUType
 from .norm_type import NormType
 from .replica_scheduler_type import ReplicaSchedulerType
@@ -23,6 +24,7 @@ __all__ = [
     CCBackendType,
     KVCacheTransferType,
     M2NTransferType,
+    MultiLevelCacheType,
     MeasurementType,
     RequestGeneratorType,
     RequestLengthGeneratorType,
