@@ -113,6 +113,15 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._pending_multi_level_store_events: List[Dict[str, Any]] = []
         self._pending_multi_level_load_requests: set[int] = set()
         self._pending_multi_level_load_plans: Dict[int, Dict[str, Any]] = {}
+        # Layerwise load state (enable_layerwise_load=True).
+        self._layerwise_load_plans: Dict[int, Any] = {}
+        self._layerwise_waiting_batches: Dict[int, Dict[str, Any]] = {}
+        self._multi_level_cache_layerwise_load = False
+        self._layerwise_pipeline_depth = 2
+        self._layerwise_interference_factor = 0.0
+        self._layerwise_load_count = 0
+        self._layerwise_layers_loaded = 0
+        self._layerwise_max_overlap_ms = 0.0
         self._scheduled_num_computed_tokens_by_request: Dict[int, int] = {}
         self._monolithic_pp_pending_terminal_release_iters: Dict[int, int] = {}
         self._monolithic_pp_waiting_sensitive_release_extensions: set[int] = set()
@@ -345,6 +354,30 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         )
                     self._multi_level_cache_async_load = bool(
                         multi_level_cache_config.enable_async_load
+                    )
+                    self._multi_level_cache_layerwise_load = bool(
+                        getattr(
+                            multi_level_cache_config,
+                            "enable_layerwise_load",
+                            False,
+                        )
+                    )
+                    self._layerwise_pipeline_depth = max(
+                        1,
+                        int(
+                            getattr(
+                                multi_level_cache_config,
+                                "load_pipeline_depth",
+                                2,
+                            )
+                        ),
+                    )
+                    self._layerwise_interference_factor = float(
+                        getattr(
+                            multi_level_cache_config,
+                            "load_compute_interference_factor",
+                            0.0,
+                        )
                     )
             self._kv_cache_manager = ReplicaKVCacheManager(
                 block_size=int(self._config.block_size),
@@ -1262,6 +1295,16 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             self._pending_kv_transfer_requests.discard(request.id)
 
     def _free_request_resources(self, request: Request) -> None:
+        self._layerwise_load_plans.pop(request.id, None)
+        self._pending_multi_level_load_requests.discard(request.id)
+        self._pending_multi_level_load_plans.pop(request.id, None)
+        for batch_id in list(self._layerwise_waiting_batches.keys()):
+            entry = self._layerwise_waiting_batches[batch_id]
+            batch = entry.get("batch")
+            if batch is not None and any(
+                req.id == request.id for req in getattr(batch, "requests", [])
+            ):
+                self._layerwise_waiting_batches.pop(batch_id, None)
         self._get_monolithic_pp_mtp_near_full_prefill_request_ids().discard(
             request.id
         )
@@ -2145,8 +2188,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         return events
 
     def on_multi_level_cache_store_complete(
-        self, hashes: List[object], tier, domain_id: int = 0
-    ) -> None:
+        self, hashes: List[object], tier, domain_id: int = 0, time: float = 0.0
+    ) -> List[Any]:
+        """Finalize a lower-tier store and re-run admission so requests that
+        were waiting on the now-READY blocks (HIT_PENDING) can proceed."""
+        from frontier.events.replica_schedule_event import ReplicaScheduleEvent
+
         multi_level_cache = self._multi_level_cache_for_domain(domain_id)
         if multi_level_cache is not None:
             multi_level_cache.complete_store(hashes, tier)
@@ -2154,6 +2201,16 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         if ledger is not None:
             link = "cpu" if tier == KVCacheTier.CPU else "ssd_write"
             ledger.end(link)
+        if self._cluster_type == ClusterType.MONOLITHIC:
+            return [
+                ReplicaScheduleEvent(
+                    float(time),
+                    self._replica_id,
+                    self._cluster_type,
+                    self._dp_id,
+                )
+            ]
+        return []
 
     def take_pending_multi_level_load_events(
         self, time: float, replica_id: int, dp_id: int, cluster_type: ClusterType
@@ -2223,20 +2280,132 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 )
         return events
 
+    def _get_layerwise_num_layers(self) -> int:
+        """Total model layer count used for layerwise KV load accounting."""
+        memory_planner = getattr(self, "_memory_planner", None)
+        replica = getattr(memory_planner, "_replica", None)
+        num_layers = int(getattr(replica, "num_layers", 0))
+        return num_layers if num_layers > 0 else 1
+
+    def take_pending_layerwise_load_events(
+        self, time: float, replica_id: int, dp_id: int, cluster_type: ClusterType
+    ) -> List[Any]:
+        """Issue the initial layerwise load events for registered plans.
+
+        Both segments are issued one layer at a time (serial on each link);
+        load-end handlers chain the remaining layers, so this method only
+        starts the pipeline. CPU->GPU layer ``i`` requires SSD->CPU layer
+        ``i`` to have completed first.
+        """
+        from frontier.events.kv_cache_load_start_event import KVCacheLoadStartEvent
+        from frontier.kv_cache.tiered_cache_manager import KVCacheTier
+
+        if (
+            not self._multi_level_cache_domains
+            or self._tier_transfer_predictor is None
+        ):
+            return []
+        events: List[Any] = []
+        for request_id, plan in list(self._layerwise_load_plans.items()):
+            if plan.admitted and plan.is_complete:
+                continue
+            multi_level_cache = self._multi_level_cache_for_domain(plan.domain_id)
+            ledger = self._tier_ledger_for_domain(plan.domain_id)
+            if multi_level_cache is None or ledger is None:
+                continue
+            bytes_per_block = multi_level_cache.bytes_per_block
+
+            if (
+                plan.ssd_hashes
+                and plan.next_ssd_load_layer < plan.num_layers
+                and plan.next_ssd_load_layer <= plan.ssd_loaded_upto + 1
+            ):
+                layer_id = plan.next_ssd_load_layer
+                plan.next_ssd_load_layer += 1
+                concurrency = ledger.begin("ssd_read")
+                duration_ms = (
+                    self._tier_transfer_predictor.get_ssd_to_cpu_layer_load_time_ms(
+                        len(plan.ssd_hashes),
+                        bytes_per_block,
+                        plan.num_layers,
+                        concurrency,
+                    )
+                )
+                events.append(
+                    KVCacheLoadStartEvent(
+                        time,
+                        replica_id,
+                        dp_id,
+                        cluster_type,
+                        KVCacheTier.SSD,
+                        "ssd_to_cpu",
+                        list(plan.ssd_hashes),
+                        len(plan.ssd_hashes) * bytes_per_block,
+                        duration_ms,
+                        [request_id],
+                        True,
+                        plan.domain_id,
+                        layer_id,
+                        plan.num_layers,
+                    )
+                )
+                continue
+
+            if (
+                plan.next_cpu_load_layer >= plan.num_layers
+                or plan.next_cpu_load_layer > plan.loaded_upto + 1
+                or plan.next_cpu_load_layer > plan.ssd_loaded_upto
+            ):
+                continue
+            layer_id = plan.next_cpu_load_layer
+            plan.next_cpu_load_layer += 1
+            hashes = list(plan.cpu_hashes or plan.ssd_hashes)
+            concurrency = ledger.begin("cpu")
+            duration_ms = self._tier_transfer_predictor.get_layer_load_time_ms(
+                len(hashes), bytes_per_block, plan.num_layers, concurrency
+            )
+            events.append(
+                KVCacheLoadStartEvent(
+                    time,
+                    replica_id,
+                    dp_id,
+                    cluster_type,
+                    KVCacheTier.CPU,
+                    "cpu_to_gpu",
+                    hashes,
+                    len(hashes) * bytes_per_block,
+                    duration_ms,
+                    [request_id],
+                    True,
+                    plan.domain_id,
+                    layer_id,
+                    plan.num_layers,
+                )
+            )
+        return events
+
     def on_multi_level_cache_load_segment_start(
         self,
         hashes: List[object],
         tier,
         segment: str,
         domain_id: int = 0,
+        layer_id: Optional[int] = None,
+        num_layers: int = 1,
     ) -> None:
         multi_level_cache = self._multi_level_cache_for_domain(domain_id)
         if multi_level_cache is None:
             return
         if segment == "ssd_to_cpu":
-            multi_level_cache.begin_ssd_load(hashes)
+            multi_level_cache.begin_ssd_load(hashes, num_layers=num_layers)
         elif segment == "cpu_to_gpu":
-            multi_level_cache.begin_cpu_load(hashes)
+            # Layerwise CPU->GPU loads may read from a partially promoted CPU
+            # copy (SSD->CPU pipeline); allow_partial preserves its progress.
+            multi_level_cache.begin_cpu_load(
+                hashes,
+                num_layers=num_layers,
+                allow_partial=layer_id is not None,
+            )
 
     def on_multi_level_cache_load_segment_end(
         self,
@@ -2248,8 +2417,11 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         duration_ms: float,
         request_ids: List[int],
         domain_id: int = 0,
+        layer_id: Optional[int] = None,
+        num_layers: int = 1,
     ) -> List[Any]:
         from frontier.events.kv_cache_load_start_event import KVCacheLoadStartEvent
+        from frontier.events.prefill_layer_end_event import PrefillLayerEndEvent
         from frontier.events.replica_schedule_event import ReplicaScheduleEvent
         from frontier.kv_cache.tiered_cache_manager import KVCacheTier
 
@@ -2262,6 +2434,23 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         ):
             return []
         bytes_per_block = multi_level_cache.bytes_per_block
+
+        if layer_id is not None:
+            return self._on_layerwise_load_segment_end(
+                hashes=hashes,
+                tier=tier,
+                segment=segment,
+                end_time=end_time,
+                start_time=start_time,
+                duration_ms=duration_ms,
+                request_ids=request_ids,
+                domain_id=domain_id,
+                layer_id=int(layer_id),
+                num_layers=max(int(num_layers), 1),
+                multi_level_cache=multi_level_cache,
+                ledger=ledger,
+                bytes_per_block=bytes_per_block,
+            )
 
         if segment == "ssd_to_cpu":
             ok_hashes, failed_hashes = multi_level_cache.on_ssd_to_cpu_complete(
@@ -2330,15 +2519,363 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     ),
                 }
             )
-            return [
+        return [
+            ReplicaScheduleEvent(
+                end_time,
+                self._replica_id,
+                self._cluster_type,
+                self._dp_id,
+            )
+        ]
+        return []
+
+    def _on_layerwise_load_segment_end(
+        self,
+        *,
+        hashes: List[object],
+        tier,
+        segment: str,
+        end_time: float,
+        start_time: float,
+        duration_ms: float,
+        request_ids: List[int],
+        domain_id: int,
+        layer_id: int,
+        num_layers: int,
+        multi_level_cache,
+        ledger,
+        bytes_per_block: int,
+    ) -> List[Any]:
+        """Layerwise load completion: advance tier/plan state, chain the next
+        layer load, and resume any prefill compute chain paused on this layer.
+        """
+        from frontier.events.kv_cache_load_start_event import KVCacheLoadStartEvent
+        from frontier.events.replica_schedule_event import ReplicaScheduleEvent
+        from frontier.kv_cache.tiered_cache_manager import KVCacheTier
+
+        events: List[Any] = []
+
+        if segment == "ssd_to_cpu":
+            ok_hashes, failed_hashes = multi_level_cache.on_ssd_to_cpu_complete(
+                hashes, layer_id=layer_id, num_layers=num_layers
+            )
+            if ledger is not None:
+                ledger.end("ssd_read")
+            if failed_hashes:
+                self._kv_cache_manager.on_load_complete(
+                    failed_hashes, success=False
+                )
+            for request_id in request_ids:
+                request = self._find_request_by_id(request_id)
+                if request is not None:
+                    request.on_multi_level_cache_load(
+                        duration_ms / 1e3,
+                        float(start_time),
+                        len(hashes),
+                        len(hashes) * bytes_per_block,
+                    )
+                plan = self._layerwise_load_plans.get(request_id)
+                if plan is not None:
+                    plan.ssd_loaded_upto = max(
+                        plan.ssd_loaded_upto, layer_id
+                    )
+            if not ok_hashes:
+                return events
+            for request_id in request_ids:
+                plan = self._layerwise_load_plans.get(request_id)
+                if plan is None:
+                    continue
+                # Chain the next SSD layer (serial on the SSD read link).
+                if (
+                    plan.next_ssd_load_layer < plan.num_layers
+                    and plan.next_ssd_load_layer <= plan.ssd_loaded_upto + 1
+                ):
+                    ssd_layer = plan.next_ssd_load_layer
+                    plan.next_ssd_load_layer += 1
+                    ssd_concurrency = (
+                        ledger.begin("ssd_read") if ledger is not None else 1
+                    )
+                    ssd_duration = (
+                        self._tier_transfer_predictor.get_ssd_to_cpu_layer_load_time_ms(
+                            len(plan.ssd_hashes),
+                            bytes_per_block,
+                            plan.num_layers,
+                            ssd_concurrency,
+                        )
+                    )
+                    events.append(
+                        KVCacheLoadStartEvent(
+                            end_time,
+                            self._replica_id,
+                            self._dp_id,
+                            self._cluster_type,
+                            KVCacheTier.SSD,
+                            "ssd_to_cpu",
+                            list(plan.ssd_hashes),
+                            len(plan.ssd_hashes) * bytes_per_block,
+                            ssd_duration,
+                            [request_id],
+                            True,
+                            domain_id,
+                            ssd_layer,
+                            plan.num_layers,
+                        )
+                    )
+                # Start the CPU->GPU transfer for the layer just promoted.
+                if (
+                    plan.next_cpu_load_layer < plan.num_layers
+                    and plan.next_cpu_load_layer <= plan.loaded_upto + 1
+                    and plan.next_cpu_load_layer <= plan.ssd_loaded_upto
+                    and plan.next_cpu_load_layer == layer_id
+                ):
+                    cpu_layer = plan.next_cpu_load_layer
+                    plan.next_cpu_load_layer += 1
+                    cpu_concurrency = (
+                        ledger.begin("cpu") if ledger is not None else 1
+                    )
+                    cpu_duration = (
+                        self._tier_transfer_predictor.get_layer_load_time_ms(
+                            len(plan.cpu_hashes),
+                            bytes_per_block,
+                            plan.num_layers,
+                            cpu_concurrency,
+                        )
+                    )
+                    events.append(
+                        KVCacheLoadStartEvent(
+                            end_time,
+                            self._replica_id,
+                            self._dp_id,
+                            self._cluster_type,
+                            KVCacheTier.CPU,
+                            "cpu_to_gpu",
+                            list(ok_hashes),
+                            len(ok_hashes) * bytes_per_block,
+                            cpu_duration,
+                            [request_id],
+                            False,
+                            domain_id,
+                            cpu_layer,
+                            plan.num_layers,
+                        )
+                    )
+            return events
+
+        # cpu_to_gpu layer segment.
+        if not request_ids:
+            return events
+        plan = self._layerwise_load_plans.get(request_ids[0])
+        if plan is None:
+            return events
+
+        multi_level_cache.on_cpu_load_complete(
+            hashes, layer_id=layer_id, num_layers=num_layers
+        )
+        if ledger is not None:
+            ledger.end("cpu")
+
+        for request_id in request_ids:
+            request = self._find_request_by_id(request_id)
+            if request is not None:
+                request.on_multi_level_cache_load(
+                    duration_ms / 1e3,
+                    float(start_time),
+                    len(hashes),
+                    len(hashes) * bytes_per_block,
+                )
+
+        plan.loaded_upto = max(plan.loaded_upto, layer_id)
+        plan.load_bytes += len(hashes) * bytes_per_block
+        plan.load_time_s += duration_ms / 1e3
+        if layer_id == 0:
+            plan.first_layer_ready_at = float(end_time)
+            # Layer 0 unlock: re-run admission so the request can enter a
+            # batch and its layer-0 compute overlaps the remaining loads.
+            events.append(
                 ReplicaScheduleEvent(
                     end_time,
                     self._replica_id,
                     self._cluster_type,
                     self._dp_id,
                 )
-            ]
-        return []
+            )
+
+        if not plan.is_complete:
+            next_layer = plan.next_cpu_load_layer
+            if (
+                next_layer < plan.num_layers
+                and next_layer <= plan.loaded_upto + 1
+            ):
+                plan.next_cpu_load_layer = next_layer + 1
+                concurrency = (
+                    ledger.begin("cpu") if ledger is not None else 1
+                )
+                duration = self._tier_transfer_predictor.get_layer_load_time_ms(
+                    len(plan.cpu_hashes),
+                    bytes_per_block,
+                    plan.num_layers,
+                    concurrency,
+                )
+                events.append(
+                    KVCacheLoadStartEvent(
+                        end_time,
+                        self._replica_id,
+                        self._dp_id,
+                        self._cluster_type,
+                        KVCacheTier.CPU,
+                        "cpu_to_gpu",
+                        list(plan.cpu_hashes),
+                        len(plan.cpu_hashes) * bytes_per_block,
+                        duration,
+                        [request_ids[0]],
+                        False,
+                        domain_id,
+                        next_layer,
+                        plan.num_layers,
+                    )
+                )
+        else:
+            self._kv_cache_manager.on_load_complete(hashes, success=True)
+            self._layerwise_load_plans.pop(request_ids[0], None)
+            request = self._find_request_by_id(request_ids[0])
+            if request is not None:
+                serial_time = max(
+                    plan.first_layer_ready_at - plan.registered_at, 0.0
+                )
+                request.set_layerwise_load_metrics(
+                    total_time=plan.load_time_s,
+                    serial_time=serial_time,
+                    pipeline_depth=plan.pipeline_depth,
+                )
+            self._layerwise_load_count += 1
+            self._layerwise_layers_loaded += plan.num_layers
+            overlap_s = max(plan.load_time_s - serial_time, 0.0)
+            self._layerwise_max_overlap_ms = max(
+                self._layerwise_max_overlap_ms, overlap_s * 1e3
+            )
+            events.append(
+                ReplicaScheduleEvent(
+                    end_time,
+                    self._replica_id,
+                    self._cluster_type,
+                    self._dp_id,
+                )
+            )
+
+        events.extend(
+            self._resume_layerwise_waiting_batches(layer_id, end_time)
+        )
+        return events
+
+    def register_layerwise_waiting_batch(
+        self,
+        batch,
+        *,
+        layer_id: int,
+        stage_id: int,
+        num_layers: int,
+        layer_execution_time: float,
+        residual: float,
+        batch_stage,
+        is_last_stage: bool,
+        cluster_type: ClusterType,
+        kind: str = "dense",
+        stage_execution_time: float = 0.0,
+    ) -> None:
+        """Record a paused prefill compute chain waiting for ``layer_id``."""
+        self._layerwise_waiting_batches[batch.id] = {
+            "batch": batch,
+            "layer_id": int(layer_id),
+            "stage_id": int(stage_id),
+            "num_layers": int(num_layers),
+            "layer_execution_time": float(layer_execution_time),
+            "residual": float(residual),
+            "batch_stage": batch_stage,
+            "is_last_stage": bool(is_last_stage),
+            "cluster_type": cluster_type,
+            "kind": kind,
+            "stage_execution_time": float(stage_execution_time),
+        }
+
+    def is_layerwise_layer_ready(self, batch, layer_id: int) -> bool:
+        """True when every plan-carrying request in ``batch`` has loaded at
+        least ``layer_id`` layers (requests without plans are trivially
+        ready)."""
+        for request in batch.requests:
+            plan = self._layerwise_load_plans.get(request.id)
+            if plan is None:
+                continue
+            if plan.loaded_upto < int(layer_id):
+                return False
+        return True
+
+    def scale_layerwise_compute_time(self, batch, base_time: float) -> float:
+        """Apply the simple load/compute interference model: while any plan in
+        the batch still has layers in flight, scale the layer compute time by
+        (1 + load_compute_interference_factor)."""
+        if self._layerwise_interference_factor <= 0.0:
+            return float(base_time)
+        for request in batch.requests:
+            plan = self._layerwise_load_plans.get(request.id)
+            if plan is not None and plan.has_pending_layers:
+                return float(base_time) * (
+                    1.0 + self._layerwise_interference_factor
+                )
+        return float(base_time)
+
+    def _resume_layerwise_waiting_batches(
+        self, layer_id: int, time: float
+    ) -> List[Any]:
+        """Emit resume events for batches paused on ``layer_id`` whose
+        requests are now ready."""
+        from frontier.events.prefill_layer_end_event import PrefillLayerEndEvent
+
+        events: List[Any] = []
+        for batch_id in list(self._layerwise_waiting_batches.keys()):
+            entry = self._layerwise_waiting_batches[batch_id]
+            if entry["layer_id"] != int(layer_id):
+                continue
+            batch = entry["batch"]
+            if not self.is_layerwise_layer_ready(batch, layer_id):
+                continue
+            self._layerwise_waiting_batches.pop(batch_id, None)
+            if entry.get("kind") == "moe":
+                from frontier.events.prefill_sync_event import PrefillSyncEvent
+
+                events.append(
+                    PrefillSyncEvent(
+                        time,
+                        self._replica_id,
+                        entry["stage_id"],
+                        batch,
+                        self._dp_id,
+                        "pre_moe",
+                        layer_id,
+                        entry.get(
+                            "stage_execution_time",
+                            entry["layer_execution_time"],
+                        ),
+                        cluster_type=entry["cluster_type"],
+                    )
+                )
+            else:
+                events.append(
+                    PrefillLayerEndEvent(
+                        time,
+                        self._replica_id,
+                        entry["stage_id"],
+                        batch,
+                        self._dp_id,
+                        layer_id,
+                        entry["num_layers"],
+                        entry["layer_execution_time"],
+                        entry["cluster_type"],
+                        entry["batch_stage"],
+                        entry["is_last_stage"],
+                        entry["residual"],
+                    )
+                )
+        return events
 
     def take_multi_level_cache_store_metrics(self) -> List[Dict[str, Any]]:
         metrics = list(self._pending_multi_level_store_metrics)
@@ -2356,7 +2893,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             if ledger is not None:
                 entry["bandwidth_contention_peak"] = ledger.make_stats()
             domains.append(entry)
-        return {"domains": domains}
+        return {
+            "domains": domains,
+            "layerwise_load_count": self._layerwise_load_count,
+            "layerwise_layers_loaded": self._layerwise_layers_loaded,
+            "layerwise_max_overlap_ms": self._layerwise_max_overlap_ms,
+        }
 
     def on_batch_end(self, batch: Batch) -> None:
         """
@@ -3649,6 +4191,68 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 break
 
             request = waiting_queue[0]
+            layerwise_plan = self._layerwise_load_plans.get(request.id)
+            if layerwise_plan is not None:
+                if (
+                    not layerwise_plan.admitted
+                    and layerwise_plan.loaded_upto < 0
+                ):
+                    # Layer 0 not ready yet: skip without blocking the queue
+                    # (vLLM-style: the load overlaps with other work).
+                    _log_frontier_vllm_v1_schedule_decision(
+                        {
+                            "event": "layerwise_load_waiting_skip",
+                            "request_id": request.id,
+                            "loaded_upto": layerwise_plan.loaded_upto,
+                        }
+                    )
+                    waiting_queue.popleft()
+                    skipped_waiting_requests.append(request)
+                    continue
+                if layerwise_plan.admitted:
+                    # Defensive: admitted requests should not reappear here.
+                    waiting_queue.popleft()
+                    skipped_waiting_requests.append(request)
+                    continue
+                if layerwise_plan.num_new_tokens > token_budget:
+                    waiting_queue.popleft()
+                    skipped_waiting_requests.append(request)
+                    continue
+                # Layer 0 is ready: admit with the GPU blocks reserved at
+                # plan-registration time (no re-allocation, no re-planning).
+                waiting_queue.popleft()
+                was_preempted = request in self._preempted_requests
+                if was_preempted:
+                    self._preempted_requests.remove(request)
+                if request in self._request_queue:
+                    self._request_queue.remove(request)
+                self._get_monolithic_pp_waiting_admission_delay_iters().pop(
+                    request.id, None
+                )
+                request.on_leave_waiting_queue(
+                    self._current_schedule_time, self._cluster_type
+                )
+                if layerwise_plan.prefix_cached_tokens > 0:
+                    request.on_cache_hit(layerwise_plan.prefix_cached_tokens)
+                self._advance_scheduler_num_computed_tokens(
+                    request, layerwise_plan.num_new_tokens
+                )
+                self._running_requests.append(request)
+                request._preempted = False
+                layerwise_plan.admitted = True
+                scheduled.append(request)
+                num_tokens_list.append(layerwise_plan.num_new_tokens)
+                token_budget -= layerwise_plan.num_new_tokens
+                self._current_iteration_token_budget = token_budget
+                _log_frontier_vllm_v1_schedule_decision(
+                    {
+                        "event": "layerwise_load_admitted",
+                        "request_id": request.id,
+                        "loaded_upto": layerwise_plan.loaded_upto,
+                        "num_new_tokens": layerwise_plan.num_new_tokens,
+                    }
+                )
+                continue
             if request.id in self._pending_multi_level_load_requests:
                 # Waiting for a lower-tier KV load: keep the request at the
                 # front of the queue and stop admitting until it is ready
@@ -3787,6 +4391,44 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     num_external_computed_tokens=external_tokens,
                     register_pending_load=True,
                 )
+                if self._multi_level_cache_layerwise_load:
+                    from frontier.scheduler.replica_scheduler.layerwise_load_plan import (
+                        LayerwiseLoadPlan,
+                    )
+
+                    layerwise_num_layers = self._get_layerwise_num_layers()
+                    plan = LayerwiseLoadPlan(
+                        request_id=request.id,
+                        cpu_hashes=list(cpu_hashes),
+                        ssd_hashes=list(ssd_hashes),
+                        domain_id=int(request.cache_domain_id),
+                        num_layers=layerwise_num_layers,
+                        num_new_tokens=int(num_new_tokens),
+                        prefix_cached_tokens=int(prefix_cached_tokens),
+                        pipeline_depth=self._layerwise_pipeline_depth,
+                        registered_at=float(self._current_schedule_time),
+                        next_ssd_load_layer=(
+                            0 if ssd_hashes else layerwise_num_layers
+                        ),
+                        ssd_loaded_upto=(
+                            -1 if ssd_hashes else layerwise_num_layers - 1
+                        ),
+                    )
+                    self._layerwise_load_plans[request.id] = plan
+                    request.multi_level_cache_load_accounted_in_timeline = True
+                    waiting_queue.popleft()
+                    skipped_waiting_requests.append(request)
+                    _log_frontier_vllm_v1_schedule_decision(
+                        {
+                            "event": "layerwise_load_plan_registered",
+                            "request_id": request.id,
+                            "cpu_hashes": len(cpu_hashes),
+                            "ssd_hashes": len(ssd_hashes),
+                            "num_layers": plan.num_layers,
+                            "num_new_tokens": plan.num_new_tokens,
+                        }
+                    )
+                    continue
                 self._pending_multi_level_load_plans[request.id] = {
                     "cpu_hashes": list(cpu_hashes),
                     "ssd_hashes": list(ssd_hashes),

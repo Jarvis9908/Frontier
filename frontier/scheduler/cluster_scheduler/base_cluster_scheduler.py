@@ -1819,6 +1819,35 @@ class BaseClusterScheduler(ABC):
                             f"(replica={replica_id}, dp_id={dp_id}, layer={layer_id})"
                         )
                         continue
+                    # Layerwise load gate: the next layer's pre_moe sync waits
+                    # until that layer's KV has been loaded for this DP lane.
+                    replica_scheduler = self.get_dp_replica_scheduler(
+                        replica_id, dp_id
+                    )
+                    if (
+                        hasattr(replica_scheduler, "is_layerwise_layer_ready")
+                        and not replica_scheduler.is_layerwise_layer_ready(
+                            batch, next_layer_id
+                        )
+                    ):
+                        if hasattr(
+                            replica_scheduler,
+                            "register_layerwise_waiting_batch",
+                        ):
+                            replica_scheduler.register_layerwise_waiting_batch(
+                                batch,
+                                layer_id=next_layer_id,
+                                stage_id=stage_id,
+                                num_layers=num_layers,
+                                layer_execution_time=total_time_to_next_sync,
+                                residual=0.0,
+                                batch_stage=None,
+                                is_last_stage=False,
+                                cluster_type=self._cluster_type,
+                                kind="moe",
+                                stage_execution_time=total_time_to_next_sync,
+                            )
+                        continue
                     events.append(
                         PrefillSyncEvent(
                             time + total_time_to_next_sync,

@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, Optional
 
 from frontier.events.base_event import BaseEvent
 from frontier.events.kv_cache_load_end_event import KVCacheLoadEndEvent
@@ -31,6 +31,8 @@ class KVCacheLoadStartEvent(BaseEvent):
         request_ids: List[int],
         first_segment: bool = True,
         domain_id: int = 0,
+        layer_id: Optional[int] = None,
+        num_layers: int = 1,
     ) -> None:
         super().__init__(time, EventType.KV_CACHE_LOAD_START)
         self._replica_id = replica_id
@@ -44,6 +46,8 @@ class KVCacheLoadStartEvent(BaseEvent):
         self._request_ids = list(request_ids)
         self._first_segment = bool(first_segment)
         self._domain_id = int(domain_id)
+        self._layer_id = layer_id
+        self._num_layers = int(num_layers)
 
     def handle_event(
         self,
@@ -63,6 +67,8 @@ class KVCacheLoadStartEvent(BaseEvent):
             request_ids=self._request_ids,
             first_segment=self._first_segment,
             domain_id=self._domain_id,
+            layer_id=self._layer_id,
+            num_layers=self._num_layers,
         )
 
         cluster_scheduler = scheduler.get_cluster_scheduler(self._cluster_type)
@@ -71,7 +77,12 @@ class KVCacheLoadStartEvent(BaseEvent):
         )
         if hasattr(replica_scheduler, "on_multi_level_cache_load_segment_start"):
             replica_scheduler.on_multi_level_cache_load_segment_start(
-                self._hashes, self._tier, self._segment, self._domain_id
+                self._hashes,
+                self._tier,
+                self._segment,
+                self._domain_id,
+                self._layer_id,
+                self._num_layers,
             )
 
         return [
@@ -87,6 +98,8 @@ class KVCacheLoadStartEvent(BaseEvent):
                 self._transfer_time_ms,
                 self._request_ids,
                 self._domain_id,
+                self._layer_id,
+                self._num_layers,
             )
         ]
 
@@ -108,4 +121,6 @@ class KVCacheLoadStartEvent(BaseEvent):
             "request_ids": self._request_ids,
             "first_segment": self._first_segment,
             "domain_id": self._domain_id,
+            "layer_id": self._layer_id,
+            "num_layers": self._num_layers,
         }

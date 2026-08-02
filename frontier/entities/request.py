@@ -155,6 +155,11 @@ class Request(BaseEntity):
         self._multi_level_cache_load_blocks: int = 0
         self._multi_level_cache_load_bytes: int = 0
         self._multi_level_cache_load_accounted_in_timeline: bool = False
+        # Layerwise load metrics (enable_layerwise_load=True).
+        self._layerwise_load_total_time: float = 0.0
+        self._layerwise_load_serial_time: float = 0.0
+        self._layerwise_load_overlap_time: float = 0.0
+        self._layerwise_load_pipeline_depth: int = 0
         self._cache_domain_id: int = 0
         self._m2n_transfer_time_attn_to_ffn: float = 0.0  # Total A→F transfer time
         self._m2n_transfer_time_ffn_to_attn: float = 0.0  # Total F→A transfer time
@@ -809,6 +814,10 @@ class Request(BaseEntity):
     def mb_on_step_layer_count_increment(self, num_layers_completed: int = 1) -> None:
         self._completed_layer_count += num_layers_completed
 
+    def on_prefill_layer_complete(self, layer_id: int) -> None:
+        """Advance the per-layer progress of a layerwise prefill chain."""
+        self._completed_layer_count = int(layer_id) + 1
+
     @property
     def kv_cache_transfer_time(self) -> float:
         """Total KV cache transfer time for this request."""
@@ -850,6 +859,37 @@ class Request(BaseEntity):
     @multi_level_cache_load_accounted_in_timeline.setter
     def multi_level_cache_load_accounted_in_timeline(self, value: bool) -> None:
         self._multi_level_cache_load_accounted_in_timeline = bool(value)
+
+    @property
+    def layerwise_load_total_time(self) -> float:
+        return self._layerwise_load_total_time
+
+    @property
+    def layerwise_load_serial_time(self) -> float:
+        return self._layerwise_load_serial_time
+
+    @property
+    def layerwise_load_overlap_time(self) -> float:
+        return self._layerwise_load_overlap_time
+
+    @property
+    def layerwise_load_pipeline_depth(self) -> int:
+        return self._layerwise_load_pipeline_depth
+
+    def set_layerwise_load_metrics(
+        self,
+        *,
+        total_time: float,
+        serial_time: float,
+        pipeline_depth: int,
+    ) -> None:
+        """Finalize layerwise load accounting for a request."""
+        self._layerwise_load_total_time = float(total_time)
+        self._layerwise_load_serial_time = float(serial_time)
+        self._layerwise_load_overlap_time = max(
+            float(total_time) - float(serial_time), 0.0
+        )
+        self._layerwise_load_pipeline_depth = int(pipeline_depth)
 
     @property
     def cache_domain_id(self) -> int:
@@ -1907,6 +1947,10 @@ class Request(BaseEntity):
         self._multi_level_cache_load_blocks = 0
         self._multi_level_cache_load_bytes = 0
         self._multi_level_cache_load_accounted_in_timeline = False
+        self._layerwise_load_total_time = 0.0
+        self._layerwise_load_serial_time = 0.0
+        self._layerwise_load_overlap_time = 0.0
+        self._layerwise_load_pipeline_depth = 0
         self._cache_domain_id = 0
         self._num_prefill_tokens_cached = 0
 
@@ -2021,6 +2065,10 @@ class Request(BaseEntity):
         self._multi_level_cache_load_blocks = 0
         self._multi_level_cache_load_bytes = 0
         self._multi_level_cache_load_accounted_in_timeline = False
+        self._layerwise_load_total_time = 0.0
+        self._layerwise_load_serial_time = 0.0
+        self._layerwise_load_overlap_time = 0.0
+        self._layerwise_load_pipeline_depth = 0
         self._cache_domain_id = 0
         self._m2n_transfer_time_attn_to_ffn = 0.0
         self._m2n_transfer_time_ffn_to_attn = 0.0

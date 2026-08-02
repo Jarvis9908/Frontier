@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, Optional
 
 from frontier.events.base_event import BaseEvent
 from frontier.kv_cache.tiered_cache_manager import KVCacheTier
@@ -25,6 +25,8 @@ class KVCacheLoadEndEvent(BaseEvent):
         transfer_time_ms: float,
         request_ids: List[int],
         domain_id: int = 0,
+        layer_id: Optional[int] = None,
+        num_layers: int = 1,
     ) -> None:
         super().__init__(time, EventType.KV_CACHE_LOAD_END)
         self._replica_id = replica_id
@@ -37,6 +39,8 @@ class KVCacheLoadEndEvent(BaseEvent):
         self._transfer_time_ms = float(transfer_time_ms)
         self._request_ids = list(request_ids)
         self._domain_id = int(domain_id)
+        self._layer_id = layer_id
+        self._num_layers = int(num_layers)
 
     def handle_event(
         self,
@@ -58,6 +62,8 @@ class KVCacheLoadEndEvent(BaseEvent):
             duration_ms=self._transfer_time_ms,
             request_ids=self._request_ids,
             domain_id=self._domain_id,
+            layer_id=self._layer_id,
+            num_layers=self._num_layers,
         )
 
     def get_target_cluster(self) -> ClusterType:
@@ -77,4 +83,6 @@ class KVCacheLoadEndEvent(BaseEvent):
             "transfer_time_ms": self._transfer_time_ms,
             "request_ids": self._request_ids,
             "domain_id": self._domain_id,
+            "layer_id": self._layer_id,
+            "num_layers": self._num_layers,
         }

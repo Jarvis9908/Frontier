@@ -94,6 +94,15 @@ class ReplicaScheduleEvent(BaseEvent):
                 self._dp_id,
                 self._cluster_type,
             )
+        if hasattr(replica_scheduler, "take_pending_layerwise_load_events"):
+            load_events.extend(
+                replica_scheduler.take_pending_layerwise_load_events(
+                    self.time,
+                    self._replica_id,
+                    self._dp_id,
+                    self._cluster_type,
+                )
+            )
 
         # if there are no batches, we return an empty list
         if not self._batches:

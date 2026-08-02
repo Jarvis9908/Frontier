@@ -40,8 +40,11 @@ class KVCacheStoreEndEvent(BaseEvent):
             self._replica_id, self._dp_id
         )
         if hasattr(replica_scheduler, "on_multi_level_cache_store_complete"):
-            replica_scheduler.on_multi_level_cache_store_complete(
-                self._hashes, self._tier, self._domain_id
+            return replica_scheduler.on_multi_level_cache_store_complete(
+                self._hashes,
+                self._tier,
+                self._domain_id,
+                time=self.time,
             )
         return []
 
