@@ -1375,6 +1375,12 @@ class Simulator:
                         aggregated.get("layerwise_max_overlap_ms", 0.0),
                         stats.get("layerwise_max_overlap_ms", 0.0),
                     )
+                gds_fallback = stats.get("gds_fallback_count", 0)
+                if gds_fallback:
+                    aggregated["gds_fallback_count"] = (
+                        aggregated.get("gds_fallback_count", 0)
+                        + int(gds_fallback)
+                    )
                 gc_stats = stats.get("ssd_gc")
                 if gc_stats:
                     aggregated_gc = aggregated.setdefault("ssd_gc", {})
@@ -1414,7 +1420,15 @@ class Simulator:
                             getattr(replica_scheduler, "_replica_id", 0)
                         ),
                         "domain_id": domain_id,
+                        "ssd_io_mode": str(entry.get("ssd_io_mode", "staged")),
+                        "gds_supported": bool(
+                            entry.get("gds_supported", True)
+                        ),
                     }
+                    if entry.get("gds_io_budget"):
+                        node_entry["gds_io_budget"] = dict(
+                            entry["gds_io_budget"]
+                        )
                     for tier in ("cpu", "ssd"):
                         node_bucket = node_entry.setdefault(tier, {})
                         agg_bucket = aggregated.setdefault(tier, {})

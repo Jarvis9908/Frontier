@@ -29,12 +29,19 @@ class LayerwiseLoadPlan:
     prefix_cached_tokens: int = 0
     pipeline_depth: int = 2
     registered_at: float = 0.0
+    transport: str = "staged"  # "staged" (SSD->CPU->GPU) | "gds" (direct)
 
     loaded_upto: int = -1
     next_cpu_load_layer: int = 0
     ssd_loaded_upto: int = -1
     next_ssd_load_layer: int = 0
     admitted: bool = False
+    gds_in_flight_layers: int = 0
+
+    # Hashes that currently have a usable CPU copy for the CPU->GPU chain.
+    # Initialized with the statically known CPU-tier hits and extended as
+    # SSD->CPU promotions complete (SSD below-hits have no static cpu_hashes).
+    promoted_hashes: List[object] = field(default_factory=list)
 
     # Diagnostics / metrics.
     load_bytes: int = 0
@@ -43,8 +50,49 @@ class LayerwiseLoadPlan:
 
     @property
     def is_complete(self) -> bool:
-        return self.loaded_upto >= self.num_layers - 1
+        return self.ready_upto() >= self.num_layers - 1
 
     @property
     def has_pending_layers(self) -> bool:
-        return self.loaded_upto < self.num_layers - 1
+        return self.ready_upto() < self.num_layers - 1
+
+    def ready_upto(self) -> int:
+        """Highest layer whose KV is fully resident in GPU memory.
+
+        Staged plans gate compute on the CPU->GPU chain (``loaded_upto``).
+        GDS plans with SSD hits gate compute on the direct-read chain
+        (``ssd_loaded_upto``) when there are no CPU hits; mixed
+        CPU+GDS plans still gate on ``loaded_upto`` because the CPU->GPU
+        chain is the lagging GPU-side writer (it is gated on
+        ``ssd_loaded_upto`` by the scheduler, mirroring staged semantics).
+        """
+        if self.is_gds and not self.cpu_hashes:
+            return self.ssd_loaded_upto
+        return self.loaded_upto
+
+    def __post_init__(self) -> None:
+        # CPU-tier hits always stage through host memory (CPU->GPU chain)
+        # regardless of the SSD transport; GDS only changes SSD->GPU reads.
+        if not self.promoted_hashes and self.cpu_hashes:
+            self.promoted_hashes = list(self.cpu_hashes)
+
+    @property
+    def is_gds(self) -> bool:
+        return self.transport == "gds"
+
+    def add_promoted(self, hashes: List[object]) -> None:
+        """Record hashes whose CPU copies became available for CPU->GPU."""
+        for block_hash in hashes:
+            if block_hash not in self.promoted_hashes:
+                self.promoted_hashes.append(block_hash)
+
+    def drop_failed_ssd_hashes(self, failed: List[object]) -> None:
+        """Remove hashes whose SSD->CPU promotion failed from the SSD chain."""
+        if not failed:
+            return
+        failed_set = set(failed)
+        self.ssd_hashes = [
+            block_hash
+            for block_hash in self.ssd_hashes
+            if block_hash not in failed_set
+        ]

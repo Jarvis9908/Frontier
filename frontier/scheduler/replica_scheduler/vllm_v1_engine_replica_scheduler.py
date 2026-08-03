@@ -37,6 +37,7 @@ from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
     AnalyticalTierTransferPredictor,
 )
 from frontier.kv_cache_transfer.bandwidth_ledger import TransferBandwidthLedger
+from frontier.kv_cache_transfer.gds_io_budget import GdsIoBudget
 from frontier.kv_cache_transfer.ssd_gc_state import SsdGcState
 from frontier.kv_cache.domain_resolver import resolve_cache_domain_id
 from frontier.logger import get_cluster_logger
@@ -270,8 +271,13 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._multi_level_cache_domains: Dict[int, TieredCacheManager] = {}
         self._tier_transfer_predictor: Optional[AnalyticalTierTransferPredictor] = None
         self._tier_bandwidth_ledgers: Dict[int, TransferBandwidthLedger] = {}
+        self._gds_io_budgets: Dict[int, GdsIoBudget] = {}
         self._ssd_gc_states: Dict[int, SsdGcState] = {}
         self._multi_level_cache_async_load: bool = False
+        self._multi_level_cache_ssd_io_mode: str = "staged"
+        self._multi_level_cache_gds_supported: bool = True
+        self._multi_level_cache_gds_share_pcie: bool = False
+        self._gds_fallback_count = 0
         if (
             bool(getattr(self._config, "enable_prefix_caching", False))
             and self._cluster_type in (ClusterType.MONOLITHIC, ClusterType.PREFILL)
@@ -354,6 +360,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         self._tier_bandwidth_ledgers[domain_id] = (
                             TransferBandwidthLedger()
                         )
+                        self._gds_io_budgets[domain_id] = GdsIoBudget(
+                            pool_bytes=int(
+                                multi_level_cache_config.gds_buffer_pool_mb
+                                * (1024 * 1024)
+                            )
+                        )
                         self._ssd_gc_states[domain_id] = SsdGcState(
                             multi_level_cache_config,
                             capacity_bytes=(
@@ -368,6 +380,23 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         )
                     self._multi_level_cache_async_load = bool(
                         multi_level_cache_config.enable_async_load
+                    )
+                    self._multi_level_cache_ssd_io_mode = str(
+                        getattr(
+                            multi_level_cache_config, "ssd_io_mode", "staged"
+                        )
+                    )
+                    self._multi_level_cache_gds_supported = bool(
+                        getattr(
+                            multi_level_cache_config, "gds_supported", True
+                        )
+                    )
+                    self._multi_level_cache_gds_share_pcie = bool(
+                        getattr(
+                            multi_level_cache_config,
+                            "gds_share_pcie_with_cpu",
+                            False,
+                        )
                     )
                     self._multi_level_cache_layerwise_load = bool(
                         getattr(
@@ -416,6 +445,36 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
     ) -> Optional[TransferBandwidthLedger]:
         return self._tier_bandwidth_ledgers.get(int(domain_id))
 
+    def _gds_budget_for_domain(
+        self, domain_id: int
+    ) -> Optional[GdsIoBudget]:
+        return self._gds_io_budgets.get(int(domain_id))
+
+    def _ssd_transport_for_domain(self, domain_id: int) -> str:
+        """Resolve the SSD tier transport for a cache domain.
+
+        ``"gds"`` only when configured and the filesystem supports it;
+        otherwise ``"staged"`` (callers that issue transfers count fallbacks
+        explicitly so the metric reflects transfer events, not lookups).
+        """
+        if self._multi_level_cache_ssd_io_mode != "gds":
+            return "staged"
+        if self._multi_level_cache_gds_supported:
+            return "gds"
+        return "staged"
+
+    def _gds_ledger_link(self, direction: str) -> str:
+        """Bandwidth ledger link for a GDS transfer.
+
+        GDS DMA and GPU<->CPU copies share the PCIe fabric; when
+        ``gds_share_pcie_with_cpu`` is enabled both are modeled on the
+        ``"cpu"`` link, otherwise GDS gets dedicated ``gds_read`` /
+        ``gds_write`` links.
+        """
+        if self._multi_level_cache_gds_share_pcie:
+            return "cpu"
+        return "gds_read" if direction == "read" else "gds_write"
+
     def get_ssd_gc_state(self, domain_id: int) -> Optional[SsdGcState]:
         """Return the per-domain SSD GC state machine (None when disabled)."""
         return self._ssd_gc_states.get(int(domain_id))
@@ -425,7 +484,10 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         ledger = self._tier_ledger_for_domain(domain_id)
         if ledger is None:
             return
-        link = "ssd_read" if direction == "read" else "ssd_write"
+        if self._ssd_transport_for_domain(domain_id) == "gds":
+            link = self._gds_ledger_link(direction)
+        else:
+            link = "ssd_read" if direction == "read" else "ssd_write"
         ledger.end(link)
 
     def record_ssd_gc_wait(
@@ -1337,7 +1399,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             self._pending_kv_transfer_requests.discard(request.id)
 
     def _free_request_resources(self, request: Request) -> None:
-        self._layerwise_load_plans.pop(request.id, None)
+        plan = self._layerwise_load_plans.pop(request.id, None)
+        if plan is not None:
+            self._cancel_layerwise_load_plan(plan)
         self._pending_multi_level_load_requests.discard(request.id)
         self._pending_multi_level_load_plans.pop(request.id, None)
         for batch_id in list(self._layerwise_waiting_batches.keys()):
@@ -1373,6 +1437,51 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             self._sync_prefix_cache_allocation_state()
             return
         self.free(request.id)
+
+    def _cancel_layerwise_load_plan(self, plan) -> None:
+        """Roll back an abandoned layerwise load plan.
+
+        When a request is freed before its layerwise load chain completed
+        (e.g. preemption), the lower-tier LOADING records and the GPU-side
+        pending gates must be reset; otherwise the hashes stay HIT_PENDING
+        forever and stall every later request that shares the prefix.
+        """
+        if (
+            not self._multi_level_cache_domains
+            or self._kv_cache_manager is None
+        ):
+            return
+        multi_level_cache = self._multi_level_cache_for_domain(plan.domain_id)
+        if multi_level_cache is None:
+            return
+        hashes = list(
+            dict.fromkeys(
+                list(plan.promoted_hashes)
+                + list(plan.cpu_hashes)
+                + list(plan.ssd_hashes)
+            )
+        )
+        if not hashes:
+            return
+        multi_level_cache.on_ssd_load_failed(hashes)
+        multi_level_cache.on_cpu_load_complete(
+            hashes,
+            num_layers=plan.num_layers,
+            success=False,
+        )
+        if plan.is_gds and plan.gds_in_flight_layers > 0:
+            budget = self._gds_budget_for_domain(plan.domain_id)
+            tier_cache = self._multi_level_cache_for_domain(plan.domain_id)
+            if budget is not None and tier_cache is not None:
+                per_layer_bytes = max(
+                    int(tier_cache.bytes_per_block)
+                    // max(int(plan.num_layers), 1),
+                    1,
+                ) * max(len(plan.ssd_hashes), 1)
+                budget.release(
+                    int(plan.gds_in_flight_layers) * per_layer_bytes
+                )
+        self._kv_cache_manager.on_load_complete(hashes, success=False)
 
     def _free_request_resources_by_id(self, request_id: int) -> None:
         request = self._find_request_by_id(request_id)
@@ -1545,12 +1654,21 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             )
             total_blocks += num_cpu_blocks
         if num_ssd_blocks > 0:
-            load_time_ms += self._tier_transfer_predictor.get_ssd_to_cpu_load_time_ms(
-                num_ssd_blocks, bytes_per_block
-            )
-            load_time_ms += self._tier_transfer_predictor.get_load_time_ms(
-                num_ssd_blocks, bytes_per_block
-            )
+            if self._ssd_transport_for_domain(
+                getattr(request, "cache_domain_id", 0)
+            ) == "gds":
+                load_time_ms += (
+                    self._tier_transfer_predictor.get_gds_load_time_ms(
+                        num_ssd_blocks, bytes_per_block
+                    )
+                )
+            else:
+                load_time_ms += self._tier_transfer_predictor.get_ssd_to_cpu_load_time_ms(
+                    num_ssd_blocks, bytes_per_block
+                )
+                load_time_ms += self._tier_transfer_predictor.get_load_time_ms(
+                    num_ssd_blocks, bytes_per_block
+                )
             total_blocks += num_ssd_blocks
         from frontier.kv_cache.tiered_cache_manager import KVCacheTier
 
@@ -2146,7 +2264,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             or self._cluster_type != ClusterType.MONOLITHIC
         ):
             return
-        store_time = float(time) if time is not None else 0.0
+            store_time = float(time) if time is not None else 0.0
         for request in batch.requests:
             hashes = self._kv_cache_manager.take_newly_cached_block_hashes(request)
             if not hashes:
@@ -2158,10 +2276,36 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 continue
             bytes_per_block = multi_level_cache.bytes_per_block
             if self._multi_level_cache_async_load:
-                for tier, link, duration_fn in (
-                    (KVCacheTier.CPU, "cpu", self._tier_transfer_predictor.get_store_time_ms),
-                    (KVCacheTier.SSD, "ssd_write", self._tier_transfer_predictor.get_ssd_store_time_ms),
+                ssd_transport = self._ssd_transport_for_domain(domain_id)
+                if (
+                    self._multi_level_cache_ssd_io_mode == "gds"
+                    and ssd_transport == "staged"
                 ):
+                    self._gds_fallback_count += 1
+                store_entries = [
+                    (
+                        KVCacheTier.CPU,
+                        "cpu",
+                        self._tier_transfer_predictor.get_store_time_ms,
+                        "staged",
+                    ),
+                    (
+                        KVCacheTier.SSD,
+                        "ssd_write",
+                        self._tier_transfer_predictor.get_ssd_store_time_ms,
+                        "staged",
+                    ),
+                ]
+                if ssd_transport == "gds" and multi_level_cache.is_tier_enabled(
+                    KVCacheTier.SSD
+                ):
+                    store_entries[1] = (
+                        KVCacheTier.SSD,
+                        self._gds_ledger_link("write"),
+                        self._tier_transfer_predictor.get_gds_store_time_ms,
+                        "gds",
+                    )
+                for tier, link, duration_fn, transport in store_entries:
                     if not multi_level_cache.is_tier_enabled(tier):
                         continue
                     storing = multi_level_cache.begin_store(hashes, tier)
@@ -2179,6 +2323,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                             "duration_ms": duration_ms,
                             "request_ids": [request.id],
                             "domain_id": domain_id,
+                            "transport": transport,
                         }
                     )
             else:
@@ -2211,26 +2356,43 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             KVCacheStoreStartEvent,
         )
 
-        events = [
-            KVCacheStoreStartEvent(
-                time,
-                replica_id,
-                dp_id,
-                cluster_type,
-                descriptor["tier"],
-                descriptor["hashes"],
-                descriptor["size_bytes"],
-                descriptor["duration_ms"],
-                descriptor["request_ids"],
-                descriptor.get("domain_id", 0),
+        events: List[Any] = []
+        deferred: List[Dict[str, Any]] = []
+        for descriptor in self._pending_multi_level_store_events:
+            transport = str(descriptor.get("transport", "staged"))
+            if transport == "gds":
+                budget = self._gds_budget_for_domain(
+                    descriptor.get("domain_id", 0)
+                )
+                if budget is not None and not budget.try_reserve(
+                    descriptor["size_bytes"]
+                ):
+                    deferred.append(descriptor)
+                    continue
+            events.append(
+                KVCacheStoreStartEvent(
+                    time,
+                    replica_id,
+                    dp_id,
+                    cluster_type,
+                    descriptor["tier"],
+                    descriptor["hashes"],
+                    descriptor["size_bytes"],
+                    descriptor["duration_ms"],
+                    descriptor["request_ids"],
+                    descriptor.get("domain_id", 0),
+                    transport,
+                )
             )
-            for descriptor in self._pending_multi_level_store_events
-        ]
-        self._pending_multi_level_store_events = []
+        self._pending_multi_level_store_events = deferred
         return events
 
     def on_multi_level_cache_store_complete(
-        self, hashes: List[object], tier, domain_id: int = 0, time: float = 0.0
+        self,
+        hashes: List[object],
+        tier,
+        domain_id: int = 0,
+        time: float = 0.0,
     ) -> List[Any]:
         """Finalize a lower-tier store and re-run admission so requests that
         were waiting on the now-READY blocks (HIT_PENDING) can proceed."""
@@ -2241,8 +2403,25 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             multi_level_cache.complete_store(hashes, tier)
         ledger = self._tier_ledger_for_domain(domain_id)
         if ledger is not None:
-            link = "cpu" if tier == KVCacheTier.CPU else "ssd_write"
+            if tier == KVCacheTier.CPU:
+                link = "cpu"
+            elif (
+                self._multi_level_cache_ssd_io_mode == "gds"
+                and self._ssd_transport_for_domain(domain_id) == "gds"
+            ):
+                link = self._gds_ledger_link("write")
+            else:
+                link = "ssd_write"
             ledger.end(link)
+        if tier == KVCacheTier.SSD and (
+            self._ssd_transport_for_domain(domain_id) == "gds"
+        ):
+            budget = self._gds_budget_for_domain(domain_id)
+            multi_level_cache = self._multi_level_cache_for_domain(domain_id)
+            if budget is not None and multi_level_cache is not None:
+                budget.release(
+                    len(hashes) * multi_level_cache.bytes_per_block
+                )
         if self._cluster_type == ClusterType.MONOLITHIC:
             return [
                 ReplicaScheduleEvent(
@@ -2267,7 +2446,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             return []
         events: List[Any] = []
         for request_id in list(self._pending_multi_level_load_requests):
-            plan = self._pending_multi_level_load_plans.pop(request_id, None)
+            plan = self._pending_multi_level_load_plans.get(request_id)
             if plan is None:
                 continue
             domain_id = int(plan.get("domain_id", 0))
@@ -2278,11 +2457,51 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             bytes_per_block = multi_level_cache.bytes_per_block
             cpu_hashes = plan["cpu_hashes"]
             ssd_hashes = plan["ssd_hashes"]
+            ssd_transport = self._ssd_transport_for_domain(domain_id)
+            if (
+                self._multi_level_cache_ssd_io_mode == "gds"
+                and ssd_transport == "staged"
+                and ssd_hashes
+            ):
+                self._gds_fallback_count += 1
+            cpu_concurrency = None
+            ssd_concurrency = None
+            ssd_segment = None
+            ssd_duration_ms = 0.0
             if cpu_hashes:
-                concurrency = ledger.begin("cpu")
-                duration_ms = self._tier_transfer_predictor.get_load_time_ms(
-                    len(cpu_hashes), bytes_per_block, concurrency
-                )
+                cpu_concurrency = ledger.begin("cpu")
+            if ssd_hashes:
+                if ssd_transport == "gds":
+                    size_bytes = len(ssd_hashes) * bytes_per_block
+                    budget = self._gds_budget_for_domain(domain_id)
+                    if budget is not None and not budget.try_reserve(
+                        size_bytes
+                    ):
+                        # Pool exhausted: keep the plan pending and retry on
+                        # the next schedule event (roll back CPU reservation).
+                        if cpu_concurrency is not None:
+                            ledger.end("cpu")
+                        continue
+                    ssd_segment = "ssd_to_gpu"
+                    ssd_link = self._gds_ledger_link("read")
+                    ssd_concurrency = ledger.begin(ssd_link)
+                    ssd_duration_ms = (
+                        self._tier_transfer_predictor.get_gds_load_time_ms(
+                            len(ssd_hashes), bytes_per_block, ssd_concurrency
+                        )
+                    )
+                else:
+                    ssd_segment = "ssd_to_cpu"
+                    ssd_concurrency = ledger.begin("ssd_read")
+                    ssd_duration_ms = (
+                        self._tier_transfer_predictor.get_ssd_to_cpu_load_time_ms(
+                            len(ssd_hashes),
+                            bytes_per_block,
+                            ssd_concurrency,
+                        )
+                    )
+            self._pending_multi_level_load_plans.pop(request_id, None)
+            if cpu_concurrency is not None:
                 events.append(
                     KVCacheLoadStartEvent(
                         time,
@@ -2293,17 +2512,15 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         "cpu_to_gpu",
                         cpu_hashes,
                         len(cpu_hashes) * bytes_per_block,
-                        duration_ms,
+                        self._tier_transfer_predictor.get_load_time_ms(
+                            len(cpu_hashes), bytes_per_block, cpu_concurrency
+                        ),
                         [request_id],
                         True,
                         domain_id,
                     )
                 )
-            if ssd_hashes:
-                concurrency = ledger.begin("ssd_read")
-                duration_ms = self._tier_transfer_predictor.get_ssd_to_cpu_load_time_ms(
-                    len(ssd_hashes), bytes_per_block, concurrency
-                )
+            if ssd_concurrency is not None:
                 events.append(
                     KVCacheLoadStartEvent(
                         time,
@@ -2311,10 +2528,10 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         dp_id,
                         cluster_type,
                         KVCacheTier.SSD,
-                        "ssd_to_cpu",
+                        ssd_segment,
                         ssd_hashes,
                         len(ssd_hashes) * bytes_per_block,
-                        duration_ms,
+                        ssd_duration_ms,
                         [request_id],
                         True,
                         domain_id,
@@ -2357,7 +2574,60 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 continue
             bytes_per_block = multi_level_cache.bytes_per_block
 
+            if plan.is_gds:
+                # GDS direct-read chain: strictly serial on the GDS link
+                # (mirror the staged SSD chain); each completed layer
+                # advances loaded_upto, which gates prefill compute.
+                if (
+                    plan.next_ssd_load_layer < plan.num_layers
+                    and plan.next_ssd_load_layer <= plan.ssd_loaded_upto + 1
+                ):
+                    layer_id = plan.next_ssd_load_layer
+                    per_layer_bytes = max(
+                        int(bytes_per_block) // max(int(plan.num_layers), 1),
+                        1,
+                    ) * len(plan.ssd_hashes)
+                    budget = self._gds_budget_for_domain(plan.domain_id)
+                    if budget is not None and not budget.try_reserve(
+                        per_layer_bytes
+                    ):
+                        continue
+                    plan.gds_in_flight_layers += 1
+                    plan.next_ssd_load_layer += 1
+                    link = self._gds_ledger_link("read")
+                    concurrency = ledger.begin(link)
+                    duration_ms = (
+                        self._tier_transfer_predictor.get_gds_layer_load_time_ms(
+                            len(plan.ssd_hashes),
+                            bytes_per_block,
+                            plan.num_layers,
+                            concurrency,
+                        )
+                    )
+                    events.append(
+                        KVCacheLoadStartEvent(
+                            time,
+                            replica_id,
+                            dp_id,
+                            cluster_type,
+                            KVCacheTier.SSD,
+                            "ssd_to_gpu",
+                            list(plan.ssd_hashes),
+                            len(plan.ssd_hashes) * bytes_per_block,
+                            duration_ms,
+                            [request_id],
+                            True,
+                            plan.domain_id,
+                            layer_id,
+                            plan.num_layers,
+                        )
+                    )
+                # Fall through to the CPU->GPU chain below: GDS plans with
+                # CPU-tier hits still stage those through host memory.
+
             if (
+                not plan.is_gds
+                and
                 plan.ssd_hashes
                 and plan.next_ssd_load_layer < plan.num_layers
                 and plan.next_ssd_load_layer <= plan.ssd_loaded_upto + 1
@@ -2399,9 +2669,13 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 or plan.next_cpu_load_layer > plan.ssd_loaded_upto
             ):
                 continue
+            hashes = list(plan.promoted_hashes)
+            if not hashes:
+                # SSD-promoted copies are not available yet; the SSD->CPU
+                # segment-end handler starts the CPU->GPU chain.
+                continue
             layer_id = plan.next_cpu_load_layer
             plan.next_cpu_load_layer += 1
-            hashes = list(plan.cpu_hashes or plan.ssd_hashes)
             concurrency = ledger.begin("cpu")
             duration_ms = self._tier_transfer_predictor.get_layer_load_time_ms(
                 len(hashes), bytes_per_block, plan.num_layers, concurrency
@@ -2438,7 +2712,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         multi_level_cache = self._multi_level_cache_for_domain(domain_id)
         if multi_level_cache is None:
             return
-        if segment == "ssd_to_cpu":
+        if segment in ("ssd_to_cpu", "ssd_to_gpu"):
             multi_level_cache.begin_ssd_load(hashes, num_layers=num_layers)
         elif segment == "cpu_to_gpu":
             # Layerwise CPU->GPU loads may read from a partially promoted CPU
@@ -2495,6 +2769,47 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 bytes_per_block=bytes_per_block,
                 gc_wait_ms=gc_wait_ms,
             )
+
+        if segment == "ssd_to_gpu":
+            multi_level_cache.on_gds_load_complete(hashes)
+            self._kv_cache_manager.on_load_complete(hashes, success=True)
+            if ledger is not None:
+                ledger.end(self._gds_ledger_link("read"))
+            budget = self._gds_budget_for_domain(domain_id)
+            if budget is not None:
+                budget.release(len(hashes) * bytes_per_block)
+            for request_id in request_ids:
+                request = self._find_request_by_id(request_id)
+                if request is not None:
+                    request.on_multi_level_cache_load(
+                        duration_ms / 1e3,
+                        float(start_time),
+                        len(hashes),
+                        len(hashes) * bytes_per_block,
+                    )
+                    if gc_wait_ms > 0:
+                        request.on_multi_level_cache_gc_wait(
+                            gc_wait_ms / 1e3, "load"
+                        )
+                self._pending_multi_level_load_requests.discard(request_id)
+            _log_frontier_vllm_v1_schedule_decision(
+                {
+                    "event": "multi_level_load_segment_end",
+                    "segment": segment,
+                    "request_ids": list(request_ids),
+                    "pending_after": sorted(
+                        self._pending_multi_level_load_requests
+                    ),
+                }
+            )
+            return [
+                ReplicaScheduleEvent(
+                    end_time,
+                    self._replica_id,
+                    self._cluster_type,
+                    self._dp_id,
+                )
+            ]
 
         if segment == "ssd_to_cpu":
             ok_hashes, failed_hashes = multi_level_cache.on_ssd_to_cpu_complete(
@@ -2608,6 +2923,136 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
 
         events: List[Any] = []
 
+        if segment == "ssd_to_gpu":
+            multi_level_cache.on_gds_load_complete(
+                hashes, layer_id=layer_id, num_layers=num_layers
+            )
+            if ledger is not None:
+                ledger.end(self._gds_ledger_link("read"))
+            budget = self._gds_budget_for_domain(domain_id)
+            if budget is not None:
+                per_layer_bytes = max(
+                    int(bytes_per_block) // max(int(num_layers), 1), 1
+                ) * len(hashes)
+                budget.release(per_layer_bytes)
+                gds_plan = self._layerwise_load_plans.get(request_ids[0])
+                if gds_plan is not None:
+                    gds_plan.gds_in_flight_layers = max(
+                        0, int(gds_plan.gds_in_flight_layers) - 1
+                    )
+            for request_id in request_ids:
+                request = self._find_request_by_id(request_id)
+                if request is not None:
+                    request.on_multi_level_cache_load(
+                        duration_ms / 1e3,
+                        float(start_time),
+                        len(hashes),
+                        len(hashes) * bytes_per_block,
+                    )
+                    if gc_wait_ms > 0:
+                        request.on_multi_level_cache_gc_wait(
+                            gc_wait_ms / 1e3, "load"
+                        )
+                plan = self._layerwise_load_plans.get(request_id)
+                if plan is None:
+                    continue
+                plan.ssd_loaded_upto = max(plan.ssd_loaded_upto, layer_id)
+                plan.load_bytes += len(hashes) * bytes_per_block
+                plan.load_time_s += duration_ms / 1e3
+                if plan.ready_upto() == 0 and plan.first_layer_ready_at == 0.0:
+                    plan.first_layer_ready_at = float(end_time)
+                    # Layer 0 unlock: re-run admission so the request can
+                    # enter a batch and its layer-0 compute overlaps the
+                    # remaining direct reads.
+                    events.append(
+                        ReplicaScheduleEvent(
+                            end_time,
+                            self._replica_id,
+                            self._cluster_type,
+                            self._dp_id,
+                        )
+                    )
+                if not plan.is_complete:
+                    next_layer = plan.next_ssd_load_layer
+                    if (
+                        next_layer < plan.num_layers
+                        and next_layer <= plan.ssd_loaded_upto + 1
+                    ):
+                        next_budget = self._gds_budget_for_domain(domain_id)
+                        next_per_layer = max(
+                            int(bytes_per_block)
+                            // max(int(num_layers), 1),
+                            1,
+                        ) * len(plan.ssd_hashes)
+                        if next_budget is not None and not next_budget.try_reserve(
+                            next_per_layer
+                        ):
+                            continue
+                        plan.gds_in_flight_layers += 1
+                        plan.next_ssd_load_layer = next_layer + 1
+                        link = self._gds_ledger_link("read")
+                        concurrency = (
+                            ledger.begin(link) if ledger is not None else 1
+                        )
+                        duration = (
+                            self._tier_transfer_predictor.get_gds_layer_load_time_ms(
+                                len(plan.ssd_hashes),
+                                bytes_per_block,
+                                plan.num_layers,
+                                concurrency,
+                            )
+                        )
+                        events.append(
+                            KVCacheLoadStartEvent(
+                                end_time,
+                                self._replica_id,
+                                self._dp_id,
+                                self._cluster_type,
+                                KVCacheTier.SSD,
+                                "ssd_to_gpu",
+                                list(plan.ssd_hashes),
+                                len(plan.ssd_hashes) * bytes_per_block,
+                                duration,
+                                [request_id],
+                                True,
+                                domain_id,
+                                next_layer,
+                                plan.num_layers,
+                            )
+                        )
+                else:
+                    self._kv_cache_manager.on_load_complete(
+                        hashes, success=True
+                    )
+                    self._layerwise_load_plans.pop(request_id, None)
+                    if request is not None:
+                        serial_time = max(
+                            plan.first_layer_ready_at - plan.registered_at, 0.0
+                        )
+                        request.set_layerwise_load_metrics(
+                            total_time=plan.load_time_s,
+                            serial_time=serial_time,
+                            pipeline_depth=plan.pipeline_depth,
+                        )
+                    self._layerwise_load_count += 1
+                    self._layerwise_layers_loaded += plan.num_layers
+                    overlap_s = max(plan.load_time_s - serial_time, 0.0)
+                    self._layerwise_max_overlap_ms = max(
+                        self._layerwise_max_overlap_ms, overlap_s * 1e3
+                    )
+                    events.append(
+                        ReplicaScheduleEvent(
+                            end_time,
+                            self._replica_id,
+                            self._cluster_type,
+                            self._dp_id,
+                        )
+                    )
+            events.extend(
+                self._resume_layerwise_waiting_batches(layer_id, end_time)
+            )
+            return events
+
         if segment == "ssd_to_cpu":
             ok_hashes, failed_hashes = multi_level_cache.on_ssd_to_cpu_complete(
                 hashes, layer_id=layer_id, num_layers=num_layers
@@ -2615,9 +3060,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             if ledger is not None:
                 ledger.end("ssd_read")
             if failed_hashes:
+                # Clear the GPU-side pending gate and un-pin the SSD copies so
+                # a later request can retry these hashes (recompute path).
                 self._kv_cache_manager.on_load_complete(
                     failed_hashes, success=False
                 )
+                multi_level_cache.on_ssd_load_failed(failed_hashes)
             for request_id in request_ids:
                 request = self._find_request_by_id(request_id)
                 if request is not None:
@@ -2636,14 +3084,29 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     plan.ssd_loaded_upto = max(
                         plan.ssd_loaded_upto, layer_id
                     )
-            if not ok_hashes:
-                return events
+                    plan.add_promoted(ok_hashes)
+                    plan.drop_failed_ssd_hashes(failed_hashes)
             for request_id in request_ids:
                 plan = self._layerwise_load_plans.get(request_id)
                 if plan is None:
                     continue
+                if not plan.ssd_hashes and not plan.promoted_hashes:
+                    # Every SSD->CPU promotion failed: abandon the plan so the
+                    # request is re-admitted and recomputes those blocks.
+                    self._layerwise_load_plans.pop(request_id, None)
+                    events.append(
+                        ReplicaScheduleEvent(
+                            end_time,
+                            self._replica_id,
+                            self._cluster_type,
+                            self._dp_id,
+                        )
+                    )
+                    continue
                 # Chain the next SSD layer (serial on the SSD read link).
                 if (
+                    plan.ssd_hashes
+                    and
                     plan.next_ssd_load_layer < plan.num_layers
                     and plan.next_ssd_load_layer <= plan.ssd_loaded_upto + 1
                 ):
@@ -2680,10 +3143,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     )
                 # Start the CPU->GPU transfer for the layer just promoted.
                 if (
+                    plan.promoted_hashes
+                    and
                     plan.next_cpu_load_layer < plan.num_layers
                     and plan.next_cpu_load_layer <= plan.loaded_upto + 1
                     and plan.next_cpu_load_layer <= plan.ssd_loaded_upto
-                    and plan.next_cpu_load_layer == layer_id
+                    and plan.next_cpu_load_layer <= layer_id + 1
                 ):
                     cpu_layer = plan.next_cpu_load_layer
                     plan.next_cpu_load_layer += 1
@@ -2692,7 +3157,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     )
                     cpu_duration = (
                         self._tier_transfer_predictor.get_layer_load_time_ms(
-                            len(plan.cpu_hashes),
+                            len(plan.promoted_hashes),
                             bytes_per_block,
                             plan.num_layers,
                             cpu_concurrency,
@@ -2706,8 +3171,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                             self._cluster_type,
                             KVCacheTier.CPU,
                             "cpu_to_gpu",
-                            list(ok_hashes),
-                            len(ok_hashes) * bytes_per_block,
+                            list(plan.promoted_hashes),
+                            len(plan.promoted_hashes) * bytes_per_block,
                             cpu_duration,
                             [request_id],
                             False,
@@ -2766,13 +3231,15 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             if (
                 next_layer < plan.num_layers
                 and next_layer <= plan.loaded_upto + 1
+                and next_layer <= plan.ssd_loaded_upto
+                and plan.promoted_hashes
             ):
                 plan.next_cpu_load_layer = next_layer + 1
                 concurrency = (
                     ledger.begin("cpu") if ledger is not None else 1
                 )
                 duration = self._tier_transfer_predictor.get_layer_load_time_ms(
-                    len(plan.cpu_hashes),
+                    len(plan.promoted_hashes),
                     bytes_per_block,
                     plan.num_layers,
                     concurrency,
@@ -2785,8 +3252,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         self._cluster_type,
                         KVCacheTier.CPU,
                         "cpu_to_gpu",
-                        list(plan.cpu_hashes),
-                        len(plan.cpu_hashes) * bytes_per_block,
+                        list(plan.promoted_hashes),
+                        len(plan.promoted_hashes) * bytes_per_block,
                         duration,
                         [request_ids[0]],
                         False,
@@ -2796,7 +3263,14 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     )
                 )
         else:
-            self._kv_cache_manager.on_load_complete(hashes, success=True)
+            self._kv_cache_manager.on_load_complete(
+                list(
+                    dict.fromkeys(
+                        list(plan.cpu_hashes) + list(plan.ssd_hashes)
+                    )
+                ),
+                success=True,
+            )
             self._layerwise_load_plans.pop(request_ids[0], None)
             request = self._find_request_by_id(request_ids[0])
             if request is not None:
@@ -2866,7 +3340,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             plan = self._layerwise_load_plans.get(request.id)
             if plan is None:
                 continue
-            if plan.loaded_upto < int(layer_id):
+            if plan.ready_upto() < int(layer_id):
                 return False
         return True
 
@@ -2952,9 +3426,16 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         ):
             entry = dict(multi_level_cache.make_stats())
             entry["domain_id"] = int(domain_id)
+            entry["ssd_io_mode"] = str(self._multi_level_cache_ssd_io_mode)
+            entry["gds_supported"] = bool(
+                self._multi_level_cache_gds_supported
+            )
             ledger = self._tier_ledger_for_domain(domain_id)
             if ledger is not None:
                 entry["bandwidth_contention_peak"] = ledger.make_stats()
+            gds_budget = self._gds_io_budgets.get(domain_id)
+            if gds_budget is not None:
+                entry["gds_io_budget"] = gds_budget.make_stats()
             gc_state = self._ssd_gc_states.get(domain_id)
             if gc_state is not None and gc_state.enable_gc:
                 gc_stats = gc_state.make_stats()
@@ -2989,6 +3470,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             "layerwise_load_count": self._layerwise_load_count,
             "layerwise_layers_loaded": self._layerwise_layers_loaded,
             "layerwise_max_overlap_ms": self._layerwise_max_overlap_ms,
+            "gds_fallback_count": self._gds_fallback_count,
         }
         if aggregated_gc:
             result["ssd_gc"] = {
@@ -4272,6 +4754,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             else deque(self._get_sorted_waiting_queue())
         )
         skipped_waiting_requests: deque[Request] = deque()
+        layerwise_skipped_requests: deque[Request] = deque()
 
         self._current_iteration_token_budget = token_budget
         while waiting_queue and token_budget > 0:
@@ -4306,12 +4789,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         }
                     )
                     waiting_queue.popleft()
-                    skipped_waiting_requests.append(request)
+                    layerwise_skipped_requests.append(request)
                     continue
                 if layerwise_plan.admitted:
                     # Defensive: admitted requests should not reappear here.
                     waiting_queue.popleft()
-                    skipped_waiting_requests.append(request)
+                    layerwise_skipped_requests.append(request)
                     continue
                 if layerwise_plan.num_new_tokens > token_budget:
                     waiting_queue.popleft()
@@ -4501,6 +4984,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         cpu_hashes=list(cpu_hashes),
                         ssd_hashes=list(ssd_hashes),
                         domain_id=int(request.cache_domain_id),
+                        transport=self._ssd_transport_for_domain(
+                            int(request.cache_domain_id)
+                        ),
                         num_layers=layerwise_num_layers,
                         num_new_tokens=int(num_new_tokens),
                         prefix_cached_tokens=int(prefix_cached_tokens),
@@ -4516,7 +5002,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     self._layerwise_load_plans[request.id] = plan
                     request.multi_level_cache_load_accounted_in_timeline = True
                     waiting_queue.popleft()
-                    skipped_waiting_requests.append(request)
+                    layerwise_skipped_requests.append(request)
                     _log_frontier_vllm_v1_schedule_decision(
                         {
                             "event": "layerwise_load_plan_registered",
@@ -4643,13 +5129,23 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
 
         # vLLM parity for skipped waiting requests:
         # prepend skipped queue back to waiting queue.
-        if skipped_waiting_requests:
+        if skipped_waiting_requests or layerwise_skipped_requests:
             if self._scheduling_policy == "priority":
-                merged_requests = list(waiting_queue) + list(skipped_waiting_requests)
+                merged_requests = (
+                    list(layerwise_skipped_requests)
+                    + list(waiting_queue)
+                    + list(skipped_waiting_requests)
+                )
                 waiting_queue = deque(
                     sorted(merged_requests, key=lambda r: (r.priority, r.arrived_at))
                 )
             else:
+                # Requests with an in-flight layerwise load are re-inserted at
+                # the FRONT of the queue (they were only skipped so the load
+                # overlaps other work; their reserved GPU blocks cannot be
+                # released, and appending them to the tail would let later
+                # arrivals overtake them and stall admission forever).
+                waiting_queue.extendleft(reversed(layerwise_skipped_requests))
                 waiting_queue.extend(skipped_waiting_requests)
 
         self._set_waiting_queues_from_ordered_requests(list(waiting_queue))
