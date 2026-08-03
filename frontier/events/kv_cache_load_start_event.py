@@ -59,9 +59,10 @@ class KVCacheLoadStartEvent(BaseEvent):
             self._replica_id, self._dp_id
         )
 
-        # SSD GC service model: only the ssd_to_cpu segment contends with GC.
+        # SSD GC service model: the SSD medium is shared by both staged
+        # (ssd_to_cpu) and GDS (ssd_to_gpu) read segments.
         gc_state = None
-        if self._segment == "ssd_to_cpu":
+        if self._segment in ("ssd_to_cpu", "ssd_to_gpu"):
             get_state = getattr(
                 replica_scheduler, "get_ssd_gc_state", lambda domain: None
             )

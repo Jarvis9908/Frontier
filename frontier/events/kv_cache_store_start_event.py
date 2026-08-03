@@ -25,6 +25,7 @@ class KVCacheStoreStartEvent(BaseEvent):
         transfer_time_ms: float,
         request_ids: List[int],
         domain_id: int = 0,
+        transport: str = "staged",
     ) -> None:
         super().__init__(time, EventType.KV_CACHE_STORE_START)
         self._replica_id = replica_id
@@ -36,6 +37,7 @@ class KVCacheStoreStartEvent(BaseEvent):
         self._transfer_time_ms = float(transfer_time_ms)
         self._request_ids = list(request_ids)
         self._domain_id = int(domain_id)
+        self._transport = str(transport)
 
     def handle_event(
         self,
@@ -77,6 +79,7 @@ class KVCacheStoreStartEvent(BaseEvent):
                     actual_ms,
                     self._request_ids,
                     wait_ms,
+                    self._transport,
                 )
 
             queued, end_time, gc_wait_ms, fired_pass = gc_state.plan_io(
@@ -111,6 +114,7 @@ class KVCacheStoreStartEvent(BaseEvent):
                 duration_ms=self._transfer_time_ms,
                 request_ids=self._request_ids,
                 domain_id=self._domain_id,
+                transport=self._transport,
             )
 
         if queued:
@@ -135,6 +139,7 @@ class KVCacheStoreStartEvent(BaseEvent):
                 (end_time - self.time) * 1e3,
                 self._request_ids,
                 gc_wait_ms,
+                self._transport,
             )
         ]
 
@@ -154,4 +159,5 @@ class KVCacheStoreStartEvent(BaseEvent):
             "transfer_time_ms": self._transfer_time_ms,
             "request_ids": self._request_ids,
             "domain_id": self._domain_id,
+            "transport": self._transport,
         }

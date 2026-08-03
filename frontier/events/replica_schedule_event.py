@@ -103,6 +103,17 @@ class ReplicaScheduleEvent(BaseEvent):
                     self._cluster_type,
                 )
             )
+        # Deferred GDS stores (GPU pool exhausted at batch end) are retried
+        # on every schedule event so they do not wait for the next batch end.
+        if hasattr(replica_scheduler, "take_pending_multi_level_store_events"):
+            load_events.extend(
+                replica_scheduler.take_pending_multi_level_store_events(
+                    self.time,
+                    self._replica_id,
+                    self._dp_id,
+                    self._cluster_type,
+                )
+            )
 
         # if there are no batches, we return an empty list
         if not self._batches:

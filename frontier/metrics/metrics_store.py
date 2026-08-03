@@ -370,6 +370,9 @@ class MetricsStore:
             "load_time_ms": 0.0,
             "ssd_store_count": 0,
             "ssd_load_count": 0,
+            "gds_store_count": 0,
+            "gds_load_count": 0,
+            "gds_fallback_count": 0,
         }
         self._multi_level_cache_span_seq = 0
         self._multi_level_cache_final_stats: Optional[dict] = None
@@ -2290,6 +2293,12 @@ class MetricsStore:
                 "ssd_store_count": multi_level_cache_metrics["ssd_store_count"],
                 "ssd_load_count": multi_level_cache_metrics["ssd_load_count"],
             }
+            for gds_key in (
+                "gds_store_count",
+                "gds_load_count",
+            ):
+                if multi_level_cache_metrics[gds_key] > 0:
+                    stats_block[gds_key] = multi_level_cache_metrics[gds_key]
             final_stats = self._multi_level_cache_final_stats or {}
             per_tier = {}
             for tier in ("cpu", "ssd"):
@@ -2327,6 +2336,9 @@ class MetricsStore:
             ):
                 if final_stats.get(layerwise_key):
                     stats_block[layerwise_key] = final_stats[layerwise_key]
+            fallback_count = int(final_stats.get("gds_fallback_count", 0) or 0)
+            if fallback_count > 0:
+                stats_block["gds_fallback_count"] = fallback_count
             gc_stats = final_stats.get("ssd_gc")
             if gc_stats and int(gc_stats.get("ssd_gc_count", 0) or 0) > 0:
                 stats_block["ssd_gc"] = gc_stats
@@ -4756,6 +4768,7 @@ class MetricsStore:
         tier: str = "cpu",
         domain_id: int = 0,
         gc_wait_ms: float = 0.0,
+        transport: str = "staged",
     ) -> None:
         """Record a write-through store into a lower tier (phase 1: CPU)."""
         if not self._config.write_metrics:
@@ -4766,10 +4779,13 @@ class MetricsStore:
         self._multi_level_cache_metrics["store_failure_count"] += int(failure_count)
         if tier == "ssd":
             self._multi_level_cache_metrics["ssd_store_count"] += 1
+        if transport == "gds":
+            self._multi_level_cache_metrics["gds_store_count"] += 1
 
         if self._trace_recorder is not None:
             attrs = {
                 "tier": tier,
+                "transport": str(transport),
                 "direction": "store",
                 "blocks": len(hashes),
                 "bytes": int(size_bytes),
@@ -4834,11 +4850,16 @@ class MetricsStore:
             self._multi_level_cache_metrics["load_bytes"] += int(size_bytes)
             if tier == "ssd":
                 self._multi_level_cache_metrics["ssd_load_count"] += 1
+            if segment == "ssd_to_gpu":
+                self._multi_level_cache_metrics["gds_load_count"] += 1
 
         if self._trace_recorder is not None:
             attrs = {
                 "tier": tier,
                 "segment": segment,
+                "transport": (
+                    "gds" if segment == "ssd_to_gpu" else "staged"
+                ),
                 "direction": "load",
                 "blocks": len(hashes),
                 "bytes": int(size_bytes),

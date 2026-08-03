@@ -26,6 +26,7 @@ class KVCacheStoreEndEvent(BaseEvent):
         transfer_time_ms: float = 0.0,
         request_ids: Optional[List[int]] = None,
         gc_wait_ms: float = 0.0,
+        transport: str = "staged",
     ) -> None:
         super().__init__(time, EventType.KV_CACHE_STORE_END)
         self._replica_id = replica_id
@@ -39,6 +40,7 @@ class KVCacheStoreEndEvent(BaseEvent):
         self._transfer_time_ms = float(transfer_time_ms)
         self._request_ids = list(request_ids or [])
         self._gc_wait_ms = float(gc_wait_ms)
+        self._transport = str(transport)
 
     def handle_event(
         self,
@@ -66,6 +68,7 @@ class KVCacheStoreEndEvent(BaseEvent):
                 tier=self._tier.value,
                 domain_id=self._domain_id,
                 gc_wait_ms=self._gc_wait_ms,
+                transport=self._transport,
             )
             record_wait = getattr(
                 replica_scheduler, "record_ssd_gc_wait", None
@@ -141,4 +144,5 @@ class KVCacheStoreEndEvent(BaseEvent):
             result["transfer_time_ms"] = self._transfer_time_ms
             result["gc_wait_ms"] = self._gc_wait_ms
             result["request_ids"] = self._request_ids
+        result["transport"] = self._transport
         return result
