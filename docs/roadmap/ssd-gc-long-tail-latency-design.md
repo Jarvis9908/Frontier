@@ -639,6 +639,118 @@ stall ≈ valid_bytes / gc_copy_bw + fixed_overhead
 - 可选对接：`scripts/calibrate_ssd_gc_theory.py` 调用 MQSim/SimpleSSD 离线生成参数表，
   再喂给 Frontier（"半理论"标定路径）。
 
+### 6.7 结合项目现状评估：可行的理论仿真方式（推荐方案）
+
+#### 6.7.1 输入约束盘点
+
+当前项目对 SSD 只有以下确定信息，无任何实测数据：
+
+- 每 cache domain 的容量：`ssd_capacity_gb`（实际按 block 粒度折算为
+  `capacity_bytes = num_ssd_blocks × bytes_per_block`）；
+- 理论峰值带宽：`gpu_to_ssd_bandwidth_gbps` / `cpu_to_ssd_bandwidth_gbps`
+  （默认 7.0 Gbps），经 `bandwidth_efficiency`（默认 0.8）折算为有效带宽；
+- 超配比例 `overprovisioning_ratio`（默认 0.2）与可选 `write_amplification` 覆盖。
+
+已有且验证过的机制：事件驱动 DES + `SsdGcState` 状态机 + metrics/trace/check
+全链路。结论：**在"只有理论峰值带宽和容量"约束下，理论仿真可以成立，且不需要
+引入外部 FTL 仿真器**；关键是让所有 `gc_*` 参数由同一套闭式理论自洽推导，并把
+不可推导的不确定性收敛到少数几个三档假设上。
+
+#### 6.7.2 现状默认值的不自洽点（理论模式必须先修正）
+
+现有 `structured_jitter` 用**整盘**有效页做单次 pass 拷贝量：
+
+```text
+valid_bytes = capacity × (1 - u)
+stall = valid_bytes / copy_bw
+```
+
+而 WA 理论要求的是**触发间隔内的增量拷贝量**：
+
+```text
+每次主机写 1 字节 → GC 拷贝 (WA - 1) 字节（稳态、均匀失效）
+单次 pass 拷贝量 B_gc = (WA - 1) × 触发间隔主机写 T
+```
+
+两者尺度不一致，举例（P = 8 GiB，OP = 0.2 → u = 0.8，WA = 5）：
+
+- 现有阈值 `T = OP×P×WA = 8 GiB`，理论对应 pass 拷贝量 `(WA-1)×T = 32 GiB`，
+  超过整盘容量，说明"单次 pass"语义下阈值取值不合理；
+- 现有 structured 默认只拷贝 `capacity×(1-u) = 1.6 GiB`，按 `gc_copy_bandwidth_gbps=2`
+  折算 stall ≈ 6.4 s，远超文献长尾量级（几十~上百 ms），且短仿真内 8 GiB 阈值
+  几乎不会触发（所以示例必须用 `periodic` + 手动 stall 做机制验证）。
+
+修正原则：**T、B_gc、stall 三者必须满足同一守恒方程**：
+
+```text
+B_gc = (WA - 1) × T          # 拷贝量守恒
+stall = B_gc / copy_bw        # 时长由拷贝量与拷贝带宽决定
+```
+
+#### 6.7.3 推荐方案：theory 参数推导层（`gc_parameter_source="theory"`）
+
+在现有 DES 外部加一层**纯函数参数推导**：输入 `{P, B_peak, efficiency, u}` +
+少量假设档位，输出全部 `gc_*` 参数；`SsdGcState`、事件、指标、trace 机制不动。
+
+推导链：
+
+```text
+WA = write_amplification if > 0 else 1 / (1 - u)     # u = 缓存区填充率（有效数据/容量）
+B_eff = B_peak × bandwidth_efficiency                # 理论峰值 → 有效带宽
+copy_bw = B_eff × c                                  # c = GC 内部拷贝带宽占比
+B_gc   = 单次 pass 拷贝预算（三档，如 16 / 64 / 256 MiB）
+T      = B_gc / (WA - 1)                             # write_volume 触发阈值（主机写）
+stall_base = B_gc / copy_bw                          # 结构化基值
+r      = max(1 - c, r_min)                           # degraded 服务降速比，与 c 联动
+stall ~ lognormal(ln(stall_base), sigma)             # jitter 只表达尾部不确定性
+```
+
+三档假设（low / base / high）：
+
+| 假设 | low | base | high | 含义 |
+| --- | --- | --- | --- | --- |
+| 填充率 u | 0.7 | 0.8 | 0.9 | 缓存区有效数据占比（WA ≈ 3.3/5/10） |
+| GC 带宽占比 c | 0.2 | 0.35 | 0.5 | 活跃期 GC 占用设备带宽比例 |
+| 单次 pass 预算 B_gc | 16 MiB | 64 MiB | 256 MiB | 后台/前台 GC 粒度 |
+| jitter sigma | 0.5 | 1.0 | 1.5 | 尾部厚度（文献档） |
+
+推导示例（P = 1 TiB，B_eff = 0.7 GB/s，base 档 c = 0.35、B_gc = 64 MiB、u = 0.8）：
+
+```text
+WA = 5, copy_bw ≈ 0.245 GB/s, T ≈ 16 MiB,
+stall_base ≈ 273 ms, r ≈ 0.65
+```
+
+GC 频率由仿真中的 store 量自然产生（`write_volume` 每累计 T 触发一次），且
+**全局守恒可审计**：`sum(stall) × copy_bw ≈ (WA-1) × store_bytes`（±jitter），
+持续写压下的有效写吞吐上限 ≈ `B_eff / WA`。上述量级落入文献长尾范围，且与
+容量、带宽、写放大完全自洽。
+
+一致性审计（写入 metrics，随每次运行输出）：
+
+- `copy_bw < B_eff`（推导保证，仍显式断言）；
+- `gc_count ≈ store_bytes / T`（write_volume 模式）；
+- GC 总拷贝量守恒（见上）；`r = max(1-c, r_min)` 与 `gc_service_policy` 一致；
+- 输出固定携带 theory-only 标注 + 假设档位 + 推导中间量，禁止绝对尾值外推。
+
+#### 6.7.4 候选方案横向评估
+
+| 方案 | 当前数据下可行性 | 优点 | 局限 | 结论 |
+| --- | --- | --- | --- | --- |
+| A. 现状手动参数 DES（periodic + 手动 stall） | 可运行 | 机制验证清晰、回归稳定 | 参数与容量/带宽解耦，内部不自洽（§6.7.2），不可外推 | 保留作机制验证与回归 |
+| **B. theory 推导 DES（推荐）** | **高，可直接落地** | 自洽、可审计、复用已验证的事件/metrics/trace 链路，无新依赖，确定性 | sigma/粒度等仍为假设，结论限定 theory-only | **本次推荐** |
+| C. M/G/1 + server-vacation 解析叠加 | 可运行（独立脚本） | 可给平均时延/排队放大的闭式交叉验证 | 无 per-request TTFT、无 trace、无法表达 layerwise 重叠 | 作为验证工具，不替代 B |
+| D. MQSim / SimpleSSD / EagleTree 离线 FTL 仿真 | 低（缺设备内部参数与负载 trace） | 物理细节最全 | 需要通道/plane/GC 策略等内部参数，工具链重 | 未来"半理论"标定来源（§6.6） |
+| E. 进程内 mini-FTL（segment 回收模型） | 中（B 之后） | segment 粒度离散、GC 写回馈、u 可由仿真内生 | 中等实现成本 | B 验证有效后的 v2 |
+
+#### 6.7.5 结论
+
+在"只有理论峰值带宽和容量"约束下，最可行的是 **B：WA 闭式模型 + 设备级守恒
+推导全部 GC 参数**。它把不可实测的不确定性收敛到 3~4 个三档假设（u、c、B_gc、
+sigma）并做敏感性报告，同时保留 DES 的 per-request TTFT 与 Perfetto 可观测性；
+C 作为解析交叉验证，D 作为未来标定来源，E 作为后续升级路径。`explicit` 与
+`theory` 两模式共存：获得实测后只切换参数来源并替换数值即可，机制代码不变。
+
 ## 7. 路径规划
 
 ### M0：配置 + 状态机（无事件）
@@ -697,6 +809,23 @@ stall ≈ valid_bytes / gc_copy_bw + fixed_overhead
 
 - 矩阵全部跑通；指标齐全（TTFT p50/p95/p99、gc_wait、queue depth、store defer）；
 - 结果输出自带 theory-only 标注；回归门全绿。
+
+### M4：theory 参数推导模式（可选，按 §6.7）
+
+交付：
+
+- `gc_parameter_source: "explicit" | "theory"`（默认 `explicit`，行为不变）；
+- `SsdGcState` 增加 `derive_theory_parameters` 纯函数 + 一致性审计（守恒断言）；
+- metrics/trace 输出推导中间量与假设档位；
+- 单测：推导正确性、守恒校验、三档敏感性；
+- 示例脚本支持 `GC_PARAMETER_SOURCE=theory`。
+
+验收：
+
+- `explicit` 模式全量回归（字节级不变）；
+- `theory` 模式下 GC 次数与 stall 符合推导，守恒审计成立；
+- Perfetto 可见 GC span 且 TTFT 影响与理论区间一致；
+- 输出固定带 theory-only 标注。
 
 ## 8. 验证方案
 
