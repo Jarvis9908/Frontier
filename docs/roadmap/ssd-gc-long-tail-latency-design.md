@@ -862,7 +862,10 @@ write_volume 永远不会触发 GC**。因此"会不会触发"完全取决于
 - 矩阵全部跑通；指标齐全（TTFT p50/p95/p99、gc_wait、queue depth、store defer）；
 - 结果输出自带 theory-only 标注；回归门全绿。
 
-### M4：theory 参数推导模式（可选，按 §6.7）
+### M4：theory 参数推导模式（已实现）
+
+独立详细设计、实现与验证见
+[`ssd-gc-theory-mode-design.md`](./ssd-gc-theory-mode-design.md)。
 
 交付：
 
@@ -996,3 +999,4 @@ examples/architecture/co-location/offline/dense_layerwise_prefix_caching.sh  # S
 - 测量与建模工具：[SSD-iq: Uncovering the Hidden Side of SSD Performance (VLDB 2025)](https://www.vldb.org/pvldb/vol18/p4295-haas.pdf)；
 - GC 排队放大：[GC Bypass: Decoupling GC from the Flash Translation Layer to Eliminate GC-Induced
   Long-Tail Latency Inside SSD (FITEE 2025)](https://www.fitee.zjujournals.com/en/article/doi/10.1631/ENG.ITEE.2025.0152/)。
+- M4 独立设计：[`ssd-gc-theory-mode-design.md`](./ssd-gc-theory-mode-design.md)。

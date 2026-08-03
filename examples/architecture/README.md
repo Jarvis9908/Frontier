@@ -4,6 +4,7 @@
 
 | Date       | Summary of Changes |
 |------------|--------------------|
+| 2026-08-03 | Added SSD GC long-tail recipes: explicit periodic mechanism demo and theory-derived parameter source (occupancy trigger) demo. |
 | 2026-07-05 | Added profiling-independent dummy smoke matrix runner documentation. |
 | 2026-06-22 | Removed legacy split-decode terminology from the public PDD surface. |
 | 2026-06-14 | Added PDD pd-disaggregation script list, configuration contract, and validation criteria for local PR preparation. |
@@ -28,6 +29,8 @@ This directory contains one-click architecture entrypoints for Frontier's releas
 | `co-location/offline/moe_spec_dec.sh` | Offline MoE Speculative Decoding / MTP | Speculative Decoding / MTP enabled; uses `decode_cuda_graph_mode=none` to avoid the current conflict |
 | `co-location/offline/moe_prefix_caching.sh` | Offline MoE Prefix Caching | Prefix Caching enabled with `examples/fixtures/prefix_cache_shared_session_trace.csv` |
 | `co-location/offline/dense_layerwise_prefix_caching.sh` | Offline dense Layerwise KV Load | Prefix Caching + multi-level cache with `enable_layerwise_load`; uses `examples/fixtures/prefix_cache_eviction_trace.csv` to force a CPU-tier hit; emits a structured trace for Perfetto verification |
+| `co-location/offline/dense_ssd_gc_prefix_caching.sh` | Offline dense SSD GC long-tail mechanism demo | Explicit periodic GC pass aligned onto an SSD below-hit load; GC on/off comparison and Perfetto trace |
+| `co-location/offline/dense_ssd_gc_theory_prefix_caching.sh` | Offline dense SSD GC theory parameter source | `gc_parameter_source=theory` with occupancy trigger on a tiny SSD cache; prints the theory audit and runs a GC-off control |
 | `co-location/online/dense_model_basic_online.sh` | Online dense co-location baseline | Mirrors dense offline settings with analytical backend and `--simulation_mode online` |
 | `co-location/online/moe_model_basic_online.sh` | Online MoE co-location baseline | Mirrors MoE offline settings with analytical backend and `--simulation_mode online` |
 | `co-location/online/thinking_mode_basic_online.sh` | Online Thinking Mode v1 co-location | Mirrors Thinking Mode offline settings with `--simulation_mode online` |
