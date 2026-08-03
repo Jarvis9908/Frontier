@@ -105,7 +105,13 @@ copies of prefix-cache blocks:
   lower tier of its cache domain (fan-out store at batch end).
 - **Read**: lookups proceed GPU -> CPU -> SSD; CPU hits load directly to GPU,
   SSD hits use a two-stage `SSD -> CPU -> GPU` promotion that also refreshes
-  the CPU copy.
+  the CPU copy. With `ssd_io_mode=gds` (GPUDirect Storage, default off), SSD
+  hits are single-segment `SSD -> GPU` DMA reads and stores are direct
+  `GPU -> SSD` writes: no host-memory staging and no CPU copy promotion.
+  GDS requires `ssd_capacity_gb > 0` and `enable_async_load=True`; when the
+  filesystem does not support GDS (`--no-analytical_multi_level_cache_config_gds_supported`),
+  transfers fall back to the staged two-segment path and are counted in
+  `gds_fallback_count`.
 - **Bandwidth**: concurrent transfers on the same link (PCIe, SSD read, SSD
   write) share bandwidth (`enable_bandwidth_contention`, default on);
   `bandwidth_efficiency` converts theoretical peaks to effective bandwidth.
@@ -132,10 +138,14 @@ Configuration: `--multi_level_cache_config_type analytical` plus
 `--analytical_multi_level_cache_config_*` flags (see `docs/cli/README.md`),
 including `--analytical_multi_level_cache_config_enable_layerwise_load`,
 `--analytical_multi_level_cache_config_load_pipeline_depth`, and
-`--analytical_multi_level_cache_config_load_compute_interference_factor`.
+`--analytical_multi_level_cache_config_load_compute_interference_factor`,
+plus the GDS transport family (`ssd_io_mode`, `gds_read/write_bandwidth_gbps`,
+`gds_buffer_pool_mb`, etc.).
 Design and phase documents: `docs/roadmap/multi-level-kv-cache-design.md`
 and `docs/roadmap/multi-level-kv-cache-phase*.md`; layerwise design and
-verification: `docs/roadmap/layerwise-kv-load-design.md`.
+verification: `docs/roadmap/layerwise-kv-load-design.md`; GDS design:
+`docs/roadmap/gds-multi-level-cache-design.md` and
+`docs/roadmap/gds-multi-level-cache-phase*.md`.
 
 ## Repository Layout
 

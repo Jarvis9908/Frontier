@@ -191,6 +191,28 @@ machine's local CPU/SSD):
 | `--analytical_multi_level_cache_config_store_threshold` | Minimum lookup count before a block is written through (default 1). |
 | `--analytical_multi_level_cache_config_gpu_to_ssd_bandwidth_gbps` | SSD sequential-write theoretical peak. |
 | `--analytical_multi_level_cache_config_cpu_to_ssd_bandwidth_gbps` | SSD sequential-read theoretical peak. |
+| `--analytical_multi_level_cache_config_ssd_io_mode staged\|gds` | SSD tier I/O transport: `staged` (default; SSD->CPU->GPU two-segment loads) or `gds` (GPUDirect Storage direct single-segment SSD<->GPU DMA; requires `ssd_capacity_gb > 0` and `enable_async_load=True`). |
+| `--analytical_multi_level_cache_config_gds_read_bandwidth_gbps` | GDS NVMe->GPU direct-read theoretical peak (default 56.0 Gbps). |
+| `--analytical_multi_level_cache_config_gds_write_bandwidth_gbps` | GDS GPU->NVMe direct-write theoretical peak (default 28.0 Gbps). |
+| `--analytical_multi_level_cache_config_gds_read_latency_ms` | GDS direct-read fixed latency in ms (default 0.02). |
+| `--analytical_multi_level_cache_config_gds_write_latency_ms` | GDS direct-write fixed latency in ms (default 0.05). |
+| `--analytical_multi_level_cache_config_gds_alignment_bytes` | O_DIRECT alignment (default 4096; quantizes transfer size for duration only). |
+| `--analytical_multi_level_cache_config_gds_buffer_pool_mb` | Per-domain registered GPU pool in MiB (default 128); caps concurrent in-flight GDS bytes, larger transfers are chunked serially. |
+| `--analytical_multi_level_cache_config_gds_chunk_size_mb` | Explicit GDS chunk size (default 0 = pool-sized chunking only). |
+| `--analytical_multi_level_cache_config_gds_fallback_to_staged` | Fall back to the staged two-segment path when GDS is unsupported (default True). |
+| `--analytical_multi_level_cache_config_gds_supported` | Whether the filesystem supports GDS (default True); `--no-...` forces the staged fallback and counts `gds_fallback_count`. |
+| `--analytical_multi_level_cache_config_gds_share_pcie_with_cpu` | Share one PCIe bandwidth budget between GDS DMA and GPU<->CPU transfers (default False). |
+
+GDS verification workflow (see
+`examples/architecture/co-location/offline/dense_gds_prefix_caching.sh` and
+`dense_gds_only_prefix_caching.sh`):
+
+```bash
+bash examples/architecture/co-location/offline/dense_gds_only_prefix_caching.sh
+python -m frontier.trace check  outputs/examples/co-location/offline/dense_gds_only_prefix_caching
+python -m frontier.trace export outputs/examples/co-location/offline/dense_gds_only_prefix_caching --format perfetto
+# open <run_dir>/export/perfetto_trace.json in https://ui.perfetto.dev
+```
 
 Layerwise verification workflow (see
 `examples/architecture/co-location/offline/dense_layerwise_prefix_caching.sh`):
