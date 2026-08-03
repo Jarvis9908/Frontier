@@ -751,6 +751,58 @@ sigma）并做敏感性报告，同时保留 DES 的 per-request TTFT 与 Perfet
 C 作为解析交叉验证，D 作为未来标定来源，E 作为后续升级路径。`explicit` 与
 `theory` 两模式共存：获得实测后只切换参数来源并替换数值即可，机制代码不变。
 
+#### 6.7.6 结合 KV cache 实际场景的适用性修正（触发语义与 WA 取值）
+
+**触发与否的实证**：GC 写量计数器只累计真正完成的 SSD store。以当前示例
+（`dense_ssd_gc_prefix_caching_gc_off`）为证：整场 3 请求仅
+`store_bytes = 1024` B（`ssd_store_count = 2`），而 theory 推导的
+`write_volume` 阈值 T 至少为几 MiB（base 档 16 MiB）——**该负载下
+write_volume 永远不会触发 GC**。因此"会不会触发"完全取决于
+`累计 store 量 vs T`：短小负载不触发是诚实结果，而不是缺陷；审计输出必须
+显式给出 `expected_gc_count = store_bytes / T`，让用户知道未触发是负载不足
+还是参数档位问题。
+
+**KV cache 负载与经典随机覆盖模型的差异**：
+
+- KV store 是**追加/顺序写主导**：block 写一次、被读多次、LRU 淘汰后逻辑槽位
+  被覆盖（物理页失效累积）。低占用 + 低 churn 时 WA → 1；只有缓存区接近满且
+  持续换入换出时 WA 才接近 `1/(1-u)`。无条件取 `WA = 1/(1-u)` 会系统性高估
+  GC 频率与拷贝量。
+- 真实 FTL 的 GC 触发是**空闲空间/水位驱动**，不是字节数驱动：缓存区只有少量
+  数据时物理上几乎不需要前台 GC。纯 `write_volume` 在低占用时也会"按字节
+  强行触发"，与物理不符。
+- 仿真器已实时跟踪 SSD 占用：`TieredCacheManager.usage(SSD) =
+  ssd_used_blocks / ssd_capacity_blocks`，可直接作为水位触发输入，无需新状态。
+
+**修正后的推荐配置（theory v1.1）**：
+
+1. 新增 `occupancy` 触发语义（KV serving 场景默认）：
+
+   ```text
+   占用率 u(t) = TieredCacheManager.usage(SSD)
+   u(t) >= u_high 时触发 GC，持续到 u(t) <= u_low（高低水位回差）
+   B_gc = (u_high - u_low) × capacity_bytes
+   stall = B_gc / copy_bw（+ jitter）
+   ```
+
+   水位即理论档位（u_high ∈ {0.7, 0.8, 0.9}），与物理触发机制一致，且保证
+   缓存接近满时必然触发、低占用时自然不触发。
+2. `write_volume` 保留作工作量敏感性，但 WA 取三档敏感性
+   `{1.0, 1.5, 1/(1-u)}`（顺序追加 → 满盘 churn 最坏），不再把 `1/(1-u)`
+   作为唯一默认。
+3. 审计输出增加：`expected_gc_count`（write_volume）或水位轨迹
+   （occupancy）、`observed_store_bytes`、未触发原因分类
+   （负载不足 / 未达水位 / 参数档位过高）。
+4. `periodic` 仅保留为机制验证入口（确定性重叠 fixture 仍依赖它）。
+
+**适用性结论**：推荐的 DES + theory 推导结构对项目目的（观测 TTFT/整体服务
+性能受 GC 长尾影响）**适用**，但默认触发语义应从"纯 write_volume +
+`WA=1/(1-u)`"修正为 **occupancy 水位触发 + WA 低档（append 型）**，
+`write_volume + WA=1/(1-u)` 保留为最坏情况敏感性档。短小示例（如 3 请求
+1 KB store）在任何物理合理配置下都不会触发 GC；需要演示/验证 GC 行为时，
+应使用小容量 SSD + 高填充负载、显式调低水位/阈值（审计标注为假设），或
+`periodic` 机制验证，三者的输出边界必须在报告中区分。
+
 ## 7. 路径规划
 
 ### M0：配置 + 状态机（无事件）
@@ -816,6 +868,8 @@ C 作为解析交叉验证，D 作为未来标定来源，E 作为后续升级�
 
 - `gc_parameter_source: "explicit" | "theory"`（默认 `explicit`，行为不变）；
 - `SsdGcState` 增加 `derive_theory_parameters` 纯函数 + 一致性审计（守恒断言）；
+- 新增 `occupancy` 触发语义（高低水位，基于 `TieredCacheManager.usage(SSD)`）；
+- `write_volume` 的 WA 三档敏感性 `{1.0, 1.5, 1/(1-u)}`；
 - metrics/trace 输出推导中间量与假设档位；
 - 单测：推导正确性、守恒校验、三档敏感性；
 - 示例脚本支持 `GC_PARAMETER_SOURCE=theory`。
@@ -824,6 +878,7 @@ C 作为解析交叉验证，D 作为未来标定来源，E 作为后续升级�
 
 - `explicit` 模式全量回归（字节级不变）；
 - `theory` 模式下 GC 次数与 stall 符合推导，守恒审计成立；
+- occupancy 模式：低占用不触发、跨水位必触发，B_gc 与水位差一致；
 - Perfetto 可见 GC span 且 TTFT 影响与理论区间一致；
 - 输出固定带 theory-only 标注。
 
