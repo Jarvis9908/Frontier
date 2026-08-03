@@ -578,6 +578,67 @@ stall ≈ valid_bytes / gc_copy_bw + fixed_overhead
 - 禁止将 TTFT p999 等尾部数字表述为目标硬件预测；
 - 获得实测（fio 预条件化 + 延迟 trace）后，替换 `gc_*` 参数并重跑正式矩阵，结论升级为标定级。
 
+### 6.6 理论建模调研与成熟方案（无实测数据的支撑体系）
+
+调研结论：**理论模式可以运行（当前实现即 theory-only 模式），且"无实测如何推导参数"
+有成熟的三层理论体系与现成工具链支撑**，可以把手填 `gc_*` 参数升级为"少量设备参数 →
+自动推导 → 三档敏感性"的可审计流程。
+
+**第一层：GC 触发频率（写放大闭式模型）**
+
+- 写放大与超配的关系是 SSD 领域最成熟的理论结果之一：
+  - Hu et al. 的概率写放大模型（SYSTOR 2009，[ACM](https://dl.acm.org/doi/epdf/10.1145/1534530.1534544)）；
+  - Dayan / Bouganim / Bonnet 的闭式解（[Modelling and Managing SSD Write-amplification, arXiv 1504.00229](https://ar5iv.labs.arxiv.org/html/1504.00229)）：
+    均匀随机写下 `WA ≈ 1/(1-u)`（u 为用户空间占用比例），并给出 hot/cold 分区的改进；
+  - Bux & Iliadis 的 trim 模型（[IEEE 2017](https://ieeexplore.ieee.org/document/7897086)）。
+- 本项目已实现 `threshold = OP_bytes × WA`（`WA = 1/(1-u)` 或用户覆盖），与上述闭式模型一致；
+  后续可加"顺序写/随机写占比"修正（KV store 近似大块顺序写，WA 更接近 1）。
+
+**第二层：单次 GC stall（结构化 + 分布）**
+
+- 结构化：`stall ≈ valid_bytes / gc_copy_bw + overhead`（本项目已实现），
+  valid 比例 ≈ `1-u`，与 GC 拷贝活页的物理过程一致；
+- 尾部分布的量级有公开测量依据：FAST'17 TTFlash（GC 尾延迟随写负载 DWPD 变化，
+  [USENIX](https://www.usenix.org/sites/default/files/fast17_full_proceedings_interior.pdf)）、
+  FAST'21 Jiang et al.（持续写压下 GC 使 I/O 超 100ms，
+  [PDF](https://www.usenix.net/system/files/fast21-jiang.pdf)）；
+- lognormal 拟合是常见做法（本项目默认 mu=ln5、sigma=1.0 即来自此类文献量级）；
+  也可选 Pareto/Weibull 做尾厚度敏感性。
+
+**第三层：排队/服务放大（队列论）**
+
+- GC 对业务 I/O 的干扰可用 M/G/1 + server-vacation 建模：
+  - IBM 的 flash GC 排队分析（[RZ3801](https://dominoweb.draco.res.ibm.com/reports/RZ3801.pdf)）；
+  - 大规模 SSD 存储系统的随机建模（[arXiv 1303.4816](https://ar5iv.labs.arxiv.org/html/1303.4816)）；
+  - Silicon Motion 的 QoS 排队模型（[FMS 2023](https://www.siliconmotion.com/events/2023FMS/downloads/20230810_SSDS-304-1_Guanying-Wu.pdf)）。
+- 本项目 `full_block` = vacation 的极端（窗口内完全阻塞）、`degraded_bandwidth` = 降速服务，
+  两者正好覆盖该理论的两个典型假设；可选增加"队列长度/等待时间"的解析校验。
+
+**现成仿真工具链（无硬件也能产生参数表）**
+
+- [MQSim](https://www.usenix.org/system/files/conference/fast18/fast18-tavakkol.pdf)（FAST'18）：
+  FTL 全仿真（地址翻译、GC、wear-leveling、事务调度），可输出 GC 频率与延迟分布；
+- SimpleSSD、SSDsim、FEMU（FAST'18）等同级工具；
+- EagleTree（写放大论文使用的开源仿真器，[GitHub](https://github.com/ClydeProjects/EagleTree)）。
+- 用途：离线跑典型负载，生成"GC 间隔 × stall 分布"参数表，作为 Frontier `gc_*`
+  参数的**理论标定来源**（仍是仿真，但比手填系统化得多）。
+
+**KV offload 领域现状**
+
+- LMCache / vLLM / Dynamo 的 KV offload 均使用实测延迟分位数，未建模 SSD GC；
+  本项目在仿真器中显式建模 GC 长尾属于填补空白，theory 模式有独立价值。
+
+**建议落地的 theory 模式（后续实现）**
+
+- 新增 `gc_parameter_source: "explicit" | "theory"`（默认 `explicit` 保持现状）：
+  - 输入：SSD 容量、OP 比例、写放大（或自动 `WA=1/(1-u)`）、GC 拷贝带宽、
+    填充率档位（low/base/high）；
+  - 自动推导：触发阈值 = `OP_bytes × WA`；stall = `valid_bytes / copy_bw + overhead`
+    × lognormal jitter（按文献三档）；服务模式默认 degraded；
+  - 每次运行把输入假设与推导中间量写入 metrics（理论参数审计报告），输出仍标注 theory-only；
+- 可选对接：`scripts/calibrate_ssd_gc_theory.py` 调用 MQSim/SimpleSSD 离线生成参数表，
+  再喂给 Frontier（"半理论"标定路径）。
+
 ## 7. 路径规划
 
 ### M0：配置 + 状态机（无事件）
