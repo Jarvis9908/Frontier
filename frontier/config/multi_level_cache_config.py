@@ -170,6 +170,111 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
         default=0.1,
         metadata={"help": "CPU <-> SSD fixed latency in milliseconds."},
     )
+    # ------------------------------------------------------------------
+    # SSD I/O transport mode: "staged" (current behavior; SSD data always
+    # stages through host memory / page cache) or "gds" (GPUDirect Storage;
+    # NVMe DMA straight to/from GPU memory, single-segment loads). See
+    # docs/roadmap/gds-multi-level-cache-design.md.
+    # ------------------------------------------------------------------
+    ssd_io_mode: str = field(
+        default="staged",
+        metadata={
+            "help": (
+                "SSD tier I/O transport: 'staged' (SSD->CPU->GPU two-segment "
+                "loads, current behavior) or 'gds' (GPUDirect Storage direct "
+                "single-segment SSD<->GPU DMA; requires ssd_capacity_gb > 0 "
+                "and enable_async_load=True)."
+            ),
+            "choices": ["staged", "gds"],
+        },
+    )
+    gds_read_bandwidth_gbps: float = field(
+        default=56.0,
+        metadata={
+            "help": (
+                "GDS NVMe->GPU direct-read theoretical peak bandwidth in "
+                "Gbps (NVMe Gen4-class default; calibrate per deployment)."
+            )
+        },
+    )
+    gds_write_bandwidth_gbps: float = field(
+        default=28.0,
+        metadata={
+            "help": (
+                "GDS GPU->NVMe direct-write theoretical peak bandwidth in "
+                "Gbps (calibrate per deployment)."
+            )
+        },
+    )
+    gds_read_latency_ms: float = field(
+        default=0.02,
+        metadata={"help": "GDS direct-read fixed latency in milliseconds."},
+    )
+    gds_write_latency_ms: float = field(
+        default=0.05,
+        metadata={"help": "GDS direct-write fixed latency in milliseconds."},
+    )
+    gds_alignment_bytes: int = field(
+        default=4096,
+        metadata={
+            "help": (
+                "O_DIRECT alignment for GDS transfers; transfer sizes are "
+                "quantized up to this multiple for duration modeling only "
+                "(does not affect capacity accounting)."
+            )
+        },
+    )
+    gds_buffer_pool_mb: float = field(
+        default=128.0,
+        metadata={
+            "help": (
+                "Per-domain registered GPU buffer pool size in MiB "
+                "(LMCache gds_buffer_size default 128). Caps concurrent "
+                "in-flight GDS bytes; transfers larger than the pool are "
+                "modeled as serial chunks."
+            )
+        },
+    )
+    gds_chunk_size_mb: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Explicit GDS transfer chunk size in MiB. 0 = no explicit "
+                "chunking (transfers larger than gds_buffer_pool_mb are "
+                "chunked at the pool size)."
+            )
+        },
+    )
+    gds_fallback_to_staged: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "When gds_supported=False, fall back to the staged two-"
+                "segment SSD path instead of failing. Fallback transfers are "
+                "counted in gds_fallback_count."
+            )
+        },
+    )
+    gds_supported: bool = field(
+        default=True,
+        metadata={
+            "help": (
+                "Whether the cache filesystem supports GDS (nvidia-fs; "
+                "ext4/xfs). False forces the staged fallback in gds mode."
+            )
+        },
+    )
+    gds_share_pcie_with_cpu: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Model GDS DMA and GPU<->CPU transfers as sharing one PCIe "
+                "link budget (gds_read/gds_write contend with the 'cpu' "
+                "ledger link). Default False keeps staged/GDS links separate "
+                "(optimistic)."
+            )
+        },
+    )
     enable_compression: bool = field(
         default=False,
         metadata={"help": "Whether to apply compression to lower-tier transfers."},
@@ -437,6 +542,42 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
         _require_non_negative(self.gpu_to_ssd_latency_ms, "gpu_to_ssd_latency_ms")
         _require_positive(self.cpu_to_ssd_bandwidth_gbps, "cpu_to_ssd_bandwidth_gbps")
         _require_non_negative(self.cpu_to_ssd_latency_ms, "cpu_to_ssd_latency_ms")
+        if self.ssd_io_mode not in ("staged", "gds"):
+            raise ValueError(
+                "ssd_io_mode must be one of ('staged', 'gds'), "
+                f"got {self.ssd_io_mode!r}"
+            )
+        if self.ssd_io_mode == "gds":
+            if self.ssd_capacity_gb <= 0:
+                raise ValueError(
+                    "ssd_io_mode='gds' requires ssd_capacity_gb > 0 "
+                    "(GDS is a transport mode of the SSD tier); "
+                    f"got ssd_capacity_gb={self.ssd_capacity_gb}"
+                )
+            if not self.enable_async_load:
+                raise ValueError(
+                    "ssd_io_mode='gds' requires enable_async_load=True "
+                    "(GDS is modeled on the event-driven async path)"
+                )
+            if not self.gds_supported and not self.gds_fallback_to_staged:
+                raise ValueError(
+                    "ssd_io_mode='gds' with gds_supported=False requires "
+                    "gds_fallback_to_staged=True (no fallback path)"
+                )
+        _require_positive(self.gds_read_bandwidth_gbps, "gds_read_bandwidth_gbps")
+        _require_positive(self.gds_write_bandwidth_gbps, "gds_write_bandwidth_gbps")
+        _require_non_negative(self.gds_read_latency_ms, "gds_read_latency_ms")
+        _require_non_negative(self.gds_write_latency_ms, "gds_write_latency_ms")
+        if (
+            self.gds_alignment_bytes < 512
+            or (self.gds_alignment_bytes & (self.gds_alignment_bytes - 1)) != 0
+        ):
+            raise ValueError(
+                "gds_alignment_bytes must be a power of two >= 512, "
+                f"got {self.gds_alignment_bytes}"
+            )
+        _require_positive(self.gds_buffer_pool_mb, "gds_buffer_pool_mb")
+        _require_non_negative(self.gds_chunk_size_mb, "gds_chunk_size_mb")
         _require_at_least_one(self.compression_ratio, "compression_ratio")
         _require_positive(self.cache_domains_per_replica, "cache_domains_per_replica")
         if self.cache_domain_assignment not in (
