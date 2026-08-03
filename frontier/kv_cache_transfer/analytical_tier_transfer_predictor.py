@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -145,5 +146,119 @@ class AnalyticalTierTransferPredictor:
             per_layer_bytes,
             self._config.cpu_to_ssd_bandwidth_gbps,
             self._config.cpu_to_ssd_latency_ms,
+            concurrency,
+        )
+
+    # ------------------------------------------------------------------
+    # GDS (GPUDirect Storage) transport: single-segment SSD <-> GPU DMA.
+    # Transfer sizes are quantized up to gds_alignment_bytes (O_DIRECT);
+    # transfers larger than the registered GPU pool are modeled as serial
+    # chunks, each paying fixed latency (the pool caps in-flight bytes, so
+    # chunks of the same transfer never contend with each other).
+    # ------------------------------------------------------------------
+
+    @property
+    def is_gds_mode(self) -> bool:
+        return str(getattr(self._config, "ssd_io_mode", "staged")) == "gds"
+
+    def _gds_aligned_size_bytes(
+        self, num_blocks: int, bytes_per_block: int
+    ) -> int:
+        """Quantize a whole-block transfer size up to the O_DIRECT
+        alignment. Only affects transfer duration, never capacity."""
+        size_bytes = self._effective_size_bytes(num_blocks, bytes_per_block)
+        if size_bytes <= 0:
+            return 0
+        alignment = max(int(self._config.gds_alignment_bytes), 1)
+        return int(math.ceil(size_bytes / alignment) * alignment)
+
+    def _gds_chunk_spec(self, size_bytes: int) -> tuple[int, int]:
+        """Return ``(chunk_bytes, num_chunks)`` for a GDS transfer.
+
+        Chunking is derived from the explicit ``gds_chunk_size_mb`` when
+        set, otherwise from ``gds_buffer_pool_mb`` (transfers larger than
+        the registered pool must be staged through it in serial pieces).
+        """
+        size_bytes = max(int(size_bytes), 0)
+        if size_bytes <= 0:
+            return 1, 0
+        alignment = max(int(self._config.gds_alignment_bytes), 1)
+        chunk_mb = float(self._config.gds_chunk_size_mb)
+        if chunk_mb <= 0:
+            chunk_mb = float(self._config.gds_buffer_pool_mb)
+        chunk_bytes = max(int(chunk_mb * 1024 * 1024), alignment)
+        chunk_bytes = int(math.floor(chunk_bytes / alignment) * alignment)
+        if chunk_bytes <= 0:
+            chunk_bytes = alignment
+        num_chunks = int(math.ceil(size_bytes / chunk_bytes))
+        return chunk_bytes, num_chunks
+
+    def _gds_transfer_time_ms(
+        self,
+        size_bytes: int,
+        bandwidth_gbps: float,
+        latency_ms: float,
+        concurrency: int = 1,
+    ) -> float:
+        """GDS transfer duration with alignment quantization and serial
+        chunking through the registered GPU pool."""
+        size_bytes = max(int(size_bytes), 0)
+        if size_bytes <= 0:
+            return float(latency_ms)
+        chunk_bytes, num_chunks = self._gds_chunk_spec(size_bytes)
+        per_chunk_time = self.get_transfer_time_ms(
+            min(size_bytes, chunk_bytes),
+            bandwidth_gbps,
+            latency_ms,
+            concurrency,
+        )
+        return float(num_chunks) * per_chunk_time
+
+    def get_gds_load_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        concurrency: int = 1,
+    ) -> float:
+        """GDS SSD -> GPU direct load latency (single segment)."""
+        size_bytes = self._gds_aligned_size_bytes(num_blocks, bytes_per_block)
+        return self._gds_transfer_time_ms(
+            size_bytes,
+            self._config.gds_read_bandwidth_gbps,
+            self._config.gds_read_latency_ms,
+            concurrency,
+        )
+
+    def get_gds_store_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        concurrency: int = 1,
+    ) -> float:
+        """GDS GPU -> SSD direct store latency (single segment)."""
+        size_bytes = self._gds_aligned_size_bytes(num_blocks, bytes_per_block)
+        return self._gds_transfer_time_ms(
+            size_bytes,
+            self._config.gds_write_bandwidth_gbps,
+            self._config.gds_write_latency_ms,
+            concurrency,
+        )
+
+    def get_gds_layer_load_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        num_layers: int,
+        concurrency: int = 1,
+    ) -> float:
+        """GDS SSD -> GPU direct load latency for a single KV layer."""
+        num_layers = max(int(num_layers), 1)
+        per_layer_bytes = self._gds_aligned_size_bytes(
+            num_blocks, max(int(bytes_per_block) // num_layers, 1)
+        )
+        return self._gds_transfer_time_ms(
+            per_layer_bytes,
+            self._config.gds_read_bandwidth_gbps,
+            self._config.gds_read_latency_ms,
             concurrency,
         )
