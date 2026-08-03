@@ -1396,6 +1396,11 @@ class Simulator:
                         ),
                         int(gc_stats.get("ssd_io_queue_depth_peak", 0) or 0),
                     )
+                gc_audits = stats.get("ssd_gc_audit")
+                if gc_audits:
+                    aggregated.setdefault("ssd_gc_audit", []).extend(
+                        gc_audits
+                    )
                 domains = stats.get("domains") or []
                 if not domains:
                     continue

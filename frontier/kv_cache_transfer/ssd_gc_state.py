@@ -14,9 +14,20 @@ Trigger models
   completed SSD store; a pass fires when the counter crosses a threshold
   derived from over-provisioning and write amplification
   (``threshold = op_bytes * WA``, ``WA = 1/(1-u)`` when not configured).
+- ``occupancy``: a pass fires when the cache-domain SSD usage reaches the
+  high watermark; the per-pass reclaim budget is ``(high-low) * capacity``
+  and the pass re-arms after that budget of new stores (reclaim debt).
 - ``periodic``: a pass fires every ``gc_interval_sec`` of simulation time,
   optionally phase-shifted per domain.
 - ``off``: explicit no-GC control group.
+
+Parameter sources
+-----------------
+- ``explicit`` (default): all ``gc_*`` fields are used as given.
+- ``theory``: threshold, stall base, and degraded ratio are derived by
+  :func:`frontier.kv_cache_transfer.ssd_gc_theory.derive_theory_parameters`
+  from capacity, theoretical peak bandwidth, and ``gc_theory_*``
+  assumptions; audit fields are reported in ``make_stats()``.
 
 Service models
 --------------
@@ -45,6 +56,10 @@ import numpy as np
 
 from frontier.config.multi_level_cache_config import (
     AnalyticalMultiLevelCacheConfig,
+)
+from frontier.kv_cache_transfer.ssd_gc_theory import (
+    SsdGcTheoryParams,
+    derive_theory_parameters,
 )
 
 _PRIORITY_READ = 0
@@ -76,6 +91,7 @@ class GcPass:
     io_queue_depth_at_start: int
     write_counter_at_fire: int
     chained: bool = False
+    usage_at_fire: Optional[float] = None
 
 
 @dataclass
@@ -99,6 +115,7 @@ class SsdGcState:
         *,
         capacity_bytes: int,
         domain_id: int = 0,
+        usage_fn: Optional[Callable[[], float]] = None,
     ) -> None:
         self._config = config
         self._capacity_bytes = max(int(capacity_bytes), 0)
@@ -109,7 +126,31 @@ class SsdGcState:
         self._priority_policy = str(config.gc_priority_policy)
         self._degraded_ratio = float(config.gc_degraded_bandwidth_ratio)
         self._stall_mode = str(config.gc_stall_mode)
-        self._threshold_bytes = self._derive_threshold_bytes()
+        self._parameter_source = str(config.gc_parameter_source)
+        self._theory: Optional[SsdGcTheoryParams] = None
+        if self._parameter_source == "theory":
+            self._theory = derive_theory_parameters(
+                config, self._capacity_bytes
+            )
+            self._threshold_bytes = self._theory.trigger_threshold_bytes
+            self._degraded_ratio = self._theory.degraded_ratio
+        else:
+            self._threshold_bytes = self._derive_threshold_bytes()
+        self._occupancy_high = float(config.gc_occupancy_high_watermark)
+        self._occupancy_low = float(config.gc_occupancy_low_watermark)
+        if self._trigger_mode == "occupancy" and self._theory is None:
+            # Explicit occupancy: the per-pass reclaim budget is the
+            # high-low watermark gap (same conservation as theory mode).
+            self._threshold_bytes = max(
+                int(
+                    (self._occupancy_high - self._occupancy_low)
+                    * self._capacity_bytes
+                ),
+                1,
+            )
+        self._usage_fn = usage_fn
+        self._occupancy_armed = True
+        self._occupancy_usage_max = 0.0
 
         seed_base = (
             int(config.gc_random_seed)
@@ -168,12 +209,23 @@ class SsdGcState:
     def _sample_stall_ms(self) -> float:
         """Draw one GC stall (ms) synchronously at fire time."""
         if self._stall_mode == "lognormal":
+            mu = (
+                self._theory.lognormal_mu
+                if self._theory is not None
+                else self._config.gc_lognormal_mu
+            )
             return float(
                 self._rng.lognormal(
-                    self._config.gc_lognormal_mu,
+                    mu,
                     self._config.gc_lognormal_sigma,
                 )
             )
+        if self._theory is not None:
+            base_ms = self._theory.stall_base_ms
+            jitter = float(
+                self._rng.lognormal(0.0, self._config.gc_lognormal_sigma)
+            )
+            return base_ms * jitter
         # structured_jitter: base derived from valid bytes / copy bandwidth,
         # multiplied by a lognormal jitter centered at 1 (median).
         u = 1.0 - float(self._config.overprovisioning_ratio)
@@ -191,6 +243,47 @@ class SsdGcState:
             self._rng.lognormal(0.0, self._config.gc_lognormal_sigma)
         )
         return base_ms * jitter
+
+    def _probe_usage(self) -> Optional[float]:
+        """Current cache-domain SSD occupancy ratio, or None if unavailable."""
+        if self._usage_fn is None:
+            return None
+        try:
+            usage = float(self._usage_fn())
+        except Exception:
+            return None
+        return max(min(usage, 1.0), 0.0)
+
+    def _expected_gc_count(self) -> Optional[int]:
+        """Theory-audit expected pass count for the observed write volume."""
+        if self._trigger_mode == "write_volume":
+            if self._threshold_bytes <= 0:
+                return 0
+            return self._write_counter // self._threshold_bytes
+        if self._trigger_mode == "occupancy":
+            if self._occupancy_usage_max < self._occupancy_high:
+                return 0
+            if self._threshold_bytes <= 0:
+                return 1
+            return 1 + self._write_counter // self._threshold_bytes
+        return None
+
+    def _no_trigger_reason(self) -> Optional[str]:
+        if self._gc_count > 0:
+            return None
+        if not self._enable:
+            return "disabled"
+        if self._trigger_mode == "off":
+            return "trigger_mode_off"
+        if self._trigger_mode == "write_volume":
+            return "store_volume_below_threshold"
+        if self._trigger_mode == "occupancy":
+            if self._usage_fn is None:
+                return "occupancy_tracking_unavailable"
+            return "occupancy_below_high_watermark"
+        if self._trigger_mode == "periodic":
+            return "simulation_ended_before_first_interval"
+        return None
 
     # ------------------------------------------------------------------
     # Public state
@@ -243,6 +336,22 @@ class SsdGcState:
     @property
     def degraded_ratio(self) -> float:
         return self._degraded_ratio
+
+    @property
+    def parameter_source(self) -> str:
+        return self._parameter_source
+
+    @property
+    def theory_params(self) -> Optional[SsdGcTheoryParams]:
+        return self._theory
+
+    @property
+    def occupancy_high_watermark(self) -> float:
+        return self._occupancy_high
+
+    @property
+    def occupancy_low_watermark(self) -> float:
+        return self._occupancy_low
 
     # ------------------------------------------------------------------
     # I/O planning
@@ -330,6 +439,7 @@ class SsdGcState:
     def _maybe_fire_gc(self, now: float, *, chained: bool) -> Optional[GcPass]:
         if not self._enable or self._gc_busy:
             return None
+        usage_at_fire: Optional[float] = None
         if self._trigger_mode == "periodic":
             if now < self._next_periodic_time:
                 return None
@@ -337,6 +447,22 @@ class SsdGcState:
             if (
                 self._write_counter - self._gc_counter_at_last_fire
             ) < self._threshold_bytes:
+                return None
+        elif self._trigger_mode == "occupancy":
+            usage_at_fire = self._probe_usage()
+            if usage_at_fire is None:
+                return None
+            self._occupancy_usage_max = max(
+                self._occupancy_usage_max, usage_at_fire
+            )
+            if (
+                self._write_counter - self._gc_counter_at_last_fire
+            ) >= self._threshold_bytes:
+                self._occupancy_armed = True
+            if (
+                usage_at_fire < self._occupancy_high
+                or not self._occupancy_armed
+            ):
                 return None
         else:
             return None
@@ -355,6 +481,10 @@ class SsdGcState:
         self._consecutive_count += 1
         self._gc_count += 1
         self._gc_stalls_ms.append(stall_ms)
+        if self._trigger_mode == "occupancy":
+            self._occupancy_armed = False
+        if usage_at_fire is None and self._usage_fn is not None:
+            usage_at_fire = self._probe_usage()
         if self._trigger_mode == "periodic":
             interval = max(float(self._config.gc_interval_sec), 0.0)
             phase = (
@@ -373,6 +503,7 @@ class SsdGcState:
             io_queue_depth_at_start=len(self._io_queue),
             write_counter_at_fire=self._write_counter,
             chained=bool(chained),
+            usage_at_fire=usage_at_fire,
         )
 
     def on_gc_end(
@@ -410,7 +541,7 @@ class SsdGcState:
         self._gc_busy = False
         chained = (
             self._maybe_fire_gc(float(now), chained=True)
-            if self._trigger_mode == "write_volume"
+            if self._trigger_mode in ("write_volume", "occupancy")
             else None
         )
         if chained is None:
@@ -422,7 +553,7 @@ class SsdGcState:
     # ------------------------------------------------------------------
 
     def make_stats(self) -> Dict[str, object]:
-        return {
+        stats = {
             "ssd_gc_count": self._gc_count,
             "ssd_gc_stall_total_ms": round(sum(self._gc_stalls_ms), 6),
             "ssd_gc_stall_p50_ms": (
@@ -441,6 +572,67 @@ class SsdGcState:
             "ssd_gc_extra_load_ms": round(self._extra_load_ms, 6),
             "ssd_gc_extra_store_ms": round(self._extra_store_ms, 6),
         }
+        audit: Dict[str, object] = {
+            "gc_parameter_source": self._parameter_source,
+            "gc_trigger_mode": self._trigger_mode,
+            "gc_service_policy": self._policy,
+            "gc_stall_mode": self._stall_mode,
+        }
+        if self._theory is not None:
+            audit.update(
+                {
+                    "theory_fill_ratio": round(
+                        self._theory.fill_ratio, 6
+                    ),
+                    "theory_write_amplification": round(
+                        self._theory.write_amplification, 6
+                    ),
+                    "theory_effective_bandwidth_gbps": round(
+                        self._theory.effective_bandwidth_gbps, 6
+                    ),
+                    "theory_gc_bandwidth_fraction": round(
+                        self._theory.gc_bandwidth_fraction, 6
+                    ),
+                    "theory_copy_bandwidth_gbps": round(
+                        self._theory.copy_bandwidth_gbps, 6
+                    ),
+                    "theory_pass_budget_bytes": int(
+                        self._theory.pass_budget_bytes
+                    ),
+                    "theory_stall_base_ms": round(
+                        self._theory.stall_base_ms, 6
+                    ),
+                    "theory_degraded_ratio": round(
+                        self._theory.degraded_ratio, 6
+                    ),
+                    "theory_threshold_overridden": bool(
+                        self._theory.threshold_overridden
+                    ),
+                }
+            )
+        final_usage = (
+            self._probe_usage() if self._usage_fn is not None else None
+        )
+        audit.update(
+            {
+                "gc_threshold_bytes": int(self._threshold_bytes),
+                "observed_ssd_store_bytes": int(self._write_counter),
+                "expected_gc_count": self._expected_gc_count(),
+                "occupancy_usage_max": (
+                    round(self._occupancy_usage_max, 6)
+                    if self._usage_fn is not None
+                    else None
+                ),
+                "occupancy_usage_final": (
+                    round(final_usage, 6)
+                    if final_usage is not None
+                    else None
+                ),
+                "no_trigger_reason": self._no_trigger_reason(),
+            }
+        )
+        stats["ssd_gc_audit"] = audit
+        return stats
 
 
 def make_percentile(values: List[float], pct: float) -> Optional[float]:

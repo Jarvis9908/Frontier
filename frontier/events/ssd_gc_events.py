@@ -99,6 +99,8 @@ class SSDGcStartEvent(BaseEvent):
             "io_queue_depth_at_start": self._gc_pass.io_queue_depth_at_start,
             "write_counter_at_fire": self._gc_pass.write_counter_at_fire,
             "chained": self._gc_pass.chained,
+            "gc_parameter_source": self._ssd_gc_state.parameter_source,
+            "usage_at_fire": self._gc_pass.usage_at_fire,
         }
 
 
@@ -170,4 +172,6 @@ class SSDGcEndEvent(BaseEvent):
             "io_queue_depth_at_start": self._gc_pass.io_queue_depth_at_start,
             "write_counter_at_fire": self._gc_pass.write_counter_at_fire,
             "chained": self._gc_pass.chained,
+            "gc_parameter_source": self._ssd_gc_state.parameter_source,
+            "usage_at_fire": self._gc_pass.usage_at_fire,
         }

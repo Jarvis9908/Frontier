@@ -2330,6 +2330,9 @@ class MetricsStore:
             gc_stats = final_stats.get("ssd_gc")
             if gc_stats and int(gc_stats.get("ssd_gc_count", 0) or 0) > 0:
                 stats_block["ssd_gc"] = gc_stats
+            gc_audit = final_stats.get("ssd_gc_audit")
+            if gc_audit:
+                stats_block["ssd_gc_audit"] = gc_audit
             system_metrics["multi_level_kv_cache_statistics"] = stats_block
 
         # 8. M2N Transfer statistics (for PD+AF disaggregated mode)
@@ -4885,6 +4888,52 @@ class MetricsStore:
         if not self._config.write_metrics:
             return
         if self._trace_recorder is not None:
+            attrs = {
+                "domain_id": int(domain_id),
+                "stall_ms": float(gc_pass.stall_ms),
+                "gc_trigger_mode": ssd_gc_state.trigger_mode,
+                "gc_service_policy": ssd_gc_state.service_policy,
+                "gc_priority_policy": ssd_gc_state.priority_policy,
+                "gc_degraded_bandwidth_ratio": float(
+                    ssd_gc_state.degraded_ratio
+                ),
+                "gc_stall_mode": ssd_gc_state.stall_mode,
+                "gc_threshold_bytes": int(
+                    ssd_gc_state.gc_threshold_bytes
+                ),
+                "write_counter_at_fire": int(
+                    gc_pass.write_counter_at_fire
+                ),
+                "io_queue_depth_at_start": int(
+                    gc_pass.io_queue_depth_at_start
+                ),
+                "chained": bool(gc_pass.chained),
+                "gc_parameter_source": ssd_gc_state.parameter_source,
+                "usage_at_fire": (
+                    float(gc_pass.usage_at_fire)
+                    if gc_pass.usage_at_fire is not None
+                    else None
+                ),
+            }
+            theory = getattr(ssd_gc_state, "theory_params", None)
+            if theory is not None:
+                attrs.update(
+                    {
+                        "theory_fill_ratio": float(theory.fill_ratio),
+                        "theory_write_amplification": float(
+                            theory.write_amplification
+                        ),
+                        "theory_copy_bandwidth_gbps": float(
+                            theory.copy_bandwidth_gbps
+                        ),
+                        "theory_pass_budget_bytes": int(
+                            theory.pass_budget_bytes
+                        ),
+                        "theory_stall_base_ms": float(
+                            theory.stall_base_ms
+                        ),
+                    }
+                )
             self._trace_recorder.record_span(
                 SpanRecord(
                     span_id=build_span_id(
@@ -4900,27 +4949,7 @@ class MetricsStore:
                     dur_ms=float(gc_pass.stall_ms),
                     cluster=cluster_type.name,
                     replica_id=replica_id,
-                    attrs={
-                        "domain_id": int(domain_id),
-                        "stall_ms": float(gc_pass.stall_ms),
-                        "gc_trigger_mode": ssd_gc_state.trigger_mode,
-                        "gc_service_policy": ssd_gc_state.service_policy,
-                        "gc_priority_policy": ssd_gc_state.priority_policy,
-                        "gc_degraded_bandwidth_ratio": float(
-                            ssd_gc_state.degraded_ratio
-                        ),
-                        "gc_stall_mode": ssd_gc_state.stall_mode,
-                        "gc_threshold_bytes": int(
-                            ssd_gc_state.gc_threshold_bytes
-                        ),
-                        "write_counter_at_fire": int(
-                            gc_pass.write_counter_at_fire
-                        ),
-                        "io_queue_depth_at_start": int(
-                            gc_pass.io_queue_depth_at_start
-                        ),
-                        "chained": bool(gc_pass.chained),
-                    },
+                    attrs=attrs,
                 )
             )
 

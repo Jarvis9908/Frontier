@@ -360,6 +360,11 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                                 num_ssd_blocks * bytes_per_block
                             ),
                             domain_id=domain_id,
+                            usage_fn=(
+                                lambda domain_id=domain_id: self._multi_level_cache_domains[
+                                    domain_id
+                                ].usage(KVCacheTier.SSD)
+                            ),
                         )
                     self._multi_level_cache_async_load = bool(
                         multi_level_cache_config.enable_async_load
@@ -2941,6 +2946,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
     def make_multi_level_cache_stats(self) -> Dict[str, Any]:
         domains = []
         aggregated_gc: Dict[str, object] = {}
+        gc_audits: List[Dict[str, Any]] = []
         for domain_id, multi_level_cache in sorted(
             self._multi_level_cache_domains.items()
         ):
@@ -2971,6 +2977,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     ),
                     int(gc_stats.get("ssd_io_queue_depth_peak", 0) or 0),
                 )
+                if gc_state.parameter_source == "theory":
+                    audit = dict(
+                        gc_stats.get("ssd_gc_audit", {})
+                    )
+                    audit["domain_id"] = int(domain_id)
+                    gc_audits.append(audit)
             domains.append(entry)
         result: Dict[str, Any] = {
             "domains": domains,
@@ -2983,6 +2995,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 key: round(float(value), 6)
                 for key, value in aggregated_gc.items()
             }
+        if gc_audits:
+            result["ssd_gc_audit"] = gc_audits
         return result
 
     def on_batch_end(self, batch: Batch) -> None:

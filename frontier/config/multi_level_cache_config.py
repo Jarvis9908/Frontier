@@ -345,6 +345,70 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
             )
         },
     )
+    # ------------------------------------------------------------------
+    # SSD GC theory parameter source (M4; default off keeps the explicit
+    # path byte-identical. See docs/roadmap/ssd-gc-theory-mode-design.md).
+    # ------------------------------------------------------------------
+    gc_parameter_source: str = field(
+        default="explicit",
+        metadata={
+            "help": (
+                "GC parameter source: 'explicit' uses the gc_* fields as "
+                "given; 'theory' derives threshold/stall/degraded-ratio from "
+                "SSD capacity, theoretical peak bandwidth and the gc_theory_* "
+                "assumptions (see docs/roadmap/ssd-gc-theory-mode-design.md)."
+            ),
+            "choices": ["explicit", "theory"],
+        },
+    )
+    gc_theory_fill_ratio: float = field(
+        default=0.8,
+        metadata={
+            "help": (
+                "Theory-mode cache-region fill ratio u in (0, 1) (valid KV "
+                "bytes / SSD capacity). Drives WA = 1/(1-u) when "
+                "write_amplification is not configured."
+            )
+        },
+    )
+    gc_theory_gc_bandwidth_fraction: float = field(
+        default=0.35,
+        metadata={
+            "help": (
+                "Theory-mode fraction c in (0, 1] of effective SSD bandwidth "
+                "consumed by GC copy while a pass is active; degraded-ratio "
+                "r = max(1-c, 0.01) is derived from it."
+            )
+        },
+    )
+    gc_theory_pass_budget_mib: float = field(
+        default=64.0,
+        metadata={
+            "help": (
+                "Theory-mode per-pass copy budget B_gc in MiB for "
+                "write_volume/periodic triggers; stall base = B_gc / copy_bw."
+            )
+        },
+    )
+    gc_occupancy_high_watermark: float = field(
+        default=0.8,
+        metadata={
+            "help": (
+                "Occupancy trigger high watermark in (0, 1): a GC pass fires "
+                "when the cache-domain SSD usage reaches this ratio."
+            )
+        },
+    )
+    gc_occupancy_low_watermark: float = field(
+        default=0.5,
+        metadata={
+            "help": (
+                "Occupancy trigger low watermark in (0, high): per-pass "
+                "reclaim budget B_gc = (high - low) x capacity; the pass "
+                "re-arms after B_gc bytes of new stores."
+            )
+        },
+    )
 
     def __post_init__(self) -> None:
         _require_non_negative(self.cpu_capacity_gb, "cpu_capacity_gb")
@@ -409,10 +473,15 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
                     "enable_ssd_gc=True requires enable_async_load=True "
                     "(GC is modeled on the event-driven async path)"
                 )
-        if self.gc_trigger_mode not in ("write_volume", "periodic", "off"):
+        if self.gc_trigger_mode not in (
+            "write_volume",
+            "periodic",
+            "occupancy",
+            "off",
+        ):
             raise ValueError(
                 "gc_trigger_mode must be one of ('write_volume', 'periodic', "
-                f"'off'), got {self.gc_trigger_mode!r}"
+                f"'occupancy', 'off'), got {self.gc_trigger_mode!r}"
             )
         if self.gc_trigger_mode == "periodic" and self.gc_interval_sec <= 0:
             raise ValueError(
@@ -466,6 +535,42 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
         _require_non_negative(
             self.gc_max_consecutive_passes, "gc_max_consecutive_passes"
         )
+        if self.gc_parameter_source not in ("explicit", "theory"):
+            raise ValueError(
+                "gc_parameter_source must be one of ('explicit', 'theory'), "
+                f"got {self.gc_parameter_source!r}"
+            )
+        if not 0.0 < self.gc_theory_fill_ratio < 1.0:
+            raise ValueError(
+                "gc_theory_fill_ratio must be in (0, 1), "
+                f"got {self.gc_theory_fill_ratio}"
+            )
+        if self.gc_theory_gc_bandwidth_fraction <= 0.0 or (
+            self.gc_theory_gc_bandwidth_fraction > 1.0
+        ):
+            raise ValueError(
+                "gc_theory_gc_bandwidth_fraction must be in (0, 1], "
+                f"got {self.gc_theory_gc_bandwidth_fraction}"
+            )
+        _require_positive(
+            self.gc_theory_pass_budget_mib, "gc_theory_pass_budget_mib"
+        )
+        if not 0.0 < self.gc_occupancy_low_watermark < 1.0:
+            raise ValueError(
+                "gc_occupancy_low_watermark must be in (0, 1), "
+                f"got {self.gc_occupancy_low_watermark}"
+            )
+        if not (
+            self.gc_occupancy_low_watermark
+            < self.gc_occupancy_high_watermark
+            < 1.0
+        ):
+            raise ValueError(
+                "gc_occupancy_high_watermark must satisfy "
+                "low < high < 1, got high="
+                f"{self.gc_occupancy_high_watermark}, low="
+                f"{self.gc_occupancy_low_watermark}"
+            )
 
     @classmethod
     def get_type(cls) -> MultiLevelCacheType:
