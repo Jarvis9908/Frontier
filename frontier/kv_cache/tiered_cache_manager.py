@@ -491,6 +491,33 @@ class TieredCacheManager:
             record.ref_cnt = 0
             self._cpu_lru[block_hash] = None
 
+    def on_gds_load_complete(
+        self,
+        hashes: List[Hashable],
+        layer_id: int = 0,
+        num_layers: int = 1,
+    ) -> None:
+        """GDS SSD -> GPU direct load finished; SSD copies stay resident.
+
+        Unlike the staged path, a GDS load never creates or advances a CPU
+        copy (data goes straight to GPU memory). Layerwise mode advances one
+        layer per call; the record only returns to READY (unpinned) after
+        the final layer completes.
+        """
+        layer_id = max(int(layer_id), 0)
+        num_layers = max(int(num_layers), 1)
+        progress = min(layer_id + 1, num_layers)
+        for block_hash in hashes:
+            record = self._record(block_hash, KVCacheTier.SSD)
+            if record is None or record.state != TierBlockState.LOADING:
+                continue
+            record.layer_progress = max(int(record.layer_progress), progress)
+            if record.layer_progress < record.num_layers:
+                continue
+            record.state = TierBlockState.READY
+            record.ref_cnt = 0
+            self._ssd_lru[block_hash] = None
+
     def on_ssd_load_failed(self, hashes: List[Hashable]) -> None:
         """Roll back SSD LOADING copies to READY on failure."""
         for block_hash in hashes:
