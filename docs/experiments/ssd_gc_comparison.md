@@ -1,6 +1,8 @@
 # SSD GC 长尾时延仿真 - GC on/off 对比实测
 
 > 状态：theory-only（dummy 计算 + 未标定 GC 参数；只用于机制与趋势验证）
+> 标定状态：**待定**。用户确认需要真实使用本功能时，再指定目标硬件与实测数据源，
+> 替换 `gc_*` 参数并升级为标定级结论（TODO(calibration)）。
 > 日期：2026-08-03
 > 分支：`codex/ssd`（layerwise M6 + SSD GC M0/M1/M3）
 
@@ -13,7 +15,7 @@
   请求 3 复用请求 1 的前缀 11|22）；
 - 缓存：GPU 3 blocks（block_size=16）、CPU ≈ 2 blocks（0.0000005 GiB）、SSD 8 GiB；
   CPU 容量故意设小，使请求 1 的副本被逐出 CPU、请求 3 命中 SSD（SSD-only 的 CPU=0 是
-  本分支既有死锁，已避开）；
+  本分支既有死锁，已通过配置校验 fail fast 修复；示例使用 CPU≈2 blocks 规避）；
 - layerwise load：开启；
 - SSD GC（on 组）：`periodic` 触发（interval=100s、phase=0，GC 落在 t≈0/100/200s）、
   `full_block` 服务策略、lognormal stall（mu=ln(100)、sigma≈0 → stall≈100ms）、seed=1。

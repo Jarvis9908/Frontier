@@ -16,6 +16,7 @@ from frontier.kv_cache_transfer.ssd_gc_state import SsdGcState
 def _gc_config(**overrides) -> AnalyticalMultiLevelCacheConfig:
     params = {
         "enable_ssd_gc": True,
+        "cpu_capacity_gb": 8.0,
         "ssd_capacity_gb": 8.0,
         "enable_async_load": True,
         "enable_bandwidth_contention": True,
@@ -64,6 +65,7 @@ def test_config_requires_async_load() -> None:
     with pytest.raises(ValueError, match="enable_async_load"):
         AnalyticalMultiLevelCacheConfig(
             enable_ssd_gc=True,
+            cpu_capacity_gb=8.0,
             ssd_capacity_gb=8.0,
             enable_async_load=False,
         )

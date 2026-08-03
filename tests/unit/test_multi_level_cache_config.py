@@ -197,3 +197,22 @@ def test_flat_cli_surface_generates_type_and_analytical_flags() -> None:
     )
     assert reconstructed.multi_level_cache_config.cpu_capacity_gb == 16.0
     assert reconstructed.multi_level_cache_config.ssd_capacity_gb == 64.0
+
+
+def test_ssd_tier_requires_cpu_gateway() -> None:
+    """SSD-only (cpu_capacity_gb=0, ssd_capacity_gb>0) must fail fast.
+
+    Regression: the two-stage SSD -> CPU -> GPU promotion path fails when the
+    CPU tier has zero capacity, and the load-failure path emits no re-schedule
+    event, leaving requests permanently pending (deadlock).
+    """
+    with pytest.raises(ValueError, match="cpu_capacity_gb"):
+        AnalyticalMultiLevelCacheConfig(
+            ssd_capacity_gb=8.0,
+            cpu_capacity_gb=0.0,
+        )
+    # Both tiers disabled stays valid (feature off).
+    AnalyticalMultiLevelCacheConfig(
+        ssd_capacity_gb=0.0,
+        cpu_capacity_gb=0.0,
+    )

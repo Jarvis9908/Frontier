@@ -569,6 +569,10 @@ stall ≈ valid_bytes / gc_copy_bw + fixed_overhead
 
 ### 6.5 结论边界
 
+- **标定状态标记（TODO(calibration)）**：当前全部 GC 参数为理论假设；用户确认需要真实
+  使用本功能时，再指定目标硬件与实测数据源（fio 预条件化、延迟分位数、GC 频率），
+  替换 `gc_*` 参数并重跑正式矩阵，结论升级为标定级。在此之前所有实验输出保持
+  theory-only 标注。
 - 未标定前，所有输出为 **theory-only**：机制验证 + 相对趋势（GC on/off、参数单调性、layerwise 掩盖率）；
 - 禁止将 TTFT p999 等尾部数字表述为目标硬件预测；
 - 获得实测（fio 预条件化 + 延迟 trace）后，替换 `gc_*` 参数并重跑正式矩阵，结论升级为标定级。

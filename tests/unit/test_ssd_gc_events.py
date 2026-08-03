@@ -25,6 +25,7 @@ from frontier.types import ClusterType, EventType
 def _gc_config(**overrides) -> AnalyticalMultiLevelCacheConfig:
     params = {
         "enable_ssd_gc": True,
+        "cpu_capacity_gb": 8.0,
         "ssd_capacity_gb": 8.0,
         "enable_async_load": True,
         "gc_service_policy": "full_block",

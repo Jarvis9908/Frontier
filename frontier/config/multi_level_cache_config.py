@@ -349,6 +349,12 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
     def __post_init__(self) -> None:
         _require_non_negative(self.cpu_capacity_gb, "cpu_capacity_gb")
         _require_non_negative(self.ssd_capacity_gb, "ssd_capacity_gb")
+        if self.ssd_capacity_gb > 0 and self.cpu_capacity_gb <= 0:
+            raise ValueError(
+                "ssd_capacity_gb > 0 requires cpu_capacity_gb > 0: SSD loads "
+                "use a two-stage SSD -> CPU -> GPU promotion and need the CPU "
+                "gateway tier (SSD-only tiering is not supported in this release)"
+            )
         if self.eviction_policy not in ("lru",):
             raise ValueError(
                 f"eviction_policy must be one of ('lru',), got {self.eviction_policy!r}"

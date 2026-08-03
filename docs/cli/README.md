@@ -178,7 +178,7 @@ machine's local CPU/SSD):
 | Option | Use |
 |--------|-----|
 | `--multi_level_cache_config_type none\|analytical` | Enable (`analytical`) or disable (`none`, default) the feature. |
-| `--analytical_multi_level_cache_config_cpu_capacity_gb` | CPU tier capacity in GiB per domain (0 disables the CPU tier). |
+| `--analytical_multi_level_cache_config_cpu_capacity_gb` | CPU tier capacity in GiB per domain (0 disables the CPU tier; SSD tier requires CPU tier > 0 because SSD loads use a two-stage SSD -> CPU -> GPU promotion). |
 | `--analytical_multi_level_cache_config_ssd_capacity_gb` | SSD tier capacity in GiB per domain (0 disables the SSD tier). |
 | `--analytical_multi_level_cache_config_enable_async_load` | Async load with a real scheduling wait (default True); False keeps phase-1-style accounting. |
 | `--analytical_multi_level_cache_config_enable_layerwise_load` | Load lower-tier KV cache one transformer layer at a time and overlap it with prefill compute (default False; requires `enable_async_load=True`). |

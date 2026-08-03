@@ -9,8 +9,8 @@
 #
 # The trace requests arrive at t=0/100/200s (online mode). CPU capacity is
 # sized to ~2 blocks so request 1's copies are evicted from CPU and request 3
-# resolves to an SSD hit. SSD-only tier (cpu_capacity_gb=0) is a pre-existing
-# deadlock in this branch and is intentionally avoided here.
+# resolves to an SSD hit. Pure SSD-only (cpu_capacity_gb=0) is rejected by
+# config validation (SSD loads require the CPU gateway tier).
 #
 # Verification:
 #   python -m frontier.trace check  <run_dir>
