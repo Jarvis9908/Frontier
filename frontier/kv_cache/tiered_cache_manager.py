@@ -373,6 +373,11 @@ class TieredCacheManager:
         every layer has been promoted. If the CPU tier has no room and nothing
         is evictable, the hash is reported as failed.
 
+        SSD-only (``num_cpu_blocks == 0``) follows LMCache semantics: the
+        SSD->CPU segment stages through transient host memory and no
+        persistent CPU copy is retained, so the transfer is always reported
+        as ok and the subsequent CPU->GPU segment proceeds normally.
+
         Returns ``(ok_hashes, failed_hashes)``.
         """
         ok: List[Hashable] = []
@@ -390,6 +395,11 @@ class TieredCacheManager:
                     ssd_record.state = TierBlockState.READY
                     ssd_record.ref_cnt = 0
                     self._ssd_lru[block_hash] = None
+
+            if not self.is_tier_enabled(KVCacheTier.CPU):
+                # SSD-only: transient host staging, no persistent CPU copy.
+                ok.append(block_hash)
+                continue
 
             cpu_record = self._record(block_hash, KVCacheTier.CPU)
             if cpu_record is not None and cpu_record.state in (

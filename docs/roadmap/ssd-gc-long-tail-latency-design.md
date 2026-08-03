@@ -403,6 +403,7 @@ GC 只影响事件 **handle 时**的完成时间决策。
 | cache domain | 每个 domain 独立 GC 状态与 RNG；`session_hash` 映射下不同 domain 相位错开 |
 | `enable_async_load=False` | 校验拒绝 `enable_ssd_gc=True`（GC 仅作用于事件驱动路径） |
 | CPU tier | 不建模（CPU 无 GC）；`cpu_to_gpu` 段不经过 `SsdGcState` |
+| SSD-only（CPU 容量 0） | LMCache 语义：SSD→CPU 段经 transient host staging，不保留持久 CPU 副本；`on_ssd_to_cpu_complete` 直接返回 ok，`cpu_to_gpu` 段照常执行 |
 
 ### 5.9 确定性
 

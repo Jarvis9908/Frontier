@@ -223,3 +223,29 @@ def test_domain_routing_isolates_lower_tiers() -> None:
     result_b = manager.lookup_prefix_blocks(request_b)
     assert result_a.cpu_hashes == [11]
     assert result_b.cpu_hashes == []
+
+
+def test_ssd_only_promotion_uses_transient_staging() -> None:
+    """SSD-only: SSD->CPU completion must not require a persistent CPU copy."""
+    tiered = TieredCacheManager(
+        config=AnalyticalMultiLevelCacheConfig(ssd_capacity_gb=1.0),
+        num_cpu_blocks=0,
+        num_ssd_blocks=16,
+        bytes_per_block=100,
+    )
+    storing = tiered.begin_store(["h1"], KVCacheTier.SSD)
+    assert storing == ["h1"]
+    tiered.complete_store(storing, KVCacheTier.SSD)
+
+    assert tiered.begin_ssd_load(["h1"]) == ["h1"]
+    ok, failed = tiered.on_ssd_to_cpu_complete(["h1"])
+    assert ok == ["h1"]
+    assert failed == []
+    # No persistent CPU copy is retained (transient host staging only).
+    assert tiered._record("h1", KVCacheTier.CPU) is None
+    assert tiered.num_used_blocks(KVCacheTier.CPU) == 0
+    # The CPU->GPU segment still runs (no records -> no-op) and the SSD
+    # copy returns to READY for future hits.
+    assert tiered.begin_cpu_load(["h1"]) == []
+    tiered.on_cpu_load_complete(["h1"])
+    assert tiered._record("h1", KVCacheTier.SSD).state == "ready"

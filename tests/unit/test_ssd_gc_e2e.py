@@ -53,10 +53,9 @@ def _build_args(tmp_path, run_id: str, enable_gc: bool):
         "--random_forrest_execution_time_predictor_config_enable_dummy_mode",
         "--random_forrest_execution_time_predictor_config_dummy_execution_time_ms", "5.0",
         "--multi_level_cache_config_type", "analytical",
-        # ~2 CPU blocks so request 1's copies are evicted from CPU and
-        # request 3's prefix resolves to an SSD below-hit (SSD-only tier is
-        # a pre-existing deadlock in this branch, unrelated to GC).
-        "--analytical_multi_level_cache_config_cpu_capacity_gb", "0.0000005",
+        # SSD-only tiering (LMCache-style transient host staging): request 3's
+        # prefix is evicted from GPU and resolves to an SSD below-hit.
+        "--analytical_multi_level_cache_config_cpu_capacity_gb", "0.0",
         "--analytical_multi_level_cache_config_ssd_capacity_gb", "8.0",
         "--analytical_multi_level_cache_config_enable_layerwise_load",
         "--metrics_config_output_dir", str(tmp_path),

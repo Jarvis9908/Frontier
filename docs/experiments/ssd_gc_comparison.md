@@ -13,9 +13,9 @@
 - 模型：`meta-llama/Llama-2-tiny`，dummy 执行时间 5ms（非实测性能）；
 - trace：`examples/fixtures/prefix_cache_eviction_trace.csv`（3 个请求，t=0/100/200s，
   请求 3 复用请求 1 的前缀 11|22）；
-- 缓存：GPU 3 blocks（block_size=16）、CPU ≈ 2 blocks（0.0000005 GiB）、SSD 8 GiB；
-  CPU 容量故意设小，使请求 1 的副本被逐出 CPU、请求 3 命中 SSD（SSD-only 的 CPU=0 是
-  本分支既有死锁，已通过配置校验 fail fast 修复；示例使用 CPU≈2 blocks 规避）；
+- 缓存：GPU 3 blocks（block_size=16）、CPU tier 禁用（0 GiB）、SSD 8 GiB（SSD-only）；
+  SSD 命中走 transient host staging（LMCache 语义），请求 1 的副本被逐出 GPU 后，
+  请求 3 命中 SSD（CPU=0 的既有死锁已通过 SSD-only 支持修复）；
 - layerwise load：开启；
 - SSD GC（on 组）：`periodic` 触发（interval=100s、phase=0，GC 落在 t≈0/100/200s）、
   `full_block` 服务策略、lognormal stall（mu=ln(100)、sigma≈0 → stall≈100ms）、seed=1。

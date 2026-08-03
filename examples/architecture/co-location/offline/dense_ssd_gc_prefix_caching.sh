@@ -7,10 +7,10 @@
 # aligned so a GC pass at t=200s overlaps the third request's SSD below-hit
 # load, delaying its TTFT by ~GC_STALL_MS.
 #
-# The trace requests arrive at t=0/100/200s (online mode). CPU capacity is
-# sized to ~2 blocks so request 1's copies are evicted from CPU and request 3
-# resolves to an SSD hit. Pure SSD-only (cpu_capacity_gb=0) is rejected by
-# config validation (SSD loads require the CPU gateway tier).
+# The trace requests arrive at t=0/100/200s (online mode). The cache is
+# SSD-only (CPU tier disabled): request 1's copies are evicted from GPU and
+# request 3 resolves to an SSD below-hit. SSD loads stage through transient
+# host memory (LMCache semantics) and need no persistent CPU tier.
 #
 # Verification:
 #   python -m frontier.trace check  <run_dir>
@@ -46,7 +46,7 @@ MAX_TOKENS_IN_BATCH="${MAX_TOKENS_IN_BATCH:-64}"
 LONG_PREFILL_TOKEN_THRESHOLD="${LONG_PREFILL_TOKEN_THRESHOLD:-0}"
 BLOCK_SIZE="${BLOCK_SIZE:-16}"
 NUM_BLOCKS="${NUM_BLOCKS:-3}"
-CPU_CAPACITY_GB="${CPU_CAPACITY_GB:-0.0000005}"
+CPU_CAPACITY_GB="${CPU_CAPACITY_GB:-0.0}"
 SSD_CAPACITY_GB="${SSD_CAPACITY_GB:-8.0}"
 ENABLE_LAYERWISE_LOAD="${ENABLE_LAYERWISE_LOAD:-true}"
 ENABLE_SSD_GC="${ENABLE_SSD_GC:-true}"
