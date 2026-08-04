@@ -6175,10 +6175,12 @@ class SimulationConfig(ABC):
         if (
             multi_level_cache_config.cpu_capacity_gb == 0
             and multi_level_cache_config.ssd_capacity_gb == 0
+            and getattr(multi_level_cache_config, "rps_ssds_per_server", 0) == 0
         ):
             raise ValueError(
                 "multi-level KV cache requires at least one of "
-                "cpu_capacity_gb or ssd_capacity_gb to be > 0"
+                "cpu_capacity_gb, ssd_capacity_gb, or rps_ssds_per_server "
+                "to be > 0"
             )
 
     def _validate_simulation_mode_arch_compatibility(self) -> None:

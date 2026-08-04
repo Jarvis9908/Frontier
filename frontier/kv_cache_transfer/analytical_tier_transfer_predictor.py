@@ -262,3 +262,160 @@ class AnalyticalTierTransferPredictor:
             self._config.gds_read_latency_ms,
             concurrency,
         )
+
+    # ------------------------------------------------------------------
+    # RPS (remote pooled storage): dual-ledger transfer model.
+    #
+    # A single RPS transfer traverses the target server's aggregated SSD
+    # pool and then the shared L1 switch. Both are serial resources, so the
+    # net duration is the sum of the pool segment and the switch segment.
+    # ``bytes_per_block`` is expected to be the full-replica byte count for
+    # the shared ledgers (A' accounting; the ranks-per-node multiplier for
+    # node-side CPU segments is wired by the scheduler in M3).
+    # ------------------------------------------------------------------
+
+    def rps_enabled(self) -> bool:
+        return int(getattr(self._config, "rps_ssds_per_server", 0) or 0) > 0
+
+    def _rps_pool_bandwidth_gbps(self, is_write: bool) -> float:
+        per_ssd = (
+            self._config.rps_per_ssd_write_bandwidth_gbps
+            if is_write
+            else self._config.rps_per_ssd_read_bandwidth_gbps
+        )
+        return (
+            float(per_ssd)
+            * int(self._config.rps_ssds_per_server)
+            * float(self._config.rps_pooling_efficiency)
+        )
+
+    def _rps_switch_bandwidth_gbps(self) -> float:
+        return (
+            float(self._config.l1_switch_bandwidth_gbps)
+            * float(self._config.l1_switch_efficiency)
+        )
+
+    def get_rps_pool_time_ms(
+        self,
+        size_bytes: int,
+        is_write: bool,
+        concurrency: int = 1,
+    ) -> float:
+        """Server-pool segment duration (per-server ledger)."""
+        latency = (
+            self._config.rps_per_ssd_write_latency_ms
+            if is_write
+            else self._config.rps_per_ssd_read_latency_ms
+        )
+        return self.get_transfer_time_ms(
+            size_bytes,
+            self._rps_pool_bandwidth_gbps(is_write),
+            latency,
+            concurrency,
+        )
+
+    def get_rps_switch_time_ms(
+        self,
+        size_bytes: int,
+        is_write: bool,
+        concurrency: int = 1,
+    ) -> float:
+        """L1 switch segment duration (cluster-wide ledger)."""
+        return self.get_transfer_time_ms(
+            size_bytes,
+            self._rps_switch_bandwidth_gbps(),
+            self._config.rps_network_latency_ms,
+            concurrency,
+        )
+
+    def get_rps_net_time_ms(
+        self,
+        size_bytes: int,
+        is_write: bool,
+        pool_concurrency: int = 1,
+        switch_concurrency: int = 1,
+    ) -> float:
+        """Full RPS transfer duration = pool segment + switch segment."""
+        if not self.rps_enabled():
+            raise ValueError("RPS tier is disabled (rps_ssds_per_server=0)")
+        return (
+            self.get_rps_pool_time_ms(
+                size_bytes, is_write, pool_concurrency
+            )
+            + self.get_rps_switch_time_ms(
+                size_bytes, is_write, switch_concurrency
+            )
+        )
+
+    def get_rps_store_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        pool_concurrency: int = 1,
+        switch_concurrency: int = 1,
+    ) -> float:
+        """GPU -> RPS store latency (single segment over both ledgers)."""
+        size_bytes = self._effective_size_bytes(num_blocks, bytes_per_block)
+        return self.get_rps_net_time_ms(
+            size_bytes, True, pool_concurrency, switch_concurrency
+        )
+
+    def get_rps_to_cpu_load_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        pool_concurrency: int = 1,
+        switch_concurrency: int = 1,
+    ) -> float:
+        """RPS -> CPU segment latency (staged load, segment 1)."""
+        size_bytes = self._effective_size_bytes(num_blocks, bytes_per_block)
+        return self.get_rps_net_time_ms(
+            size_bytes, False, pool_concurrency, switch_concurrency
+        )
+
+    def get_rps_load_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        pool_concurrency: int = 1,
+        switch_concurrency: int = 1,
+    ) -> float:
+        """RPS -> GPU direct load latency (rdma mode, single segment)."""
+        size_bytes = self._effective_size_bytes(num_blocks, bytes_per_block)
+        return self.get_rps_net_time_ms(
+            size_bytes, False, pool_concurrency, switch_concurrency
+        )
+
+    def get_rps_to_cpu_layer_load_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        num_layers: int,
+        pool_concurrency: int = 1,
+        switch_concurrency: int = 1,
+    ) -> float:
+        """RPS -> CPU segment latency for a single KV layer (staged)."""
+        num_layers = max(int(num_layers), 1)
+        per_layer_bytes = self._effective_size_bytes(
+            num_blocks, max(int(bytes_per_block) // num_layers, 1)
+        )
+        return self.get_rps_net_time_ms(
+            per_layer_bytes, False, pool_concurrency, switch_concurrency
+        )
+
+    def get_rps_layer_load_time_ms(
+        self,
+        num_blocks: int,
+        bytes_per_block: int,
+        num_layers: int,
+        pool_concurrency: int = 1,
+        switch_concurrency: int = 1,
+    ) -> float:
+        """RPS -> GPU direct load latency for a single KV layer (rdma)."""
+        num_layers = max(int(num_layers), 1)
+        per_layer_bytes = self._effective_size_bytes(
+            num_blocks, max(int(bytes_per_block) // num_layers, 1)
+        )
+        return self.get_rps_net_time_ms(
+            per_layer_bytes, False, pool_concurrency, switch_concurrency
+        )

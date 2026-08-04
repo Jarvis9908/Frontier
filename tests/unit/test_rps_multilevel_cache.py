@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+
+import pytest
+
+from frontier.config.config import SimulationConfig
+from frontier.config.flat_dataclass import create_flat_dataclass
+from frontier.config.multi_level_cache_config import (
+    AnalyticalMultiLevelCacheConfig,
+    BaseMultiLevelCacheConfig,
+    NoneMultiLevelCacheConfig,
+)
+from frontier.kv_cache.tiered_cache_manager import (
+    KVCacheTier,
+    TierBlockState,
+    TierLookupResult,
+    TieredCacheManager,
+)
+from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
+    AnalyticalTierTransferPredictor,
+)
+from frontier.types.replica_scheduler_type import ReplicaSchedulerType
+
+
+def _rps_config(**overrides) -> AnalyticalMultiLevelCacheConfig:
+    defaults = dict(rps_ssds_per_server=92)
+    defaults.update(overrides)
+    return AnalyticalMultiLevelCacheConfig(**defaults)
+
+
+def _make_manager(
+    num_cpu_blocks: int = 0,
+    num_ssd_blocks: int = 0,
+    num_rps_blocks: int = 4,
+    bytes_per_block: int = 100,
+) -> TieredCacheManager:
+    return TieredCacheManager(
+        config=_rps_config(),
+        num_cpu_blocks=num_cpu_blocks,
+        bytes_per_block=bytes_per_block,
+        num_ssd_blocks=num_ssd_blocks,
+        num_rps_blocks=num_rps_blocks,
+    )
+
+
+# ----------------------------------------------------------------------
+# Configuration and guards
+# ----------------------------------------------------------------------
+
+
+def test_rps_config_defaults_constructible_and_disabled() -> None:
+    config = AnalyticalMultiLevelCacheConfig()
+    assert config.rps_ssds_per_server == 0
+    assert config.rps_num_servers == 1
+    assert config.rps_io_mode == "staged"
+    assert config.rps_server_assignment == "domain"
+    assert config.rps_per_ssd_read_bandwidth_gbps == 320.0
+    assert config.rps_per_ssd_write_bandwidth_gbps == 160.0
+    assert config.rps_per_ssd_capacity_gb == 65536.0
+    assert config.l1_switch_bandwidth_gbps == 30000.0
+    assert config.l1_switch_efficiency == 0.8
+    assert config.enable_rps_gc is False
+
+
+def test_rps_config_validates_parameters() -> None:
+    with pytest.raises(ValueError, match="rps_pooling_efficiency"):
+        _rps_config(rps_pooling_efficiency=1.5)
+    with pytest.raises(ValueError, match="l1_switch_bandwidth_gbps"):
+        _rps_config(l1_switch_bandwidth_gbps=0.0)
+    with pytest.raises(ValueError, match="l1_switch_efficiency"):
+        _rps_config(l1_switch_efficiency=0.0)
+    with pytest.raises(ValueError, match="rps_io_mode"):
+        _rps_config(rps_io_mode="tcp")
+    with pytest.raises(ValueError, match="rps_server_assignment"):
+        _rps_config(rps_server_assignment="random")
+    with pytest.raises(ValueError, match="rps_alignment_bytes"):
+        _rps_config(rps_alignment_bytes=1000)
+    with pytest.raises(ValueError, match="rps_buffer_pool_mb"):
+        _rps_config(rps_buffer_pool_mb=0.0)
+
+
+def test_rps_rdma_requires_enabled_and_async() -> None:
+    with pytest.raises(ValueError, match="rps_io_mode='rdma'"):
+        AnalyticalMultiLevelCacheConfig(rps_io_mode="rdma")
+    with pytest.raises(ValueError, match="enable_async_load"):
+        _rps_config(rps_io_mode="rdma", enable_async_load=False)
+    config = _rps_config(rps_io_mode="rdma")
+    assert config.rps_io_mode == "rdma"
+
+
+def test_rps_gc_requires_enabled_and_async() -> None:
+    with pytest.raises(ValueError, match="rps_ssds_per_server"):
+        AnalyticalMultiLevelCacheConfig(enable_rps_gc=True)
+    with pytest.raises(ValueError, match="enable_async_load"):
+        _rps_config(enable_rps_gc=True, enable_async_load=False)
+    assert _rps_config(enable_rps_gc=True).enable_rps_gc is True
+
+
+class _DummySchedulerConfig:
+    def __init__(self, scheduler_type, enable_prefix_caching=False):
+        self._scheduler_type = scheduler_type
+        self.enable_prefix_caching = enable_prefix_caching
+
+    def get_type(self):
+        return self._scheduler_type
+
+
+def _make_simulation_config(multi_level_cache_config) -> SimulationConfig:
+    config = object.__new__(SimulationConfig)
+    config.sys_arch = "co-location"
+    config.cluster_config = SimpleNamespace(
+        replica_scheduler_config=_DummySchedulerConfig(
+            ReplicaSchedulerType.VLLM_V1, enable_prefix_caching=True
+        )
+    )
+    config.multi_level_cache_config = multi_level_cache_config
+    return config
+
+
+def test_rps_only_passes_guard() -> None:
+    config = _make_simulation_config(
+        AnalyticalMultiLevelCacheConfig(
+            cpu_capacity_gb=0.0,
+            ssd_capacity_gb=0.0,
+            rps_ssds_per_server=92,
+        )
+    )
+    config._validate_multi_level_cache_config()
+
+
+def test_guard_requires_at_least_one_lower_tier() -> None:
+    config = _make_simulation_config(AnalyticalMultiLevelCacheConfig())
+    with pytest.raises(ValueError, match="at least one"):
+        config._validate_multi_level_cache_config()
+
+
+@dataclass
+class _MultiLevelCacheConfigWrapper:
+    multi_level_cache_config: BaseMultiLevelCacheConfig = field(
+        default_factory=NoneMultiLevelCacheConfig
+    )
+
+
+def test_flat_cli_surface_exposes_rps_flags() -> None:
+    FlatClass = create_flat_dataclass(_MultiLevelCacheConfigWrapper)
+    flat = FlatClass(
+        multi_level_cache_config_type="analytical",
+        analytical_multi_level_cache_config_rps_ssds_per_server=92,
+        analytical_multi_level_cache_config_rps_io_mode="rdma",
+        analytical_multi_level_cache_config_l1_switch_bandwidth_gbps=40000.0,
+    )
+    reconstructed = flat.reconstruct_original_dataclass()
+    multi = reconstructed.multi_level_cache_config
+    assert multi.rps_ssds_per_server == 92
+    assert multi.rps_io_mode == "rdma"
+    assert multi.l1_switch_bandwidth_gbps == 40000.0
+
+
+# ----------------------------------------------------------------------
+# TieredCacheManager RPS tier
+# ----------------------------------------------------------------------
+
+
+def test_rps_store_then_lookup_hit() -> None:
+    manager = _make_manager()
+    assert manager.is_tier_enabled(KVCacheTier.RPS)
+    storing = manager.begin_store(["h1"], KVCacheTier.RPS)
+    assert storing == ["h1"]
+    assert manager.lookup("h1") == TierLookupResult.HIT_PENDING
+    manager.complete_store(["h1"], KVCacheTier.RPS)
+    assert manager.lookup("h1") == TierLookupResult.HIT
+    assert manager.rps_hit_count == 1
+    assert manager.rps_lookup_count >= 2
+    assert manager.store_count == 1
+
+
+def test_rps_lru_eviction_is_independent() -> None:
+    manager = _make_manager(num_cpu_blocks=2, num_rps_blocks=1)
+    manager.complete_store(
+        manager.begin_store(["h1"], KVCacheTier.CPU), KVCacheTier.CPU
+    )
+    manager.complete_store(
+        manager.begin_store(["h2"], KVCacheTier.CPU), KVCacheTier.CPU
+    )
+    manager.complete_store(
+        manager.begin_store(["h1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    # RPS full: storing h2 evicts h1 from RPS only; CPU copies remain.
+    manager.complete_store(
+        manager.begin_store(["h2"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    assert manager.rps_evict_count == 1
+    assert manager.lookup_tier("h1", KVCacheTier.RPS) == TierLookupResult.MISS
+    assert manager.lookup_tier("h2", KVCacheTier.RPS) == TierLookupResult.HIT
+    assert manager.lookup_tier("h1", KVCacheTier.CPU) == TierLookupResult.HIT
+
+
+def test_lookup_order_cpu_beats_rps() -> None:
+    manager = _make_manager(num_cpu_blocks=4, num_rps_blocks=4)
+    manager.complete_store(
+        manager.begin_store(["h1"], KVCacheTier.CPU), KVCacheTier.CPU
+    )
+    manager.complete_store(
+        manager.begin_store(["h1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    assert manager.lookup("h1") == TierLookupResult.HIT
+    assert manager.cpu_hit_count == 1
+    assert manager.rps_lookup_count == 0  # RPS never probed after CPU hit
+
+
+def test_rps_staged_load_promotes_cpu_copy() -> None:
+    manager = _make_manager(num_cpu_blocks=4, num_rps_blocks=4)
+    manager.complete_store(
+        manager.begin_store(["h1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    assert manager.begin_rps_load(["h1"]) == ["h1"]
+    ok, failed = manager.on_rps_to_cpu_complete(["h1"])
+    assert ok == ["h1"]
+    assert failed == []
+    # RPS copy returned to READY; CPU promotion copy was created.
+    assert manager.lookup_tier("h1", KVCacheTier.RPS) == TierLookupResult.HIT
+    assert manager.lookup_tier("h1", KVCacheTier.CPU) == TierLookupResult.HIT
+    assert manager.num_cpu_used_blocks == 1
+
+
+def test_rps_rdma_load_creates_no_cpu_copy() -> None:
+    manager = _make_manager(num_cpu_blocks=4, num_rps_blocks=4)
+    manager.complete_store(
+        manager.begin_store(["h1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    assert manager.begin_rps_load(["h1"]) == ["h1"]
+    manager.on_rps_load_complete(["h1"])
+    assert manager.lookup_tier("h1", KVCacheTier.RPS) == TierLookupResult.HIT
+    assert manager.lookup_tier("h1", KVCacheTier.CPU) == TierLookupResult.MISS
+    assert manager.num_cpu_used_blocks == 0
+
+
+def test_rps_only_staged_uses_transient_host_staging() -> None:
+    manager = _make_manager(num_cpu_blocks=0, num_rps_blocks=4)
+    manager.complete_store(
+        manager.begin_store(["h1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    assert manager.begin_rps_load(["h1"]) == ["h1"]
+    ok, failed = manager.on_rps_to_cpu_complete(["h1"])
+    assert ok == ["h1"]
+    assert failed == []
+    assert manager.num_cpu_used_blocks == 0
+
+
+def test_rps_layerwise_load_stays_pinned_until_last_layer() -> None:
+    manager = _make_manager(num_rps_blocks=4)
+    manager.complete_store(
+        manager.begin_store(["h1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    assert manager.begin_rps_load(["h1"], num_layers=2) == ["h1"]
+    manager.on_rps_load_complete(["h1"], layer_id=0, num_layers=2)
+    record = manager._records["h1"][KVCacheTier.RPS]
+    assert record.state == TierBlockState.LOADING
+    manager.on_rps_load_complete(["h1"], layer_id=1, num_layers=2)
+    assert manager.lookup_tier("h1", KVCacheTier.RPS) == TierLookupResult.HIT
+
+
+def test_rps_loading_records_are_not_evictable() -> None:
+    manager = _make_manager(num_rps_blocks=1)
+    manager.complete_store(
+        manager.begin_store(["h1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    assert manager.begin_rps_load(["h1"]) == ["h1"]
+    assert manager.begin_store(["h2"], KVCacheTier.RPS) == []
+    assert manager.store_failure_count == 1
+    assert manager.rps_evict_count == 0
+
+
+def test_rps_load_failure_rolls_back_to_ready() -> None:
+    manager = _make_manager(num_rps_blocks=4)
+    manager.complete_store(
+        manager.begin_store(["h1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    assert manager.begin_rps_load(["h1"]) == ["h1"]
+    manager.on_rps_load_failed(["h1"])
+    assert manager.lookup_tier("h1", KVCacheTier.RPS) == TierLookupResult.HIT
+
+
+def test_rps_stats_exposed() -> None:
+    manager = _make_manager(num_rps_blocks=4)
+    manager.complete_store(
+        manager.begin_store(["h1", "h2"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    stats = manager.make_stats()
+    assert stats["rps_capacity_blocks"] == 4
+    assert stats["rps_used_blocks"] == 2
+    assert stats["rps_write_pending"] == 0
+    assert stats["rps_hit_count"] == 0
+    assert stats["rps_lookup_count"] == 0
+
+
+# ----------------------------------------------------------------------
+# Predictor
+# ----------------------------------------------------------------------
+
+
+def test_rps_predictor_pool_and_switch_are_serial() -> None:
+    config = _rps_config(
+        rps_ssds_per_server=92,
+        rps_per_ssd_read_bandwidth_gbps=320.0,
+        rps_per_ssd_write_bandwidth_gbps=160.0,
+        rps_per_ssd_read_latency_ms=0.2,
+        rps_per_ssd_write_latency_ms=0.2,
+        rps_pooling_efficiency=1.0,
+        l1_switch_bandwidth_gbps=30000.0,
+        l1_switch_efficiency=0.8,
+        rps_network_latency_ms=0.05,
+        bandwidth_efficiency=0.8,
+    )
+    predictor = AnalyticalTierTransferPredictor(config)
+    assert predictor.rps_enabled()
+    size = 1_000_000
+    pool_bw_effective = 320.0 * 92 * 1.0 * 0.8
+    switch_bw_effective = 30000.0 * 0.8 * 0.8
+    expected_pool = 0.2 + size / (pool_bw_effective * 1e9 / (8.0 * 1e3))
+    expected_switch = 0.05 + size / (switch_bw_effective * 1e9 / (8.0 * 1e3))
+    assert predictor.get_rps_pool_time_ms(size, False) == pytest.approx(
+        expected_pool, rel=1e-9
+    )
+    assert predictor.get_rps_switch_time_ms(size, False) == pytest.approx(
+        expected_switch, rel=1e-9
+    )
+    assert predictor.get_rps_net_time_ms(size, False) == pytest.approx(
+        expected_pool + expected_switch, rel=1e-9
+    )
+
+
+def test_rps_predictor_contention_scales_pool_only() -> None:
+    config = _rps_config(rps_ssds_per_server=92)
+    predictor = AnalyticalTierTransferPredictor(config)
+    size = 1_000_000
+    net = predictor.get_rps_net_time_ms(
+        size, False, pool_concurrency=2, switch_concurrency=1
+    )
+    pool_bw_effective = 320.0 * 92 * 1.0 * 0.8 / 2.0
+    switch_bw_effective = 30000.0 * 0.8 * 0.8
+    expected = 0.2 + size / (pool_bw_effective * 1e9 / (8.0 * 1e3))
+    expected += 0.05 + size / (switch_bw_effective * 1e9 / (8.0 * 1e3))
+    assert net == pytest.approx(expected, rel=1e-9)
+
+
+def test_rps_predictor_layer_variants_divide_bytes() -> None:
+    config = _rps_config(rps_ssds_per_server=92)
+    predictor = AnalyticalTierTransferPredictor(config)
+    whole = predictor.get_rps_to_cpu_load_time_ms(4, 1024)
+    per_layer = predictor.get_rps_to_cpu_layer_load_time_ms(4, 1024, num_layers=4)
+    # Per-layer transfer is strictly smaller than the whole-block transfer.
+    assert per_layer < whole
+    assert predictor.get_rps_layer_load_time_ms(4, 1024, 4) == pytest.approx(
+        per_layer, rel=1e-12
+    )
+
+
+def test_rps_predictor_disabled_raises() -> None:
+    predictor = AnalyticalTierTransferPredictor(
+        AnalyticalMultiLevelCacheConfig()
+    )
+    assert not predictor.rps_enabled()
+    with pytest.raises(ValueError, match="disabled"):
+        predictor.get_rps_net_time_ms(1000, False)

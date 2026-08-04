@@ -4,6 +4,14 @@ from collections import defaultdict
 from typing import Dict
 
 
+# RPS (remote pooled storage) ledger link keys. Server-pool ledgers are
+# per storage server; the L1-switch ledger is a single cluster-wide resource.
+RPS_READ_LINK = "rps_read"
+RPS_WRITE_LINK = "rps_write"
+RPS_SWITCH_READ_LINK = "rps_switch_read"
+RPS_SWITCH_WRITE_LINK = "rps_switch_write"
+
+
 class TransferBandwidthLedger:
     """Tracks in-flight transfers per physical link.
 
@@ -11,6 +19,8 @@ class TransferBandwidthLedger:
       - "cpu": GPU <-> CPU (PCIe)
       - "ssd_write": GPU -> SSD
       - "ssd_read": SSD -> CPU
+      - "rps_read" / "rps_write": per-server RPS pool
+      - "rps_switch_read" / "rps_switch_write": shared L1 switch
 
     Transfers on the same link share the link's bandwidth: the effective
     bandwidth of a new transfer is ``theoretical * efficiency / concurrency``

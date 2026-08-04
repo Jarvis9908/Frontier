@@ -514,6 +514,156 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
             )
         },
     )
+    # ------------------------------------------------------------------
+    # RPS (remote pooled storage) tier: a cross-domain shared storage pool
+    # behind an L1 switch. Each server aggregates N SSDs; transfers traverse
+    # the server pool and the switch as serial resources (dual ledgers).
+    # See docs/roadmap/rps-multi-level-cache-design.md.
+    # ------------------------------------------------------------------
+    rps_ssds_per_server: int = field(
+        default=0,
+        metadata={
+            "help": (
+                "SSDs per storage server. > 0 enables the RPS tier "
+                "(0 = disabled, default)."
+            )
+        },
+    )
+    rps_num_servers: int = field(
+        default=1,
+        metadata={
+            "help": "Number of storage servers in the shared RPS pool."
+        },
+    )
+    rps_per_ssd_capacity_gb: float = field(
+        default=65536.0,
+        metadata={
+            "help": (
+                "Per-SSD capacity in GiB (default 65536.0 = 64 TB). Server "
+                "capacity = rps_ssds_per_server x per-SSD capacity; cluster "
+                "total = rps_num_servers x server capacity."
+            )
+        },
+    )
+    rps_per_ssd_read_bandwidth_gbps: float = field(
+        default=320.0,
+        metadata={
+            "help": (
+                "Per-SSD theoretical read bandwidth in Gbps "
+                "(default 320.0 = 40 GB/s; note B, not b)."
+            )
+        },
+    )
+    rps_per_ssd_write_bandwidth_gbps: float = field(
+        default=160.0,
+        metadata={
+            "help": (
+                "Per-SSD theoretical write bandwidth in Gbps "
+                "(default 160.0 = 20 GB/s)."
+            )
+        },
+    )
+    rps_per_ssd_read_latency_ms: float = field(
+        default=0.2,
+        metadata={"help": "Per-SSD read fixed latency in milliseconds."},
+    )
+    rps_per_ssd_write_latency_ms: float = field(
+        default=0.2,
+        metadata={"help": "Per-SSD write fixed latency in milliseconds."},
+    )
+    rps_pooling_efficiency: float = field(
+        default=1.0,
+        metadata={
+            "help": (
+                "Aggregated-pool bandwidth factor in (0, 1] applied to "
+                "'SSDs x per-SSD bandwidth' (1.0 = linear aggregation)."
+            )
+        },
+    )
+    rps_io_mode: str = field(
+        default="staged",
+        metadata={
+            "help": (
+                "RPS I/O transport: 'staged' (RPS->CPU->GPU loads with CPU "
+                "copy promotion, default) or 'rdma' (single-segment direct "
+                "reads/writes, no CPU copy; requires enable_async_load=True)."
+            ),
+            "choices": ["staged", "rdma"],
+        },
+    )
+    rps_server_assignment: str = field(
+        default="domain",
+        metadata={
+            "help": (
+                "Request->RPS server policy: 'domain' (default; domain_id % "
+                "num_servers), 'session_hash', or 'round_robin'."
+            ),
+            "choices": ["domain", "session_hash", "round_robin"],
+        },
+    )
+    rps_network_latency_ms: float = field(
+        default=0.05,
+        metadata={
+            "help": "Fixed network latency per RPS network segment in ms."
+        },
+    )
+    l1_switch_bandwidth_gbps: float = field(
+        default=30000.0,
+        metadata={
+            "help": (
+                "L1 switch aggregate theoretical bandwidth in Gbps (default "
+                "30000.0; keep >= server-pool read aggregate for balanced "
+                "configs)."
+            )
+        },
+    )
+    l1_switch_efficiency: float = field(
+        default=0.8,
+        metadata={
+            "help": (
+                "Switch effective-bandwidth factor in (0, 1] applied on top "
+                "of the global bandwidth_efficiency."
+            )
+        },
+    )
+    rps_buffer_pool_mb: float = field(
+        default=128.0,
+        metadata={
+            "help": (
+                "Per-domain RDMA registered buffer pool in MiB (default "
+                "128); caps concurrent in-flight RPS bytes in rdma mode, "
+                "larger transfers are chunked serially."
+            )
+        },
+    )
+    rps_chunk_size_mb: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Explicit RPS rdma chunk size in MiB. 0 = chunk at "
+                "rps_buffer_pool_mb."
+            )
+        },
+    )
+    rps_alignment_bytes: int = field(
+        default=4096,
+        metadata={
+            "help": (
+                "RPS rdma alignment (power of two >= 512); quantizes "
+                "transfer size for duration modeling only."
+            )
+        },
+    )
+    enable_rps_gc: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Enable per-server RPS GC long-tail latency simulation "
+                "(reuses the gc_* parameter family). Requires RPS enabled "
+                "and enable_async_load=True."
+            )
+        },
+    )
 
     def __post_init__(self) -> None:
         _require_non_negative(self.cpu_capacity_gb, "cpu_capacity_gb")
@@ -712,6 +862,91 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
                 f"{self.gc_occupancy_high_watermark}, low="
                 f"{self.gc_occupancy_low_watermark}"
             )
+        # ------------------------------------------------------------------
+        # RPS (remote pooled storage) tier validation.
+        # ------------------------------------------------------------------
+        _require_non_negative(self.rps_ssds_per_server, "rps_ssds_per_server")
+        _require_positive(self.rps_num_servers, "rps_num_servers")
+        _require_positive(
+            self.rps_per_ssd_capacity_gb, "rps_per_ssd_capacity_gb"
+        )
+        _require_positive(
+            self.rps_per_ssd_read_bandwidth_gbps,
+            "rps_per_ssd_read_bandwidth_gbps",
+        )
+        _require_positive(
+            self.rps_per_ssd_write_bandwidth_gbps,
+            "rps_per_ssd_write_bandwidth_gbps",
+        )
+        _require_non_negative(
+            self.rps_per_ssd_read_latency_ms, "rps_per_ssd_read_latency_ms"
+        )
+        _require_non_negative(
+            self.rps_per_ssd_write_latency_ms, "rps_per_ssd_write_latency_ms"
+        )
+        if not 0.0 < self.rps_pooling_efficiency <= 1.0:
+            raise ValueError(
+                "rps_pooling_efficiency must be in (0, 1], "
+                f"got {self.rps_pooling_efficiency}"
+            )
+        if self.rps_io_mode not in ("staged", "rdma"):
+            raise ValueError(
+                "rps_io_mode must be one of ('staged', 'rdma'), "
+                f"got {self.rps_io_mode!r}"
+            )
+        if self.rps_server_assignment not in (
+            "domain",
+            "session_hash",
+            "round_robin",
+        ):
+            raise ValueError(
+                "rps_server_assignment must be one of "
+                "('domain', 'session_hash', 'round_robin'), "
+                f"got {self.rps_server_assignment!r}"
+            )
+        _require_non_negative(
+            self.rps_network_latency_ms, "rps_network_latency_ms"
+        )
+        _require_positive(
+            self.l1_switch_bandwidth_gbps, "l1_switch_bandwidth_gbps"
+        )
+        if not 0.0 < self.l1_switch_efficiency <= 1.0:
+            raise ValueError(
+                "l1_switch_efficiency must be in (0, 1], "
+                f"got {self.l1_switch_efficiency}"
+            )
+        _require_positive(self.rps_buffer_pool_mb, "rps_buffer_pool_mb")
+        _require_non_negative(self.rps_chunk_size_mb, "rps_chunk_size_mb")
+        if (
+            self.rps_alignment_bytes < 512
+            or (self.rps_alignment_bytes & (self.rps_alignment_bytes - 1)) != 0
+        ):
+            raise ValueError(
+                "rps_alignment_bytes must be a power of two >= 512, "
+                f"got {self.rps_alignment_bytes}"
+            )
+        rps_enabled = self.rps_ssds_per_server > 0
+        if self.rps_io_mode == "rdma":
+            if not rps_enabled:
+                raise ValueError(
+                    "rps_io_mode='rdma' requires rps_ssds_per_server > 0 "
+                    "(rdma is a transport mode of the RPS tier)"
+                )
+            if not self.enable_async_load:
+                raise ValueError(
+                    "rps_io_mode='rdma' requires enable_async_load=True "
+                    "(rdma is modeled on the event-driven async path)"
+                )
+        if self.enable_rps_gc:
+            if not rps_enabled:
+                raise ValueError(
+                    "enable_rps_gc=True requires rps_ssds_per_server > 0"
+                )
+            if not self.enable_async_load:
+                raise ValueError(
+                    "enable_rps_gc=True requires enable_async_load=True "
+                    "(GC is modeled on the event-driven async path)"
+                )
 
     @classmethod
     def get_type(cls) -> MultiLevelCacheType:

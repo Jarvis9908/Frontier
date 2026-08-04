@@ -15,6 +15,12 @@ class KVCacheTier(str, Enum):
     GPU = "gpu"
     CPU = "cpu"
     SSD = "ssd"
+    RPS = "rps"
+
+
+# Tiers that hold independent lower-tier copies managed by TieredCacheManager
+# (GPU blocks live in the KVCacheManager block pool and are not recorded here).
+_LOWER_TIERS = (KVCacheTier.CPU, KVCacheTier.SSD, KVCacheTier.RPS)
 
 
 class TierBlockState(str, Enum):
@@ -47,14 +53,19 @@ class TierBlockRecord:
 
 
 class TieredCacheManager:
-    """Per-replica lower-tier KV cache (CPU + SSD in phase 2).
+    """Per-replica lower-tier KV cache (CPU + SSD + RPS).
 
     Each tier owns independent copies of prefix-cache blocks. Store is
     write-through fan-out (a copy is written to every enabled tier when a
     block is produced); lookup is ordered (GPU handled by KVCacheManager,
-    then CPU, then SSD); eviction is per-tier LRU and never moves data
-    between tiers. Loads are asynchronous: LOADING states are pinned and
+    then CPU, then SSD, then RPS); eviction is per-tier LRU and never moves
+    data between tiers. Loads are asynchronous: LOADING states are pinned and
     completed by DES events.
+
+    Capacity / LRU / used / write-pending state is parameterized by
+    ``KVCacheTier``; CPU and SSD keep their legacy public helpers and stats
+    keys, and RPS is a third tier with the same state machine plus
+    RPS-specific load methods (staged promotion vs direct single-segment).
     """
 
     def __init__(
@@ -63,20 +74,27 @@ class TieredCacheManager:
         num_cpu_blocks: int,
         bytes_per_block: int,
         num_ssd_blocks: int = 0,
+        num_rps_blocks: int = 0,
     ) -> None:
         self._config = config
-        self._num_cpu_blocks = int(num_cpu_blocks)
-        self._num_ssd_blocks = int(num_ssd_blocks)
+        self._num_blocks: Dict[KVCacheTier, int] = {
+            KVCacheTier.CPU: int(num_cpu_blocks),
+            KVCacheTier.SSD: int(num_ssd_blocks),
+            KVCacheTier.RPS: int(num_rps_blocks),
+        }
         self._bytes_per_block = int(bytes_per_block)
         self._records: Dict[Hashable, Dict[KVCacheTier, TierBlockRecord]] = (
             defaultdict(dict)
         )
-        self._cpu_lru: "OrderedDict[Hashable, None]" = OrderedDict()
-        self._ssd_lru: "OrderedDict[Hashable, None]" = OrderedDict()
-        self._num_cpu_used_blocks = 0
-        self._num_ssd_used_blocks = 0
-        self._cpu_write_pending = 0
-        self._ssd_write_pending = 0
+        self._lrus: Dict[KVCacheTier, "OrderedDict[Hashable, None]"] = {
+            tier: OrderedDict() for tier in _LOWER_TIERS
+        }
+        self._num_used_blocks: Dict[KVCacheTier, int] = {
+            tier: 0 for tier in _LOWER_TIERS
+        }
+        self._write_pending: Dict[KVCacheTier, int] = {
+            tier: 0 for tier in _LOWER_TIERS
+        }
         # lookup counts for store_threshold filtering (only used when >= 2)
         self._lookup_counts: Dict[Hashable, int] = {}
         # hashes stored at least once in any tier (write-amplification basis)
@@ -88,41 +106,30 @@ class TieredCacheManager:
         self.evict_count = 0
         self.cpu_evict_count = 0
         self.ssd_evict_count = 0
+        self.rps_evict_count = 0
         self.cpu_lookup_count = 0
         self.cpu_hit_count = 0
         self.ssd_lookup_count = 0
         self.ssd_hit_count = 0
+        self.rps_lookup_count = 0
+        self.rps_hit_count = 0
 
     # ------------------------------------------------------------------
     # Capacity helpers
     # ------------------------------------------------------------------
 
     def is_tier_enabled(self, tier: KVCacheTier) -> bool:
-        if tier == KVCacheTier.CPU:
-            return self._num_cpu_blocks > 0
-        if tier == KVCacheTier.SSD:
-            return self._num_ssd_blocks > 0
-        return False
+        return self.num_blocks(tier) > 0
 
     @property
     def enabled(self) -> bool:
-        return self.is_tier_enabled(KVCacheTier.CPU) or self.is_tier_enabled(
-            KVCacheTier.SSD
-        )
+        return any(self.is_tier_enabled(tier) for tier in _LOWER_TIERS)
 
     def num_blocks(self, tier: KVCacheTier) -> int:
-        if tier == KVCacheTier.CPU:
-            return self._num_cpu_blocks
-        if tier == KVCacheTier.SSD:
-            return self._num_ssd_blocks
-        return 0
+        return int(self._num_blocks.get(tier, 0))
 
     def num_used_blocks(self, tier: KVCacheTier) -> int:
-        if tier == KVCacheTier.CPU:
-            return self._num_cpu_used_blocks
-        if tier == KVCacheTier.SSD:
-            return self._num_ssd_used_blocks
-        return 0
+        return int(self._num_used_blocks.get(tier, 0))
 
     def num_free_blocks(self, tier: KVCacheTier) -> int:
         return self.num_blocks(tier) - self.num_used_blocks(tier)
@@ -154,27 +161,26 @@ class TieredCacheManager:
         return self.usage(KVCacheTier.CPU)
 
     def _lru(self, tier: KVCacheTier) -> "OrderedDict[Hashable, None]":
-        if tier == KVCacheTier.CPU:
-            return self._cpu_lru
-        if tier == KVCacheTier.SSD:
-            return self._ssd_lru
-        raise ValueError(f"Unsupported LRU tier: {tier}")
+        if tier not in self._lrus:
+            raise ValueError(f"Unsupported LRU tier: {tier}")
+        return self._lrus[tier]
 
     def _record(self, block_hash: Hashable, tier: KVCacheTier) -> Optional[TierBlockRecord]:
         return self._records.get(block_hash, {}).get(tier)
 
     # ------------------------------------------------------------------
-    # Lookup (read path, ordered CPU -> SSD)
+    # Lookup (read path, ordered CPU -> SSD -> RPS)
     # ------------------------------------------------------------------
 
     def lookup(self, block_hash: Hashable) -> TierLookupResult:
-        """Check lower-tier copies in order (CPU then SSD)."""
+        """Check lower-tier copies in order (CPU, then SSD, then RPS)."""
         if not self.enabled:
             return TierLookupResult.MISS
-        cpu_result = self.lookup_tier(block_hash, KVCacheTier.CPU)
-        if cpu_result != TierLookupResult.MISS:
-            return cpu_result
-        return self.lookup_tier(block_hash, KVCacheTier.SSD)
+        for tier in _LOWER_TIERS:
+            result = self.lookup_tier(block_hash, tier)
+            if result != TierLookupResult.MISS:
+                return result
+        return TierLookupResult.MISS
 
     def lookup_tier(
         self, block_hash: Hashable, tier: KVCacheTier
@@ -188,16 +194,20 @@ class TieredCacheManager:
             )
         if tier == KVCacheTier.CPU:
             self.cpu_lookup_count += 1
-        else:
+        elif tier == KVCacheTier.SSD:
             self.ssd_lookup_count += 1
+        else:
+            self.rps_lookup_count += 1
         record = self._record(block_hash, tier)
         if record is None:
             return TierLookupResult.MISS
         if record.state == TierBlockState.READY:
             if tier == KVCacheTier.CPU:
                 self.cpu_hit_count += 1
-            else:
+            elif tier == KVCacheTier.SSD:
                 self.ssd_hit_count += 1
+            else:
+                self.rps_hit_count += 1
             self.touch([block_hash], tier)
             return TierLookupResult.HIT
         return TierLookupResult.HIT_PENDING
@@ -259,12 +269,8 @@ class TieredCacheManager:
                 last_access=0.0,
                 size_bytes=self._bytes_per_block,
             )
-            if tier == KVCacheTier.CPU:
-                self._num_cpu_used_blocks += 1
-                self._cpu_write_pending += 1
-            else:
-                self._num_ssd_used_blocks += 1
-                self._ssd_write_pending += 1
+            self._num_used_blocks[tier] += 1
+            self._write_pending[tier] += 1
             to_store.append(block_hash)
         return to_store
 
@@ -279,10 +285,7 @@ class TieredCacheManager:
             record = self._record(block_hash, tier)
             if record is None or record.state != TierBlockState.WRITING:
                 continue
-            if tier == KVCacheTier.CPU:
-                self._cpu_write_pending -= 1
-            else:
-                self._ssd_write_pending -= 1
+            self._write_pending[tier] -= 1
             if success:
                 record.state = TierBlockState.READY
                 record.ref_cnt = 0
@@ -293,10 +296,7 @@ class TieredCacheManager:
             else:
                 del self._records[block_hash][tier]
                 self._maybe_cleanup_hash(block_hash)
-                if tier == KVCacheTier.CPU:
-                    self._num_cpu_used_blocks -= 1
-                else:
-                    self._num_ssd_used_blocks -= 1
+                self._num_used_blocks[tier] -= 1
 
     # ------------------------------------------------------------------
     # Load path (async, event-driven)
@@ -332,7 +332,7 @@ class TieredCacheManager:
                 record.num_layers = num_layers
                 record.layer_progress = 0
                 record.cpu_gpu_in_flight += 1
-                self._cpu_lru.pop(block_hash, None)
+                self._lru(KVCacheTier.CPU).pop(block_hash, None)
                 loaded.append(block_hash)
             elif allow_partial and record.state == TierBlockState.LOADING:
                 record.num_layers = num_layers
@@ -344,17 +344,28 @@ class TieredCacheManager:
         self, hashes: List[Hashable], num_layers: int = 1
     ) -> List[Hashable]:
         """Mark SSD READY copies as LOADING (pinned during SSD->CPU read)."""
+        return self._begin_source_load(KVCacheTier.SSD, hashes, num_layers)
+
+    def begin_rps_load(
+        self, hashes: List[Hashable], num_layers: int = 1
+    ) -> List[Hashable]:
+        """Mark RPS READY copies as LOADING (pinned during RPS->CPU/GPU read)."""
+        return self._begin_source_load(KVCacheTier.RPS, hashes, num_layers)
+
+    def _begin_source_load(
+        self, source_tier: KVCacheTier, hashes: List[Hashable], num_layers: int
+    ) -> List[Hashable]:
         loaded: List[Hashable] = []
         num_layers = max(int(num_layers), 1)
         for block_hash in hashes:
-            record = self._record(block_hash, KVCacheTier.SSD)
+            record = self._record(block_hash, source_tier)
             if record is None or record.state != TierBlockState.READY:
                 continue
             record.state = TierBlockState.LOADING
             record.ref_cnt = 1
             record.num_layers = num_layers
             record.layer_progress = 0
-            self._ssd_lru.pop(block_hash, None)
+            self._lru(source_tier).pop(block_hash, None)
             loaded.append(block_hash)
         return loaded
 
@@ -364,19 +375,48 @@ class TieredCacheManager:
         layer_id: int = 0,
         num_layers: int = 1,
     ) -> tuple[List[Hashable], List[Hashable]]:
-        """SSD->CPU segment finished.
+        """SSD->CPU segment finished (staged promotion to CPU)."""
+        return self._on_source_to_cpu_complete(
+            KVCacheTier.SSD, hashes, layer_id, num_layers
+        )
 
-        SSD copies stay LOADING until all layers are transferred (HIT_PENDING
-        while partially loaded; the copy is retained). Each hash also gets or
-        advances a CPU promotion copy. In layerwise mode the CPU copy is
-        created with ``layer_progress = layer_id + 1`` and stays LOADING until
-        every layer has been promoted. If the CPU tier has no room and nothing
-        is evictable, the hash is reported as failed.
+    def on_rps_to_cpu_complete(
+        self,
+        hashes: List[Hashable],
+        layer_id: int = 0,
+        num_layers: int = 1,
+    ) -> tuple[List[Hashable], List[Hashable]]:
+        """RPS->CPU segment finished (staged promotion to CPU).
 
-        SSD-only (``num_cpu_blocks == 0``) follows LMCache semantics: the
-        SSD->CPU segment stages through transient host memory and no
-        persistent CPU copy is retained, so the transfer is always reported
-        as ok and the subsequent CPU->GPU segment proceeds normally.
+        Mirrors the SSD staged path: the RPS copy advances its layer
+        progress, and a CPU promotion copy is created/advanced. With the CPU
+        tier disabled (RPS-only staged), the segment stages through transient
+        host memory and no persistent CPU copy is retained.
+        """
+        return self._on_source_to_cpu_complete(
+            KVCacheTier.RPS, hashes, layer_id, num_layers
+        )
+
+    def _on_source_to_cpu_complete(
+        self,
+        source_tier: KVCacheTier,
+        hashes: List[Hashable],
+        layer_id: int = 0,
+        num_layers: int = 1,
+    ) -> tuple[List[Hashable], List[Hashable]]:
+        """Source tier -> CPU segment finished.
+
+        Source copies stay LOADING until all layers are transferred
+        (HIT_PENDING while partially loaded; the copy is retained). Each hash
+        also gets or advances a CPU promotion copy. In layerwise mode the CPU
+        copy is created with ``layer_progress = layer_id + 1`` and stays
+        LOADING until every layer has been promoted. If the CPU tier has no
+        room and nothing is evictable, the hash is reported as failed.
+
+        Source-only (``num_cpu_blocks == 0``) follows LMCache semantics: the
+        segment stages through transient host memory and no persistent CPU
+        copy is retained, so the transfer is always reported as ok and the
+        subsequent CPU->GPU segment proceeds normally.
 
         Returns ``(ok_hashes, failed_hashes)``.
         """
@@ -386,18 +426,21 @@ class TieredCacheManager:
         num_layers = max(int(num_layers), 1)
         progress = min(layer_id + 1, num_layers)
         for block_hash in hashes:
-            ssd_record = self._record(block_hash, KVCacheTier.SSD)
-            if ssd_record is not None and ssd_record.state == TierBlockState.LOADING:
-                ssd_record.layer_progress = max(
-                    int(ssd_record.layer_progress), progress
+            source_record = self._record(block_hash, source_tier)
+            if (
+                source_record is not None
+                and source_record.state == TierBlockState.LOADING
+            ):
+                source_record.layer_progress = max(
+                    int(source_record.layer_progress), progress
                 )
-                if ssd_record.layer_progress >= ssd_record.num_layers:
-                    ssd_record.state = TierBlockState.READY
-                    ssd_record.ref_cnt = 0
-                    self._ssd_lru[block_hash] = None
+                if source_record.layer_progress >= source_record.num_layers:
+                    source_record.state = TierBlockState.READY
+                    source_record.ref_cnt = 0
+                    self._lru(source_tier)[block_hash] = None
 
             if not self.is_tier_enabled(KVCacheTier.CPU):
-                # SSD-only: transient host staging, no persistent CPU copy.
+                # Source-only: transient host staging, no persistent CPU copy.
                 ok.append(block_hash)
                 continue
 
@@ -421,10 +464,12 @@ class TieredCacheManager:
                 ):
                     cpu_record.state = TierBlockState.READY
                     cpu_record.ref_cnt = 0
-                    self._cpu_lru[block_hash] = None
+                    self._lru(KVCacheTier.CPU)[block_hash] = None
                 ok.append(block_hash)
                 continue
-            if self._num_cpu_used_blocks >= self._num_cpu_blocks:
+            if self.num_used_blocks(KVCacheTier.CPU) >= self.num_blocks(
+                KVCacheTier.CPU
+            ):
                 if not self._evict_lru_block(KVCacheTier.CPU):
                     failed.append(block_hash)
                     continue
@@ -442,9 +487,9 @@ class TieredCacheManager:
                 num_layers=num_layers,
                 layer_progress=progress,
             )
-            self._num_cpu_used_blocks += 1
+            self._num_used_blocks[KVCacheTier.CPU] += 1
             if progress >= num_layers:
-                self._cpu_lru[block_hash] = None
+                self._lru(KVCacheTier.CPU)[block_hash] = None
             ok.append(block_hash)
         return ok, failed
 
@@ -476,7 +521,7 @@ class TieredCacheManager:
                 record.cpu_gpu_in_flight = max(
                     0, int(record.cpu_gpu_in_flight) - 1
                 )
-                self._cpu_lru[block_hash] = None
+                self._lru(KVCacheTier.CPU)[block_hash] = None
                 continue
             record.cpu_gpu_in_flight = max(
                 0, int(record.cpu_gpu_in_flight) - 1
@@ -489,7 +534,7 @@ class TieredCacheManager:
                 continue
             record.state = TierBlockState.READY
             record.ref_cnt = 0
-            self._cpu_lru[block_hash] = None
+            self._lru(KVCacheTier.CPU)[block_hash] = None
 
     def on_gds_load_complete(
         self,
@@ -497,18 +542,42 @@ class TieredCacheManager:
         layer_id: int = 0,
         num_layers: int = 1,
     ) -> None:
-        """GDS SSD -> GPU direct load finished; SSD copies stay resident.
+        """GDS SSD -> GPU direct load finished; SSD copies stay resident."""
+        self._on_direct_load_complete(
+            KVCacheTier.SSD, hashes, layer_id, num_layers
+        )
 
-        Unlike the staged path, a GDS load never creates or advances a CPU
+    def on_rps_load_complete(
+        self,
+        hashes: List[Hashable],
+        layer_id: int = 0,
+        num_layers: int = 1,
+    ) -> None:
+        """RPS -> GPU direct load finished (rdma mode); RPS copies stay
+        resident and no CPU copy is created (mirrors the GDS path)."""
+        self._on_direct_load_complete(
+            KVCacheTier.RPS, hashes, layer_id, num_layers
+        )
+
+    def _on_direct_load_complete(
+        self,
+        tier: KVCacheTier,
+        hashes: List[Hashable],
+        layer_id: int = 0,
+        num_layers: int = 1,
+    ) -> None:
+        """Direct source tier -> GPU load finished; copies stay resident.
+
+        Unlike the staged path, a direct load never creates or advances a CPU
         copy (data goes straight to GPU memory). Layerwise mode advances one
-        layer per call; the record only returns to READY (unpinned) after
-        the final layer completes.
+        layer per call; the record only returns to READY (unpinned) after the
+        final layer completes.
         """
         layer_id = max(int(layer_id), 0)
         num_layers = max(int(num_layers), 1)
         progress = min(layer_id + 1, num_layers)
         for block_hash in hashes:
-            record = self._record(block_hash, KVCacheTier.SSD)
+            record = self._record(block_hash, tier)
             if record is None or record.state != TierBlockState.LOADING:
                 continue
             record.layer_progress = max(int(record.layer_progress), progress)
@@ -516,12 +585,21 @@ class TieredCacheManager:
                 continue
             record.state = TierBlockState.READY
             record.ref_cnt = 0
-            self._ssd_lru[block_hash] = None
+            self._lru(tier)[block_hash] = None
 
     def on_ssd_load_failed(self, hashes: List[Hashable]) -> None:
         """Roll back SSD LOADING copies to READY on failure."""
+        self._on_load_failed(KVCacheTier.SSD, hashes)
+
+    def on_rps_load_failed(self, hashes: List[Hashable]) -> None:
+        """Roll back RPS LOADING copies to READY on failure."""
+        self._on_load_failed(KVCacheTier.RPS, hashes)
+
+    def _on_load_failed(
+        self, tier: KVCacheTier, hashes: List[Hashable]
+    ) -> None:
         for block_hash in hashes:
-            record = self._record(block_hash, KVCacheTier.SSD)
+            record = self._record(block_hash, tier)
             if record is None or record.state != TierBlockState.LOADING:
                 continue
             record.state = TierBlockState.READY
@@ -529,7 +607,7 @@ class TieredCacheManager:
             record.layer_progress = max(
                 int(record.layer_progress), record.num_layers
             )
-            self._ssd_lru[block_hash] = None
+            self._lru(tier)[block_hash] = None
 
     # ------------------------------------------------------------------
     # Eviction (per-tier independent)
@@ -548,12 +626,13 @@ class TieredCacheManager:
             del lru[block_hash]
             del self._records[block_hash][tier]
             self._maybe_cleanup_hash(block_hash)
+            self._num_used_blocks[tier] -= 1
             if tier == KVCacheTier.CPU:
-                self._num_cpu_used_blocks -= 1
                 self.cpu_evict_count += 1
-            else:
-                self._num_ssd_used_blocks -= 1
+            elif tier == KVCacheTier.SSD:
                 self.ssd_evict_count += 1
+            else:
+                self.rps_evict_count += 1
             self.evict_count += 1
             return True
         return False
@@ -576,21 +655,27 @@ class TieredCacheManager:
 
     def make_stats(self) -> Dict[str, object]:
         return {
-            "cpu_capacity_blocks": self._num_cpu_blocks,
-            "cpu_used_blocks": self._num_cpu_used_blocks,
-            "cpu_write_pending": self._cpu_write_pending,
-            "ssd_capacity_blocks": self._num_ssd_blocks,
-            "ssd_used_blocks": self._num_ssd_used_blocks,
-            "ssd_write_pending": self._ssd_write_pending,
+            "cpu_capacity_blocks": self._num_blocks[KVCacheTier.CPU],
+            "cpu_used_blocks": self._num_used_blocks[KVCacheTier.CPU],
+            "cpu_write_pending": self._write_pending[KVCacheTier.CPU],
+            "ssd_capacity_blocks": self._num_blocks[KVCacheTier.SSD],
+            "ssd_used_blocks": self._num_used_blocks[KVCacheTier.SSD],
+            "ssd_write_pending": self._write_pending[KVCacheTier.SSD],
+            "rps_capacity_blocks": self._num_blocks[KVCacheTier.RPS],
+            "rps_used_blocks": self._num_used_blocks[KVCacheTier.RPS],
+            "rps_write_pending": self._write_pending[KVCacheTier.RPS],
             "store_count": self.store_count,
             "store_failure_count": self.store_failure_count,
             "evict_count": self.evict_count,
             "cpu_evict_count": self.cpu_evict_count,
             "ssd_evict_count": self.ssd_evict_count,
+            "rps_evict_count": self.rps_evict_count,
             "cpu_lookup_count": self.cpu_lookup_count,
             "cpu_hit_count": self.cpu_hit_count,
             "ssd_lookup_count": self.ssd_lookup_count,
             "ssd_hit_count": self.ssd_hit_count,
+            "rps_lookup_count": self.rps_lookup_count,
+            "rps_hit_count": self.rps_hit_count,
             "unique_blocks": self.unique_blocks,
             "unique_bytes": self.unique_bytes,
         }
