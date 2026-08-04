@@ -20,6 +20,7 @@ from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
 )
 from frontier.kv_cache_transfer.bandwidth_ledger import TransferBandwidthLedger
 from frontier.kv_cache_transfer.gds_io_budget import GdsIoBudget
+from frontier.kv_cache_transfer.rps_io_budget import RpsIoBudget
 from frontier.kv_cache_transfer.ssd_gc_state import SsdGcState
 from frontier.scheduler.utils.memory_planner import MemoryPlanner
 from frontier.types import ClusterType, MultiLevelCacheType
@@ -38,6 +39,7 @@ class SharedMultiLevelCacheContext:
     rps_pool: Optional[RpsPoolState] = None
     rps_io_mode: str = "staged"
     rps_ranks_per_node: int = 1
+    rps_io_budgets: Dict[int, RpsIoBudget] = field(default_factory=dict)
     async_load: bool = True
     ssd_io_mode: str = "staged"
     gds_supported: bool = True
@@ -95,6 +97,7 @@ def build_shared_multi_level_cache_context(
     gds_budgets: Dict[int, GdsIoBudget] = {}
     ssd_gc_states: Dict[int, SsdGcState] = {}
     rps_pool: Optional[RpsPoolState] = None
+    rps_io_budgets: Dict[int, RpsIoBudget] = {}
     num_domains = int(multi_level_cache_config.cache_domains_per_replica)
     for domain_id in range(num_domains):
         domains[domain_id] = TieredCacheManager(
@@ -125,6 +128,22 @@ def build_shared_multi_level_cache_context(
         num_rps_blocks = rps_num_blocks(
             multi_level_cache_config, bytes_per_block
         )
+        rps_io_budgets = {
+            domain_id: RpsIoBudget(
+                pool_bytes=int(
+                    float(
+                        getattr(
+                            multi_level_cache_config,
+                            "rps_buffer_pool_mb",
+                            128.0,
+                        )
+                        or 128.0
+                    )
+                    * (1024 * 1024)
+                )
+            )
+            for domain_id in range(num_domains)
+        }
         rps_pool = RpsPoolState(
             config=multi_level_cache_config,
             num_rps_blocks=num_rps_blocks,
@@ -180,4 +199,5 @@ def build_shared_multi_level_cache_context(
             getattr(multi_level_cache_config, "rps_io_mode", "staged")
         ),
         rps_ranks_per_node=ranks_per_node,
+        rps_io_budgets=rps_io_budgets,
     )

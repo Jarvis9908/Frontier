@@ -39,6 +39,7 @@ from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
 )
 from frontier.kv_cache_transfer.bandwidth_ledger import TransferBandwidthLedger
 from frontier.kv_cache_transfer.gds_io_budget import GdsIoBudget
+from frontier.kv_cache_transfer.rps_io_budget import RpsIoBudget
 from frontier.kv_cache_transfer.ssd_gc_state import SsdGcState
 from frontier.kv_cache.domain_resolver import resolve_cache_domain_id
 from frontier.logger import get_cluster_logger
@@ -274,6 +275,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._rps_io_mode: str = "staged"
         self._rps_ranks_per_node: int = 1
         self._rps_attn_tp: int = 1
+        self._rps_io_budgets: Dict[int, RpsIoBudget] = {}
         self._tier_transfer_predictor: Optional[AnalyticalTierTransferPredictor] = None
         self._tier_bandwidth_ledgers: Dict[int, TransferBandwidthLedger] = {}
         self._gds_io_budgets: Dict[int, GdsIoBudget] = {}
@@ -311,6 +313,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 self._ssd_gc_states = shared_context.ssd_gc_states
                 self._rps_pool = shared_context.rps_pool
                 self._rps_io_mode = shared_context.rps_io_mode
+                self._rps_io_budgets = shared_context.rps_io_budgets
                 self._rps_ranks_per_node = max(
                     int(shared_context.rps_ranks_per_node), 1
                 )
@@ -477,6 +480,22 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                                 multi_level_cache_config, "rps_io_mode", "staged"
                             )
                         )
+                        self._rps_io_budgets = {
+                            domain_id: RpsIoBudget(
+                                pool_bytes=int(
+                                    float(
+                                        getattr(
+                                            multi_level_cache_config,
+                                            "rps_buffer_pool_mb",
+                                            128.0,
+                                        )
+                                        or 128.0
+                                    )
+                                    * (1024 * 1024)
+                                )
+                            )
+                            for domain_id in range(num_domains)
+                        }
                         self._rps_attn_tp = max(
                             int(
                                 getattr(
@@ -583,6 +602,11 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
 
     def _rps_pool_state(self) -> Optional[RpsPoolState]:
         return self._rps_pool
+
+    def _rps_budget_for_domain(
+        self, domain_id: int
+    ) -> Optional[RpsIoBudget]:
+        return self._rps_io_budgets.get(int(domain_id))
 
     def _rps_server_id(self, request: Request) -> int:
         pool = self._rps_pool
@@ -2715,9 +2739,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     deferred.append(descriptor)
                     continue
             elif transport in ("rps_staged", "rps_rdma"):
-                budget = None
-                if self._rps_pool is not None:
-                    budget = self._rps_pool.budget(server_id)
+                budget = self._rps_budget_for_domain(
+                    descriptor.get("domain_id", 0)
+                )
                 if budget is not None and not budget.try_reserve(
                     descriptor["size_bytes"]
                 ):
@@ -2767,7 +2791,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 if server_ledger is not None:
                     server_ledger.end("rps_write")
                 pool.switch_ledger.end("rps_switch_write")
-                budget = pool.budget(server_id)
+                budget = self._rps_budget_for_domain(domain_id)
                 if budget is not None and rps_manager is not None:
                     budget.release(
                         self._rps_shared_bytes(
@@ -2898,7 +2922,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 )
                 shared_bpb = self._rps_shared_bytes_per_block(bytes_per_block)
                 if rps_io_mode == "rdma":
-                    budget = rps_pool.budget(server_id)
+                    budget = self._rps_budget_for_domain(domain_id)
                     if budget is not None and not budget.try_reserve(
                         rps_size_bytes
                     ):
@@ -3240,7 +3264,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 if server_ledger is not None:
                     server_ledger.end("rps_read")
                 pool.switch_ledger.end("rps_switch_read")
-                budget = pool.budget(server_id)
+                budget = self._rps_budget_for_domain(domain_id)
                 if budget is not None:
                     budget.release(
                         self._rps_shared_bytes(len(hashes), bytes_per_block)
@@ -3989,6 +4013,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             gds_budget = self._gds_io_budgets.get(domain_id)
             if gds_budget is not None:
                 entry["gds_io_budget"] = gds_budget.make_stats()
+            rps_budget = self._rps_budget_for_domain(domain_id)
+            if rps_budget is not None:
+                entry["rps_io_budget"] = rps_budget.make_stats()
             gc_state = self._ssd_gc_states.get(domain_id)
             if gc_state is not None and gc_state.enable_gc:
                 gc_stats = gc_state.make_stats()

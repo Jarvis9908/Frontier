@@ -1493,6 +1493,10 @@ class Simulator:
                         node_entry["gds_io_budget"] = dict(
                             entry["gds_io_budget"]
                         )
+                    if entry.get("rps_io_budget"):
+                        node_entry["rps_io_budget"] = dict(
+                            entry["rps_io_budget"]
+                        )
                     for tier in ("cpu", "ssd"):
                         node_bucket = node_entry.setdefault(tier, {})
                         agg_bucket = aggregated.setdefault(tier, {})

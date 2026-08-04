@@ -24,6 +24,7 @@ from frontier.kv_cache.tiered_cache_manager import (
 from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
     AnalyticalTierTransferPredictor,
 )
+from frontier.kv_cache_transfer.rps_io_budget import RpsIoBudget
 from frontier.types.replica_scheduler_type import ReplicaSchedulerType
 
 
@@ -368,6 +369,30 @@ def test_rps_predictor_disabled_raises() -> None:
     assert not predictor.rps_enabled()
     with pytest.raises(ValueError, match="disabled"):
         predictor.get_rps_net_time_ms(1000, False)
+
+
+def test_rps_io_budget_reserve_release_and_queue() -> None:
+    budget = RpsIoBudget(pool_bytes=1000)
+    assert budget.try_reserve(600) is True
+    assert budget.try_reserve(500) is False
+    assert budget.queued_attempts == 1
+    assert budget.in_flight_bytes == 600
+    budget.release(600)
+    assert budget.try_reserve(500) is True
+    stats = budget.make_stats()
+    assert stats["rps_pool_bytes"] == 1000
+    assert stats["rps_queued_attempts"] == 1
+    assert stats["rps_admitted_transfers"] == 2
+    assert stats["rps_peak_usage_bytes"] == 600
+
+
+def test_rps_io_budget_caps_large_transfers_at_pool_size() -> None:
+    budget = RpsIoBudget(pool_bytes=1000)
+    assert budget.try_reserve(100000) is True
+    assert budget.in_flight_bytes == 1000
+    assert budget.try_reserve(1) is False
+    budget.release(100000)
+    assert budget.in_flight_bytes == 0
 
 
 # ----------------------------------------------------------------------
