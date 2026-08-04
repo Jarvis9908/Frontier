@@ -34,6 +34,7 @@ class KVCacheManager:
         num_preallocate_tokens: int,
         multi_level_cache: Optional[TieredCacheManager] = None,
         multi_level_cache_domains: Optional[dict] = None,
+        rps_pool: Optional[object] = None,
     ) -> None:
         self.block_size = int(block_size)
         self.num_gpu_blocks = int(num_gpu_blocks)
@@ -48,6 +49,7 @@ class KVCacheManager:
         self.block_pool = BlockPool(self.num_gpu_blocks, self.enable_caching)
         self.multi_level_cache = multi_level_cache
         self.multi_level_cache_domains = dict(multi_level_cache_domains or {})
+        self._rps_pool = rps_pool
         self.req_to_blocks: defaultdict[int, list[KVCacheBlock]] = defaultdict(list)
         self.num_cached_blocks: dict[int, int] = {}
         self._newly_cached_block_hashes: defaultdict[int, list] = defaultdict(list)
@@ -147,9 +149,14 @@ class KVCacheManager:
                 if ssd_result == TierLookupResult.HIT_PENDING:
                     pending_tokens += self.block_size
                     break
-                rps_result = multi_level_cache.lookup_tier(
-                    block_hash, KVCacheTier.RPS
-                )
+                rps_result = TierLookupResult.MISS
+                if self._rps_pool is not None:
+                    server_id = self._rps_pool.resolve_server_id(request)
+                    rps_manager = self._rps_pool.server(server_id)
+                    if rps_manager is not None:
+                        rps_result = rps_manager.lookup_tier(
+                            block_hash, KVCacheTier.RPS
+                        )
                 if rps_result == TierLookupResult.HIT:
                     rps_hashes.append(block_hash)
                     continue

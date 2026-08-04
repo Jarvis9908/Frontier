@@ -583,6 +583,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     getattr(self._config, "num_preallocate_tokens", 0)
                 ),
                 multi_level_cache_domains=self._multi_level_cache_domains,
+                rps_pool=self._rps_pool,
             )
 
     def _multi_level_cache_for_domain(

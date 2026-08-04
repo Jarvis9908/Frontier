@@ -522,14 +522,24 @@ def test_lookup_order_cpu_then_ssd_then_rps() -> None:
     manager = _lookup_manager()
     tiered = manager.multi_level_cache
     assert tiered is not None
-    for block_hash, tier in (
-        (11, KVCacheTier.CPU),
-        (22, KVCacheTier.SSD),
-        (33, KVCacheTier.RPS),
-    ):
-        tiered.complete_store(
-            tiered.begin_store([block_hash], tier), tier
-        )
+    tiered.complete_store(
+        tiered.begin_store([11], KVCacheTier.CPU), KVCacheTier.CPU
+    )
+    tiered.complete_store(
+        tiered.begin_store([22], KVCacheTier.SSD), KVCacheTier.SSD
+    )
+    pool = RpsPoolState(
+        config=_rps_config(),
+        num_rps_blocks=8,
+        bytes_per_block=100,
+        num_servers=1,
+    )
+    server0 = pool.server(0)
+    assert server0 is not None
+    server0.complete_store(
+        server0.begin_store([33], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    manager._rps_pool = pool
     result = manager.lookup_prefix_blocks(_lookup_request([11, 22, 33, 44]))
     assert result.cpu_hashes == [11]
     assert result.ssd_hashes == [22]
@@ -549,6 +559,45 @@ def test_lookup_cpu_hit_beats_rps() -> None:
     result = manager.lookup_prefix_blocks(_lookup_request([11, 22]))
     assert result.cpu_hashes == [11]
     assert result.rps_hashes == []
+
+
+def test_lookup_uses_pool_servers_for_rps_tier() -> None:
+    """Real scheduler wiring: RPS copies live in the per-server managers."""
+    config = _rps_config(rps_num_servers=2)
+    pool = RpsPoolState(
+        config=config,
+        num_rps_blocks=8,
+        bytes_per_block=100,
+        num_servers=2,
+    )
+    server0 = pool.server(0)
+    assert server0 is not None
+    server0.complete_store(
+        server0.begin_store([33], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    domain = TieredCacheManager(
+        config=config,
+        num_cpu_blocks=8,
+        num_ssd_blocks=8,
+        num_rps_blocks=0,
+        bytes_per_block=100,
+    )
+    manager = KVCacheManager(
+        block_size=16,
+        num_gpu_blocks=16,
+        enable_caching=True,
+        caching_hash_algo="builtin",
+        num_preallocate_tokens=0,
+        multi_level_cache=domain,
+        rps_pool=pool,
+    )
+    request = _lookup_request([33, 44])
+    request.cache_domain_id = 1  # domain 1 -> server 1 (no copy)
+    assert manager.lookup_prefix_blocks(request).rps_hashes == []
+    request.cache_domain_id = 0  # domain 0 -> server 0 (copy present)
+    result = manager.lookup_prefix_blocks(request)
+    assert result.rps_hashes == [33]
+    assert result.rps_tokens == 16
 
 
 # ----------------------------------------------------------------------
