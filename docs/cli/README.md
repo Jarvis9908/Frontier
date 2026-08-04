@@ -259,6 +259,20 @@ python -m frontier.trace export outputs/examples/co-location/offline/dense_layer
 # open <run_dir>/export/perfetto_trace.json in https://ui.perfetto.dev
 ```
 
+RPS verification workflow (see
+`examples/architecture/co-location/offline/dense_rps_prefix_caching.sh`,
+`moe_rps_prefix_caching.sh`, and the Ascend variants
+`deepseek_v4_pro_ascend_rps.sh` / `kimi_k3_ascend_rps.sh` with
+`RPS_IO_MODE=staged|rdma`):
+
+```bash
+bash examples/architecture/co-location/offline/dense_rps_prefix_caching.sh
+python -m frontier.trace check  outputs/examples/co-location/offline/dense_rps_prefix_caching
+# RPS-only rdma / MoE CPU+SSD+RPS variants:
+RPS_IO_MODE=rdma bash examples/architecture/co-location/offline/dense_rps_prefix_caching.sh
+bash examples/architecture/co-location/offline/moe_rps_prefix_caching.sh
+```
+
 Deployment mapping: an 8-machine x 8-GPU DP deployment is
 `num_replicas=8` with one domain per replica; a single engine spanning machines
 is `num_replicas=1` with `cache_domains_per_replica=<nodes>` and

@@ -528,6 +528,56 @@ def _r24_gc_zero_when_disabled(conn, ctx) -> List[Dict[str, Any]]:
     return []
 
 
+def _r25_rps_layerwise_load_before_compute(conn, ctx) -> List[Dict[str, Any]]:
+    """RPS layerwise: compute layer i must not start before the RPS load
+    segment (rps_to_cpu / rps_to_gpu) of layer i ends."""
+    return _violations(
+        conn,
+        f"""
+        SELECT l.span_id AS location,
+               'rps load layer ' || l.layer_id || ' ends after compute starts'
+                 AS message
+        FROM spans l
+        JOIN spans c
+          ON c.name = 'prefill_layer'
+         AND c.layer_id = l.layer_id
+        JOIN span_requests lr ON lr.span_id = l.span_id
+        JOIN span_requests cr
+          ON cr.span_id = c.span_id
+         AND cr.request_id = lr.request_id
+        WHERE l.name = 'kv_cache_load'
+          AND l.layer_id IS NOT NULL
+          AND json_extract(l.attrs_json, '$.tier') = 'rps'
+          AND c.ts_ms < l.end_ms - {_TIME_TOLERANCE_MS}
+        """,
+    )
+
+
+def _r26_rps_gc_blocked_transfers_end_after_gc(conn, ctx) -> List[Dict[str, Any]]:
+    """RPS GC (full_block): a blocked RPS transfer must not end inside its
+    per-server GC window. RPS GC spans carry domain_id=server_id; RPS
+    transfer spans carry server_id."""
+    return _violations(
+        conn,
+        f"""
+        SELECT s.span_id AS location,
+               'blocked RPS transfer ends before its GC window' AS message
+        FROM spans s
+        JOIN spans g
+          ON g.kind = 'GC'
+         AND g.replica_id = s.replica_id
+         AND json_extract(g.attrs_json, '$.domain_id')
+             = json_extract(s.attrs_json, '$.server_id')
+        WHERE json_extract(s.attrs_json, '$.gc_blocked') = 1
+          AND json_extract(s.attrs_json, '$.tier') = 'rps'
+          AND json_extract(g.attrs_json, '$.gc_service_policy') = 'full_block'
+          AND s.ts_ms >= g.ts_ms - {_TIME_TOLERANCE_MS}
+          AND s.ts_ms < g.end_ms
+          AND s.end_ms < g.end_ms - {_TIME_TOLERANCE_MS}
+        """,
+    )
+
+
 RULES: List[Dict[str, Any]] = [
     {"id": "r1", "level": "error", "name": "meta_present", "check": _r1_meta_present},
     {"id": "r2", "level": "error", "name": "span_id_unique", "check": _r2_span_id_unique},
@@ -553,6 +603,8 @@ RULES: List[Dict[str, Any]] = [
     {"id": "r22", "level": "error", "name": "gc_blocked_transfers_end_after_gc", "check": _r22_gc_blocked_transfers_end_after_gc},
     {"id": "r23", "level": "warn", "name": "request_gc_wait_consistency", "check": _r23_request_gc_wait_consistency},
     {"id": "r24", "level": "error", "name": "gc_zero_when_disabled", "check": _r24_gc_zero_when_disabled},
+    {"id": "r25", "level": "error", "name": "rps_layerwise_load_before_compute", "check": _r25_rps_layerwise_load_before_compute},
+    {"id": "r26", "level": "error", "name": "rps_gc_blocked_transfers_end_after_gc", "check": _r26_rps_gc_blocked_transfers_end_after_gc},
 ]
 
 RULE_BY_ID = {rule["id"]: rule for rule in RULES}
