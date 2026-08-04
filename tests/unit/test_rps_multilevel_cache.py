@@ -25,6 +25,14 @@ from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
     AnalyticalTierTransferPredictor,
 )
 from frontier.kv_cache_transfer.rps_io_budget import RpsIoBudget
+from frontier.kv_cache_transfer.bandwidth_ledger import TransferBandwidthLedger
+from frontier.scheduler.replica_scheduler.layerwise_load_plan import (
+    LayerwiseLoadPlan,
+)
+from frontier.scheduler.replica_scheduler.vllm_v1_engine_replica_scheduler import (
+    VLLMv1EngineReplicaScheduler,
+)
+from frontier.types import ClusterType
 from frontier.types.replica_scheduler_type import ReplicaSchedulerType
 
 
@@ -539,3 +547,240 @@ def test_lookup_cpu_hit_beats_rps() -> None:
     result = manager.lookup_prefix_blocks(_lookup_request([11, 22]))
     assert result.cpu_hashes == [11]
     assert result.rps_hashes == []
+
+
+# ----------------------------------------------------------------------
+# M3: layerwise RPS chains
+# ----------------------------------------------------------------------
+
+
+def _make_rps_layerwise_scheduler(
+    num_layers: int = 2, rps_io_mode: str = "staged"
+):
+    config = AnalyticalMultiLevelCacheConfig(
+        rps_ssds_per_server=92,
+        rps_io_mode=rps_io_mode,
+        enable_async_load=True,
+        enable_layerwise_load=True,
+        bandwidth_efficiency=1.0,
+    )
+    pool = RpsPoolState(
+        config=config,
+        num_rps_blocks=64,
+        bytes_per_block=1024,
+        num_servers=1,
+    )
+    domain_manager = TieredCacheManager(
+        config=config,
+        num_cpu_blocks=0,
+        num_ssd_blocks=0,
+        num_rps_blocks=0,
+        bytes_per_block=1024,
+    )
+    scheduler = object.__new__(VLLMv1EngineReplicaScheduler)
+    scheduler._multi_level_cache_domains = {0: domain_manager}
+    scheduler._tier_bandwidth_ledgers = {0: TransferBandwidthLedger()}
+    scheduler._tier_transfer_predictor = AnalyticalTierTransferPredictor(
+        config
+    )
+    scheduler._rps_pool = pool
+    scheduler._rps_io_mode = rps_io_mode
+    scheduler._rps_ranks_per_node = 8
+    scheduler._rps_attn_tp = 8
+    scheduler._rps_io_budgets = {0: RpsIoBudget(pool_bytes=64 * 1024 * 1024)}
+    scheduler._layerwise_load_plans = {}
+    scheduler._layerwise_waiting_batches = {}
+    scheduler._layerwise_interference_factor = 0.0
+    scheduler._layerwise_load_count = 0
+    scheduler._layerwise_layers_loaded = 0
+    scheduler._layerwise_max_overlap_ms = 0.0
+    scheduler._replica_id = 0
+    scheduler._dp_id = 0
+    scheduler._cluster_type = ClusterType.MONOLITHIC
+    scheduler._kv_cache_manager = SimpleNamespace(
+        on_load_complete=lambda hashes, success=True: None
+    )
+    scheduler._find_request_by_id = lambda request_id: SimpleNamespace(
+        id=request_id,
+        on_multi_level_cache_load=lambda *a, **k: None,
+        on_multi_level_cache_gc_wait=lambda *a, **k: None,
+        set_layerwise_load_metrics=lambda **k: None,
+    )
+    return scheduler, pool
+
+
+def _make_rps_layerwise_plan(
+    rps_io_mode: str,
+    num_layers: int = 2,
+    server_id: int = 0,
+) -> LayerwiseLoadPlan:
+    return LayerwiseLoadPlan(
+        request_id=1,
+        cpu_hashes=[],
+        ssd_hashes=[],
+        rps_hashes=["r1"],
+        domain_id=0,
+        server_id=server_id,
+        num_layers=num_layers,
+        num_new_tokens=16,
+        pipeline_depth=2,
+        transport="rps_rdma" if rps_io_mode == "rdma" else "rps_staged",
+        rps_io_mode=rps_io_mode,
+        next_ssd_load_layer=num_layers,
+        ssd_loaded_upto=num_layers - 1,
+        next_rps_load_layer=0,
+        rps_loaded_upto=-1,
+    )
+
+
+def test_layerwise_rps_staged_dual_chain_and_a_bytes() -> None:
+    scheduler, pool = _make_rps_layerwise_scheduler(rps_io_mode="staged")
+    rps_manager = pool.server(0)
+    assert rps_manager is not None
+    rps_manager.complete_store(
+        rps_manager.begin_store(["r1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    plan = _make_rps_layerwise_plan("staged")
+    scheduler._layerwise_load_plans[1] = plan
+
+    issued = scheduler.take_pending_layerwise_load_events(
+        1.0, 0, 0, ClusterType.MONOLITHIC
+    )
+    assert len(issued) == 1
+    assert issued[0]._segment == "rps_to_cpu"
+    assert issued[0]._layer_id == 0
+    assert issued[0]._server_id == 0
+
+    scheduler.on_multi_level_cache_load_segment_start(
+        ["r1"], KVCacheTier.RPS, "rps_to_cpu", 0,
+        layer_id=0, num_layers=2, server_id=0,
+    )
+    events = scheduler._on_layerwise_load_segment_end(
+        hashes=["r1"],
+        tier=KVCacheTier.RPS,
+        segment="rps_to_cpu",
+        end_time=2.0,
+        start_time=1.0,
+        duration_ms=1.0,
+        request_ids=[1],
+        domain_id=0,
+        layer_id=0,
+        num_layers=2,
+        multi_level_cache=None,
+        ledger=None,
+        bytes_per_block=1024,
+        server_id=0,
+    )
+    segments = {event._segment for event in events}
+    assert "cpu_to_gpu" in segments
+    assert "rps_to_cpu" in segments
+    assert plan.rps_loaded_upto == 0
+    assert plan.next_cpu_load_layer == 1
+    # A' node-side bytes for the CPU segment: per-layer 512 B x 8 ranks.
+    cpu_event = next(e for e in events if e._segment == "cpu_to_gpu")
+    assert cpu_event._size_bytes == 512 * 8
+
+    # Finish the second RPS layer and both CPU layers to complete the plan.
+    scheduler.on_multi_level_cache_load_segment_start(
+        ["r1"], KVCacheTier.RPS, "rps_to_cpu", 0,
+        layer_id=1, num_layers=2, server_id=0,
+    )
+    scheduler._on_layerwise_load_segment_end(
+        hashes=["r1"],
+        tier=KVCacheTier.RPS,
+        segment="rps_to_cpu",
+        end_time=3.0,
+        start_time=2.0,
+        duration_ms=1.0,
+        request_ids=[1],
+        domain_id=0,
+        layer_id=1,
+        num_layers=2,
+        multi_level_cache=None,
+        ledger=None,
+        bytes_per_block=1024,
+        server_id=0,
+    )
+    scheduler.on_multi_level_cache_load_segment_start(
+        ["r1"], KVCacheTier.CPU, "cpu_to_gpu", 0,
+        layer_id=0, num_layers=2,
+    )
+    scheduler._on_layerwise_load_segment_end(
+        hashes=["r1"],
+        tier=KVCacheTier.CPU,
+        segment="cpu_to_gpu",
+        end_time=4.0,
+        start_time=3.0,
+        duration_ms=1.0,
+        request_ids=[1],
+        domain_id=0,
+        layer_id=0,
+        num_layers=2,
+        multi_level_cache=scheduler._multi_level_cache_domains[0],
+        ledger=None,
+        bytes_per_block=1024,
+    )
+    scheduler.on_multi_level_cache_load_segment_start(
+        ["r1"], KVCacheTier.CPU, "cpu_to_gpu", 0,
+        layer_id=1, num_layers=2,
+    )
+    scheduler._on_layerwise_load_segment_end(
+        hashes=["r1"],
+        tier=KVCacheTier.CPU,
+        segment="cpu_to_gpu",
+        end_time=5.0,
+        start_time=4.0,
+        duration_ms=1.0,
+        request_ids=[1],
+        domain_id=0,
+        layer_id=1,
+        num_layers=2,
+        multi_level_cache=scheduler._multi_level_cache_domains[0],
+        ledger=None,
+        bytes_per_block=1024,
+    )
+    assert 1 not in scheduler._layerwise_load_plans
+    assert scheduler._layerwise_load_count == 1
+
+
+def test_layerwise_rps_rdma_single_chain_completes_plan() -> None:
+    scheduler, pool = _make_rps_layerwise_scheduler(rps_io_mode="rdma")
+    rps_manager = pool.server(0)
+    assert rps_manager is not None
+    rps_manager.complete_store(
+        rps_manager.begin_store(["r1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    plan = _make_rps_layerwise_plan("rdma")
+    scheduler._layerwise_load_plans[1] = plan
+
+    issued = scheduler.take_pending_layerwise_load_events(
+        1.0, 0, 0, ClusterType.MONOLITHIC
+    )
+    assert len(issued) == 1
+    assert issued[0]._segment == "rps_to_gpu"
+
+    for layer_id in (0, 1):
+        scheduler.on_multi_level_cache_load_segment_start(
+            ["r1"], KVCacheTier.RPS, "rps_to_gpu", 0,
+            layer_id=layer_id, num_layers=2, server_id=0,
+        )
+        scheduler._on_layerwise_load_segment_end(
+            hashes=["r1"],
+            tier=KVCacheTier.RPS,
+            segment="rps_to_gpu",
+            end_time=float(layer_id + 2),
+            start_time=float(layer_id + 1),
+            duration_ms=1.0,
+            request_ids=[1],
+            domain_id=0,
+            layer_id=layer_id,
+            num_layers=2,
+            multi_level_cache=None,
+            ledger=None,
+            bytes_per_block=1024,
+            server_id=0,
+        )
+    assert 1 not in scheduler._layerwise_load_plans
+    assert scheduler._layerwise_load_count == 1
+    # rdma direct chain never creates a CPU copy.
+    assert rps_manager.num_cpu_used_blocks == 0

@@ -618,24 +618,60 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self, num_blocks: int, bytes_per_block: int
     ) -> int:
         """Full-replica bytes charged to the RPS pool / L1 switch ledgers."""
-        return int(num_blocks) * int(bytes_per_block) * self._rps_attn_tp
+        attn_tp = int(getattr(self, "_rps_attn_tp", 1) or 1)
+        return int(num_blocks) * int(bytes_per_block) * attn_tp
 
     def _rps_node_bytes(
         self, num_blocks: int, bytes_per_block: int
     ) -> int:
         """Node-side bytes charged to the per-domain CPU ledger (A')."""
+        ranks = int(getattr(self, "_rps_ranks_per_node", 1) or 1)
         return (
             int(num_blocks)
             * int(bytes_per_block)
-            * self._rps_ranks_per_node
+            * ranks
         )
 
     def _rps_shared_bytes_per_block(self, bytes_per_block: int) -> int:
-        return int(bytes_per_block) * self._rps_attn_tp
+        attn_tp = int(getattr(self, "_rps_attn_tp", 1) or 1)
+        return int(bytes_per_block) * attn_tp
 
     def _rps_node_bytes_per_block(self, bytes_per_block: int) -> int:
-        return int(bytes_per_block) * self._rps_ranks_per_node
+        ranks = int(getattr(self, "_rps_ranks_per_node", 1) or 1)
+        return int(bytes_per_block) * ranks
 
+    def _rps_shared_layer_bytes(
+        self, bytes_per_block: int, num_layers: int, num_blocks: int
+    ) -> int:
+        per_layer = max(
+            int(bytes_per_block) // max(int(num_layers), 1), 1
+        )
+        attn_tp = int(getattr(self, "_rps_attn_tp", 1) or 1)
+        return per_layer * int(num_blocks) * attn_tp
+
+    def _rps_node_layer_bytes(
+        self, bytes_per_block: int, num_layers: int, num_blocks: int
+    ) -> int:
+        per_layer = max(
+            int(bytes_per_block) // max(int(num_layers), 1), 1
+        )
+        ranks = int(getattr(self, "_rps_ranks_per_node", 1) or 1)
+        return per_layer * int(num_blocks) * ranks
+
+    def _plan_cpu_layer_bytes(
+        self, plan, bytes_per_block: int
+    ) -> int:
+        """Per-layer CPU->GPU bytes for a layerwise plan (A').
+
+        Local (CPU/SSD) hits keep per-rank bytes; RPS-promoted hits use the
+        node-side ``ranks_per_node`` multiplier.
+        """
+        num_layers = max(int(plan.num_layers), 1)
+        per_layer = max(int(bytes_per_block) // num_layers, 1)
+        local_blocks = len(plan.cpu_hashes) + len(plan.ssd_hashes)
+        return per_layer * local_blocks + self._rps_node_layer_bytes(
+            bytes_per_block, num_layers, len(plan.rps_hashes)
+        )
     def get_rps_gc_state(self, server_id: int) -> Optional[SsdGcState]:
         """Return the per-server RPS GC state machine (None when disabled)."""
         pool = self._rps_pool
@@ -3097,6 +3133,118 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 # Fall through to the CPU->GPU chain below: GDS plans with
                 # CPU-tier hits still stage those through host memory.
 
+            if plan.is_rps_rdma:
+                # RPS rdma direct-read chain: serial on the server pool + L1
+                # switch ledgers; each completed layer advances
+                # rps_loaded_upto, which gates prefill compute.
+                if self._rps_pool is None:
+                    continue
+                if (
+                    plan.next_rps_load_layer < plan.num_layers
+                    and plan.next_rps_load_layer
+                    <= plan.rps_loaded_upto + 1
+                ):
+                    layer_id = plan.next_rps_load_layer
+                    per_layer_bytes = self._rps_shared_layer_bytes(
+                        bytes_per_block,
+                        plan.num_layers,
+                        len(plan.rps_hashes),
+                    )
+                    budget = self._rps_budget_for_domain(plan.domain_id)
+                    if budget is not None and not budget.try_reserve(
+                        per_layer_bytes
+                    ):
+                        continue
+                    plan.rps_in_flight_layers += 1
+                    plan.next_rps_load_layer += 1
+                    server_ledger = self._rps_pool.server_ledger(
+                        plan.server_id
+                    )
+                    pool_concurrency = server_ledger.begin("rps_read")
+                    switch_concurrency = self._rps_pool.switch_ledger.begin(
+                        "rps_switch_read"
+                    )
+                    duration_ms = (
+                        self._tier_transfer_predictor.get_rps_layer_load_time_ms(
+                            len(plan.rps_hashes),
+                            self._rps_shared_bytes_per_block(bytes_per_block),
+                            plan.num_layers,
+                            pool_concurrency,
+                            switch_concurrency,
+                        )
+                    )
+                    events.append(
+                        KVCacheLoadStartEvent(
+                            time,
+                            replica_id,
+                            dp_id,
+                            cluster_type,
+                            KVCacheTier.RPS,
+                            "rps_to_gpu",
+                            list(plan.rps_hashes),
+                            per_layer_bytes,
+                            duration_ms,
+                            [request_id],
+                            True,
+                            plan.domain_id,
+                            layer_id,
+                            plan.num_layers,
+                            server_id=plan.server_id,
+                        )
+                    )
+                # Fall through to the CPU->GPU chain (mixed CPU+RPS plans).
+
+            if (
+                plan.is_rps_staged
+                and plan.next_rps_load_layer < plan.num_layers
+                and plan.next_rps_load_layer <= plan.rps_loaded_upto + 1
+            ):
+                if self._rps_pool is None:
+                    continue
+                layer_id = plan.next_rps_load_layer
+                plan.next_rps_load_layer += 1
+                server_ledger = self._rps_pool.server_ledger(
+                    plan.server_id
+                )
+                pool_concurrency = server_ledger.begin("rps_read")
+                switch_concurrency = self._rps_pool.switch_ledger.begin(
+                    "rps_switch_read"
+                )
+                duration_ms = (
+                    self._tier_transfer_predictor.get_rps_to_cpu_layer_load_time_ms(
+                        len(plan.rps_hashes),
+                        self._rps_shared_bytes_per_block(bytes_per_block),
+                        plan.num_layers,
+                        pool_concurrency,
+                        switch_concurrency,
+                    )
+                )
+                per_layer_bytes = self._rps_shared_layer_bytes(
+                    bytes_per_block,
+                    plan.num_layers,
+                    len(plan.rps_hashes),
+                )
+                events.append(
+                    KVCacheLoadStartEvent(
+                        time,
+                        replica_id,
+                        dp_id,
+                        cluster_type,
+                        KVCacheTier.RPS,
+                        "rps_to_cpu",
+                        list(plan.rps_hashes),
+                        per_layer_bytes,
+                        duration_ms,
+                        [request_id],
+                        True,
+                        plan.domain_id,
+                        layer_id,
+                        plan.num_layers,
+                        server_id=plan.server_id,
+                    )
+                )
+                continue
+
             if (
                 not plan.is_gds
                 and
@@ -3139,6 +3287,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 plan.next_cpu_load_layer >= plan.num_layers
                 or plan.next_cpu_load_layer > plan.loaded_upto + 1
                 or plan.next_cpu_load_layer > plan.ssd_loaded_upto
+                or plan.next_cpu_load_layer > plan.rps_source_ready_upto
             ):
                 continue
             hashes = list(plan.promoted_hashes)
@@ -3149,8 +3298,11 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             layer_id = plan.next_cpu_load_layer
             plan.next_cpu_load_layer += 1
             concurrency = ledger.begin("cpu")
-            duration_ms = self._tier_transfer_predictor.get_layer_load_time_ms(
-                len(hashes), bytes_per_block, plan.num_layers, concurrency
+            cpu_layer_bytes = self._plan_cpu_layer_bytes(
+                plan, bytes_per_block
+            )
+            duration_ms = self._tier_transfer_predictor.get_load_time_ms(
+                1, cpu_layer_bytes, concurrency
             )
             events.append(
                 KVCacheLoadStartEvent(
@@ -3161,7 +3313,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     KVCacheTier.CPU,
                     "cpu_to_gpu",
                     hashes,
-                    len(hashes) * bytes_per_block,
+                    cpu_layer_bytes,
                     duration_ms,
                     [request_id],
                     True,
@@ -3500,6 +3652,302 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
 
         events: List[Any] = []
 
+        if segment == "rps_to_gpu":
+            pool = self._rps_pool
+            rps_manager = pool.server(server_id) if pool is not None else None
+            if rps_manager is not None:
+                rps_manager.on_rps_load_complete(
+                    hashes, layer_id=layer_id, num_layers=num_layers
+                )
+            if pool is not None:
+                server_ledger = pool.server_ledger(server_id)
+                if server_ledger is not None:
+                    server_ledger.end("rps_read")
+                pool.switch_ledger.end("rps_switch_read")
+                budget = self._rps_budget_for_domain(domain_id)
+                if budget is not None:
+                    budget.release(
+                        self._rps_shared_layer_bytes(
+                            bytes_per_block, num_layers, len(hashes)
+                        )
+                    )
+                    rps_plan = self._layerwise_load_plans.get(request_ids[0])
+                    if rps_plan is not None:
+                        rps_plan.rps_in_flight_layers = max(
+                            0, int(rps_plan.rps_in_flight_layers) - 1
+                        )
+            for request_id in request_ids:
+                request = self._find_request_by_id(request_id)
+                if request is not None:
+                    request.on_multi_level_cache_load(
+                        duration_ms / 1e3,
+                        float(start_time),
+                        len(hashes),
+                        self._rps_shared_layer_bytes(
+                            bytes_per_block, num_layers, len(hashes)
+                        ),
+                    )
+                    if gc_wait_ms > 0:
+                        request.on_multi_level_cache_gc_wait(
+                            gc_wait_ms / 1e3, "load"
+                        )
+                plan = self._layerwise_load_plans.get(request_id)
+                if plan is None:
+                    continue
+                plan.rps_loaded_upto = max(plan.rps_loaded_upto, layer_id)
+                plan.load_bytes += self._rps_shared_layer_bytes(
+                    bytes_per_block, num_layers, len(hashes)
+                )
+                plan.load_time_s += duration_ms / 1e3
+                if plan.ready_upto() == 0 and plan.first_layer_ready_at == 0.0:
+                    plan.first_layer_ready_at = float(end_time)
+                    events.append(
+                        ReplicaScheduleEvent(
+                            end_time,
+                            self._replica_id,
+                            self._cluster_type,
+                            self._dp_id,
+                        )
+                    )
+                if not plan.is_complete:
+                    next_layer = plan.next_rps_load_layer
+                    if (
+                        next_layer < plan.num_layers
+                        and next_layer <= plan.rps_loaded_upto + 1
+                    ):
+                        next_per_layer = self._rps_shared_layer_bytes(
+                            bytes_per_block,
+                            plan.num_layers,
+                            len(plan.rps_hashes),
+                        )
+                        next_budget = self._rps_budget_for_domain(domain_id)
+                        if (
+                            next_budget is not None
+                            and not next_budget.try_reserve(next_per_layer)
+                        ):
+                            continue
+                        plan.rps_in_flight_layers += 1
+                        plan.next_rps_load_layer = next_layer + 1
+                        server_ledger = pool.server_ledger(server_id)
+                        pool_concurrency = server_ledger.begin("rps_read")
+                        switch_concurrency = pool.switch_ledger.begin(
+                            "rps_switch_read"
+                        )
+                        duration = (
+                            self._tier_transfer_predictor.get_rps_layer_load_time_ms(
+                                len(plan.rps_hashes),
+                                self._rps_shared_bytes_per_block(
+                                    bytes_per_block
+                                ),
+                                plan.num_layers,
+                                pool_concurrency,
+                                switch_concurrency,
+                            )
+                        )
+                        events.append(
+                            KVCacheLoadStartEvent(
+                                end_time,
+                                self._replica_id,
+                                self._dp_id,
+                                self._cluster_type,
+                                KVCacheTier.RPS,
+                                "rps_to_gpu",
+                                list(plan.rps_hashes),
+                                next_per_layer,
+                                duration,
+                                [request_id],
+                                True,
+                                domain_id,
+                                next_layer,
+                                plan.num_layers,
+                                server_id=server_id,
+                            )
+                        )
+                else:
+                    self._kv_cache_manager.on_load_complete(
+                        list(
+                            dict.fromkeys(
+                                list(plan.cpu_hashes)
+                                + list(plan.ssd_hashes)
+                                + list(plan.rps_hashes)
+                            )
+                        ),
+                        success=True,
+                    )
+                    self._layerwise_load_plans.pop(request_id, None)
+                    if request is not None:
+                        serial_time = max(
+                            plan.first_layer_ready_at - plan.registered_at, 0.0
+                        )
+                        request.set_layerwise_load_metrics(
+                            total_time=plan.load_time_s,
+                            serial_time=serial_time,
+                            pipeline_depth=plan.pipeline_depth,
+                        )
+                    self._layerwise_load_count += 1
+                    self._layerwise_layers_loaded += plan.num_layers
+                    overlap_s = max(plan.load_time_s - serial_time, 0.0)
+                    self._layerwise_max_overlap_ms = max(
+                        self._layerwise_max_overlap_ms, overlap_s * 1e3
+                    )
+                    events.append(
+                        ReplicaScheduleEvent(
+                            end_time,
+                            self._replica_id,
+                            self._cluster_type,
+                            self._dp_id,
+                        )
+                    )
+            events.extend(
+                self._resume_layerwise_waiting_batches(layer_id, end_time)
+            )
+            return events
+
+        if segment == "rps_to_cpu":
+            pool = self._rps_pool
+            rps_manager = pool.server(server_id) if pool is not None else None
+            ok_hashes, failed_hashes = (
+                rps_manager.on_rps_to_cpu_complete(
+                    hashes, layer_id=layer_id, num_layers=num_layers
+                )
+                if rps_manager is not None
+                else ([], [])
+            )
+            if pool is not None:
+                server_ledger = pool.server_ledger(server_id)
+                if server_ledger is not None:
+                    server_ledger.end("rps_read")
+                pool.switch_ledger.end("rps_switch_read")
+            if failed_hashes:
+                self._kv_cache_manager.on_load_complete(
+                    failed_hashes, success=False
+                )
+                if rps_manager is not None:
+                    rps_manager.on_rps_load_failed(failed_hashes)
+            for request_id in request_ids:
+                request = self._find_request_by_id(request_id)
+                if request is not None:
+                    request.on_multi_level_cache_load(
+                        duration_ms / 1e3,
+                        float(start_time),
+                        len(hashes),
+                        self._rps_shared_layer_bytes(
+                            bytes_per_block, num_layers, len(hashes)
+                        ),
+                    )
+                    if gc_wait_ms > 0:
+                        request.on_multi_level_cache_gc_wait(
+                            gc_wait_ms / 1e3, "load"
+                        )
+                plan = self._layerwise_load_plans.get(request_id)
+                if plan is not None:
+                    plan.rps_loaded_upto = max(
+                        plan.rps_loaded_upto, layer_id
+                    )
+                    plan.add_promoted(ok_hashes)
+                    plan.drop_failed_rps_hashes(failed_hashes)
+            for request_id in request_ids:
+                plan = self._layerwise_load_plans.get(request_id)
+                if plan is None:
+                    continue
+                if not plan.rps_hashes and not plan.promoted_hashes:
+                    self._layerwise_load_plans.pop(request_id, None)
+                    events.append(
+                        ReplicaScheduleEvent(
+                            end_time,
+                            self._replica_id,
+                            self._cluster_type,
+                            self._dp_id,
+                        )
+                    )
+                    continue
+                if (
+                    plan.rps_hashes
+                    and plan.next_rps_load_layer < plan.num_layers
+                    and plan.next_rps_load_layer
+                    <= plan.rps_loaded_upto + 1
+                ):
+                    rps_layer = plan.next_rps_load_layer
+                    plan.next_rps_load_layer += 1
+                    server_ledger = pool.server_ledger(server_id)
+                    pool_concurrency = server_ledger.begin("rps_read")
+                    switch_concurrency = pool.switch_ledger.begin(
+                        "rps_switch_read"
+                    )
+                    rps_duration = (
+                        self._tier_transfer_predictor.get_rps_to_cpu_layer_load_time_ms(
+                            len(plan.rps_hashes),
+                            self._rps_shared_bytes_per_block(bytes_per_block),
+                            plan.num_layers,
+                            pool_concurrency,
+                            switch_concurrency,
+                        )
+                    )
+                    per_layer_bytes = self._rps_shared_layer_bytes(
+                        bytes_per_block,
+                        plan.num_layers,
+                        len(plan.rps_hashes),
+                    )
+                    events.append(
+                        KVCacheLoadStartEvent(
+                            end_time,
+                            self._replica_id,
+                            self._dp_id,
+                            self._cluster_type,
+                            KVCacheTier.RPS,
+                            "rps_to_cpu",
+                            list(plan.rps_hashes),
+                            per_layer_bytes,
+                            rps_duration,
+                            [request_id],
+                            True,
+                            domain_id,
+                            rps_layer,
+                            plan.num_layers,
+                            server_id=server_id,
+                        )
+                    )
+                if (
+                    plan.promoted_hashes
+                    and plan.next_cpu_load_layer < plan.num_layers
+                    and plan.next_cpu_load_layer <= plan.loaded_upto + 1
+                    and plan.next_cpu_load_layer <= plan.rps_loaded_upto
+                    and plan.next_cpu_load_layer <= plan.ssd_loaded_upto
+                    and plan.next_cpu_load_layer <= layer_id + 1
+                ):
+                    cpu_layer = plan.next_cpu_load_layer
+                    plan.next_cpu_load_layer += 1
+                    cpu_concurrency = (
+                        ledger.begin("cpu") if ledger is not None else 1
+                    )
+                    cpu_layer_bytes = self._plan_cpu_layer_bytes(
+                        plan, bytes_per_block
+                    )
+                    cpu_duration = (
+                        self._tier_transfer_predictor.get_load_time_ms(
+                            1, cpu_layer_bytes, cpu_concurrency
+                        )
+                    )
+                    events.append(
+                        KVCacheLoadStartEvent(
+                            end_time,
+                            self._replica_id,
+                            self._dp_id,
+                            self._cluster_type,
+                            KVCacheTier.CPU,
+                            "cpu_to_gpu",
+                            list(plan.promoted_hashes),
+                            cpu_layer_bytes,
+                            cpu_duration,
+                            [request_id],
+                            False,
+                            domain_id,
+                            cpu_layer,
+                            plan.num_layers,
+                        )
+                    )
+            return events
+
         if segment == "ssd_to_gpu":
             multi_level_cache.on_gds_load_complete(
                 hashes, layer_id=layer_id, num_layers=num_layers
@@ -3599,7 +4047,14 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         )
                 else:
                     self._kv_cache_manager.on_load_complete(
-                        hashes, success=True
+                        list(
+                            dict.fromkeys(
+                                list(plan.cpu_hashes)
+                                + list(plan.ssd_hashes)
+                                + list(plan.rps_hashes)
+                            )
+                        ),
+                        success=True,
                     )
                     self._layerwise_load_plans.pop(request_id, None)
                     if request is not None:
@@ -3725,6 +4180,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     plan.next_cpu_load_layer < plan.num_layers
                     and plan.next_cpu_load_layer <= plan.loaded_upto + 1
                     and plan.next_cpu_load_layer <= plan.ssd_loaded_upto
+                    and plan.next_cpu_load_layer
+                    <= plan.rps_source_ready_upto
                     and plan.next_cpu_load_layer <= layer_id + 1
                 ):
                     cpu_layer = plan.next_cpu_load_layer
@@ -3732,12 +4189,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     cpu_concurrency = (
                         ledger.begin("cpu") if ledger is not None else 1
                     )
+                    cpu_layer_bytes = self._plan_cpu_layer_bytes(
+                        plan, bytes_per_block
+                    )
                     cpu_duration = (
-                        self._tier_transfer_predictor.get_layer_load_time_ms(
-                            len(plan.promoted_hashes),
-                            bytes_per_block,
-                            plan.num_layers,
-                            cpu_concurrency,
+                        self._tier_transfer_predictor.get_load_time_ms(
+                            1, cpu_layer_bytes, cpu_concurrency
                         )
                     )
                     events.append(
@@ -3749,7 +4206,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                             KVCacheTier.CPU,
                             "cpu_to_gpu",
                             list(plan.promoted_hashes),
-                            len(plan.promoted_hashes) * bytes_per_block,
+                            cpu_layer_bytes,
                             cpu_duration,
                             [request_id],
                             False,
@@ -3809,17 +4266,18 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 next_layer < plan.num_layers
                 and next_layer <= plan.loaded_upto + 1
                 and next_layer <= plan.ssd_loaded_upto
+                and next_layer <= plan.rps_source_ready_upto
                 and plan.promoted_hashes
             ):
                 plan.next_cpu_load_layer = next_layer + 1
                 concurrency = (
                     ledger.begin("cpu") if ledger is not None else 1
                 )
-                duration = self._tier_transfer_predictor.get_layer_load_time_ms(
-                    len(plan.promoted_hashes),
-                    bytes_per_block,
-                    plan.num_layers,
-                    concurrency,
+                cpu_layer_bytes = self._plan_cpu_layer_bytes(
+                    plan, bytes_per_block
+                )
+                duration = self._tier_transfer_predictor.get_load_time_ms(
+                    1, cpu_layer_bytes, concurrency
                 )
                 events.append(
                     KVCacheLoadStartEvent(
@@ -3830,7 +4288,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         KVCacheTier.CPU,
                         "cpu_to_gpu",
                         list(plan.promoted_hashes),
-                        len(plan.promoted_hashes) * bytes_per_block,
+                        cpu_layer_bytes,
                         duration,
                         [request_ids[0]],
                         False,
@@ -3843,7 +4301,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             self._kv_cache_manager.on_load_complete(
                 list(
                     dict.fromkeys(
-                        list(plan.cpu_hashes) + list(plan.ssd_hashes)
+                        list(plan.cpu_hashes)
+                        + list(plan.ssd_hashes)
+                        + list(plan.rps_hashes)
                     )
                 ),
                 success=True,
@@ -5575,8 +6035,15 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         ssd_hashes=list(ssd_hashes),
                         rps_hashes=list(rps_hashes),
                         domain_id=int(request.cache_domain_id),
-                        transport=self._ssd_transport_for_domain(
-                            int(request.cache_domain_id)
+                        server_id=self._rps_server_id(request),
+                        transport=(
+                            "rps_rdma"
+                            if rps_hashes and self._rps_io_mode == "rdma"
+                            else "rps_staged"
+                            if rps_hashes
+                            else self._ssd_transport_for_domain(
+                                int(request.cache_domain_id)
+                            )
                         ),
                         rps_io_mode=self._rps_io_mode,
                         num_layers=layerwise_num_layers,
@@ -5589,6 +6056,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         ),
                         ssd_loaded_upto=(
                             -1 if ssd_hashes else layerwise_num_layers - 1
+                        ),
+                        next_rps_load_layer=(
+                            0 if rps_hashes else layerwise_num_layers
+                        ),
+                        rps_loaded_upto=(
+                            -1 if rps_hashes else layerwise_num_layers - 1
                         ),
                     )
                     self._layerwise_load_plans[request.id] = plan

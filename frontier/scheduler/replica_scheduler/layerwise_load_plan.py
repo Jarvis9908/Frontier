@@ -32,13 +32,17 @@ class LayerwiseLoadPlan:
     transport: str = "staged"  # "staged" (SSD->CPU->GPU) | "gds" (direct)
     rps_io_mode: str = "staged"  # "staged" | "rdma" (used when rps_hashes set)
     rps_hashes: List[object] = field(default_factory=list)
+    server_id: int = -1
 
     loaded_upto: int = -1
     next_cpu_load_layer: int = 0
     ssd_loaded_upto: int = -1
     next_ssd_load_layer: int = 0
+    rps_loaded_upto: int = -1
+    next_rps_load_layer: int = 0
     admitted: bool = False
     gds_in_flight_layers: int = 0
+    rps_in_flight_layers: int = 0
 
     # Hashes that currently have a usable CPU copy for the CPU->GPU chain.
     # Initialized with the statically known CPU-tier hits and extended as
@@ -67,9 +71,12 @@ class LayerwiseLoadPlan:
         CPU+GDS plans still gate on ``loaded_upto`` because the CPU->GPU
         chain is the lagging GPU-side writer (it is gated on
         ``ssd_loaded_upto`` by the scheduler, mirroring staged semantics).
+        RPS rdma-only plans gate on ``rps_loaded_upto`` (direct read chain).
         """
         if self.is_gds and not self.cpu_hashes:
             return self.ssd_loaded_upto
+        if self.is_rps_rdma and not self.cpu_hashes:
+            return self.rps_loaded_upto
         return self.loaded_upto
 
     def __post_init__(self) -> None:
@@ -81,6 +88,25 @@ class LayerwiseLoadPlan:
     @property
     def is_gds(self) -> bool:
         return self.transport == "gds"
+
+    @property
+    def is_rps_rdma(self) -> bool:
+        return self.transport == "rps_rdma" and bool(self.rps_hashes)
+
+    @property
+    def is_rps_staged(self) -> bool:
+        return self.transport == "rps_staged" and bool(self.rps_hashes)
+
+    @property
+    def rps_source_ready_upto(self) -> int:
+        """RPS source-chain progress for CPU->GPU gating.
+
+        Plans without RPS hashes treat the RPS source chain as fully ready
+        (``num_layers - 1``), so the gate is inert for CPU/SSD-only plans.
+        """
+        if not self.rps_hashes:
+            return self.num_layers - 1
+        return self.rps_loaded_upto
 
     def add_promoted(self, hashes: List[object]) -> None:
         """Record hashes whose CPU copies became available for CPU->GPU."""
@@ -96,5 +122,16 @@ class LayerwiseLoadPlan:
         self.ssd_hashes = [
             block_hash
             for block_hash in self.ssd_hashes
+            if block_hash not in failed_set
+        ]
+
+    def drop_failed_rps_hashes(self, failed: List[object]) -> None:
+        """Remove hashes whose RPS->CPU promotion failed from the RPS chain."""
+        if not failed:
+            return
+        failed_set = set(failed)
+        self.rps_hashes = [
+            block_hash
+            for block_hash in self.rps_hashes
             if block_hash not in failed_set
         ]
