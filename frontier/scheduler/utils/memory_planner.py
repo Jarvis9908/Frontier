@@ -122,10 +122,28 @@ class MemoryPlanner:
         )
         return layout.elements_per_token_per_worker
 
+    def _uses_heterogeneous_kv_bytes(self) -> bool:
+        """Return whether per-layer KV bytes vary by layer (DeepSeek-V4)."""
+        family = bind_attention_family(self._replica_config.model_config).family
+        return family.family_id == "sparse_mla_v4_attention"
+
+    def _get_v4_total_kv_bytes_per_block(self, block_size: int) -> int:
+        model = self._replica_config.model_config
+        return int(
+            sum(
+                model.get_v4_kv_cache_bytes_per_block(layer_id, int(block_size))
+                for layer_id in range(model.num_layers)
+            )
+        )
+
     def _get_kv_cache_memory_per_layer_per_block(self, block_size: int) -> int:
         # DECODE_FFN does not allocate KV cache blocks.
         if self._cluster_type == ClusterType.DECODE_FFN:
             return 0
+
+        if self._uses_heterogeneous_kv_bytes():
+            total = self._get_v4_total_kv_bytes_per_block(block_size)
+            return max(int(total / max(int(self._replica.num_layers), 1)), 1)
 
         return (
             self._get_kv_cache_dtype_size_bytes()
@@ -138,6 +156,8 @@ class MemoryPlanner:
         (per worker), used for lower-tier capacity conversion."""
         if self._cluster_type == ClusterType.DECODE_FFN:
             return 0
+        if self._uses_heterogeneous_kv_bytes():
+            return self._get_v4_total_kv_bytes_per_block(block_size)
         return (
             self._get_kv_cache_memory_per_layer_per_block(block_size)
             * self._replica.num_layers
@@ -173,6 +193,17 @@ class MemoryPlanner:
         # DECODE_FFN does not allocate KV cache blocks.
         if self._cluster_type == ClusterType.DECODE_FFN:
             return 0
+
+        if self._uses_heterogeneous_kv_bytes():
+            model = self._replica_config.model_config
+            return int(
+                sum(
+                    model.get_v4_kv_cache_bytes_per_block(
+                        layer_id, self._replica.max_request_tokens
+                    )
+                    for layer_id in range(model.num_layers)
+                )
+            )
 
         return (
             self._get_kv_cache_memory_per_layer_per_request()

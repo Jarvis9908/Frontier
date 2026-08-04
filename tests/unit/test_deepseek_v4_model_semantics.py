@@ -18,6 +18,7 @@ from frontier.config.model_config import BaseModelConfig
 from frontier.execution_time_predictor.execution_time_predictor_registry import (
     ExecutionTimePredictorRegistry,
 )
+from frontier.scheduler.utils.memory_planner import MemoryPlanner
 from frontier.types import ClusterType
 
 
@@ -158,6 +159,25 @@ def test_deepseek_v4_theoretical_predictor_smoke() -> None:
     assert et.attention_time_component.attn_v4_prefill_time > 0.0
     assert et.moe_or_mlp_time_component.moe_grouped_gemm_time > 0.0
     assert et.model_time > 0.0
+
+
+def test_deepseek_v4_memory_planner_heterogeneous_block_bytes() -> None:
+    model = _load_v4()
+    replica = SimpleNamespace(
+        num_layers=model.num_layers,
+        max_request_tokens=128,
+        total_memory_gb=128,
+        memory_margin_fraction=0.1,
+        kv_heads_per_tensor_parallel_worker=1,
+        attention_head_dim=512,
+    )
+    planner = MemoryPlanner(
+        _v4_replica_config(), replica, ClusterType.MONOLITHIC
+    )
+    assert planner.get_kv_cache_bytes_per_block(128) == 5_138_616
+    average_layer_bytes = planner._get_kv_cache_memory_per_layer_per_block(128)
+    assert average_layer_bytes == 5_138_616 // 61
+    assert abs(average_layer_bytes * 61 - 5_138_616) < 61
 
 
 def test_kimi_k3_config_loads_from_official_json() -> None:
