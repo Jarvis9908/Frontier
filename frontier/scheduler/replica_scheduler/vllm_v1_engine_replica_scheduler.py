@@ -285,6 +285,61 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             multi_level_cache_config = getattr(
                 self, "_multi_level_cache_config", None
             )
+            # Replica-shared lower-tier cache context: every DP/EP lane of the
+            # same replica must read/write the same per-domain CPU/SSD pools.
+            shared_context = None
+            cluster_scheduler = getattr(self, "_cluster_scheduler", None)
+            if cluster_scheduler is not None:
+                shared_context = getattr(
+                    cluster_scheduler,
+                    "_shared_multi_level_cache_contexts",
+                    {},
+                ).get(self._replica_id)
+            if shared_context is not None:
+                self._multi_level_cache_config = multi_level_cache_config
+                self._tier_transfer_predictor = (
+                    shared_context.tier_transfer_predictor
+                )
+                self._multi_level_cache_domains = shared_context.domains
+                self._tier_bandwidth_ledgers = shared_context.ledgers
+                self._gds_io_budgets = shared_context.gds_budgets
+                self._ssd_gc_states = shared_context.ssd_gc_states
+                self._multi_level_cache_async_load = shared_context.async_load
+                self._multi_level_cache_ssd_io_mode = shared_context.ssd_io_mode
+                self._multi_level_cache_gds_supported = (
+                    shared_context.gds_supported
+                )
+                self._multi_level_cache_gds_share_pcie = bool(
+                    getattr(
+                        multi_level_cache_config,
+                        "gds_share_pcie_with_cpu",
+                        False,
+                    )
+                )
+                self._multi_level_cache_layerwise_load = bool(
+                    getattr(
+                        multi_level_cache_config,
+                        "enable_layerwise_load",
+                        False,
+                    )
+                )
+                self._layerwise_pipeline_depth = max(
+                    1,
+                    int(
+                        getattr(
+                            multi_level_cache_config,
+                            "load_pipeline_depth",
+                            2,
+                        )
+                    ),
+                )
+                self._layerwise_interference_factor = float(
+                    getattr(
+                        multi_level_cache_config,
+                        "load_compute_interference_factor",
+                        0.0,
+                    )
+                )
             _log_frontier_vllm_v1_schedule_decision(
                 {
                     "event": "multi_level_cache_probe",
@@ -302,7 +357,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 }
             )
             if (
-                multi_level_cache_config is not None
+                shared_context is None
+                and multi_level_cache_config is not None
                 and getattr(
                     multi_level_cache_config, "get_type", lambda: None
                 )()

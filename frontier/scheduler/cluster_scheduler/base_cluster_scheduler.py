@@ -276,6 +276,29 @@ class BaseClusterScheduler(ABC):
         )
         self._validate_prefix_cache_cluster_config(cluster_specific_config)
 
+        # Build replica-shared lower-tier cache contexts so every DP/EP lane of
+        # a replica reads/writes the same per-domain CPU/SSD pools. This keeps
+        # prefix blocks written by one lane visible to all other lanes.
+        self._shared_multi_level_cache_contexts: Dict[int, object] = {}
+        if (
+            multi_level_cache_config is not None
+            and self._cluster_type == ClusterType.MONOLITHIC
+        ):
+            from frontier.kv_cache.shared_multi_level_cache import (
+                build_shared_multi_level_cache_context,
+            )
+
+            for replica_id, replica in self._cluster.replicas.items():
+                context = build_shared_multi_level_cache_context(
+                    replica_config=self._config.replica_config,
+                    replica=replica,
+                    cluster_type=self._cluster_type,
+                    multi_level_cache_config=multi_level_cache_config,
+                    block_size=int(cluster_specific_config.block_size),
+                )
+                if context is not None:
+                    self._shared_multi_level_cache_contexts[replica_id] = context
+
         # Validate scheduler type for DECODE_FFN cluster
         # DECODE_FFN requires "orca" scheduler for EP-based workload grouping
         if self._cluster_type == ClusterType.DECODE_FFN:

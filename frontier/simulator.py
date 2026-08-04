@@ -1347,6 +1347,7 @@ class Simulator:
     def _collect_multi_level_cache_stats(self) -> dict:
         """Aggregate per-replica lower-tier cache stats for system metrics."""
         aggregated: dict = {"per_node": []}
+        seen_nodes: set = set()
         cluster_schedulers = getattr(
             self._global_scheduler, "_cluster_schedulers", {}
         )
@@ -1412,6 +1413,15 @@ class Simulator:
                     continue
                 for entry in domains:
                     domain_id = int(entry.get("domain_id", 0))
+                    node_key = (
+                        int(getattr(replica_scheduler, "_replica_id", 0)),
+                        domain_id,
+                    )
+                    if node_key in seen_nodes:
+                        # Replica-shared cache managers are reported by every
+                        # DP/EP lane; keep a single canonical per-node entry.
+                        continue
+                    seen_nodes.add(node_key)
                     aggregated["replica_count"] = (
                         aggregated.get("replica_count", 0) + 1
                     )
