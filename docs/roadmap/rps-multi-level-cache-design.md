@@ -500,6 +500,9 @@ rdma 单段），`multi_level_cache_load_time` 语义不变（RPS 计入其中�
 
 ## 10. 验收与测试
 
+> 配平参数下的数值验收已闭环，详见
+> [`rps-numerical-acceptance.md`](./rps-numerical-acceptance.md)。
+
 ### 10.1 单元测试（新增 `tests/unit/test_rps_multilevel_cache.py`）
 
 - 配置/guard：RPS-only 通过；rdma 要求异步；非法值（池化效率、switch 带宽、

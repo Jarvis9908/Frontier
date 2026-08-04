@@ -3845,6 +3845,10 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     plan.rps_loaded_upto = max(
                         plan.rps_loaded_upto, layer_id
                     )
+                    plan.load_bytes += self._rps_shared_layer_bytes(
+                        bytes_per_block, num_layers, len(hashes)
+                    )
+                    plan.load_time_s += duration_ms / 1e3
                     plan.add_promoted(ok_hashes)
                     plan.drop_failed_rps_hashes(failed_hashes)
             for request_id in request_ids:
@@ -5824,7 +5828,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             if layerwise_plan is not None:
                 if (
                     not layerwise_plan.admitted
-                    and layerwise_plan.loaded_upto < 0
+                    and layerwise_plan.ready_upto() < 0
                 ):
                     # Layer 0 not ready yet: skip without blocking the queue
                     # (vLLM-style: the load overlaps with other work).
@@ -5832,7 +5836,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         {
                             "event": "layerwise_load_waiting_skip",
                             "request_id": request.id,
-                            "loaded_upto": layerwise_plan.loaded_upto,
+                            "ready_upto": layerwise_plan.ready_upto(),
                         }
                     )
                     waiting_queue.popleft()
@@ -5877,7 +5881,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     {
                         "event": "layerwise_load_admitted",
                         "request_id": request.id,
-                        "loaded_upto": layerwise_plan.loaded_upto,
+                        "ready_upto": layerwise_plan.ready_upto(),
                         "num_new_tokens": layerwise_plan.num_new_tokens,
                     }
                 )

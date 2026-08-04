@@ -498,8 +498,15 @@ def _r24_gc_zero_when_disabled(conn, ctx) -> List[Dict[str, Any]]:
         return []
     with open(metrics_path, encoding="utf-8") as handle:
         metrics = json.load(handle)
-    gc_stats = metrics.get("multi_level_kv_cache_statistics", {}).get("ssd_gc")
-    gc_count = int((gc_stats or {}).get("ssd_gc_count", 0) or 0)
+    gc_stats = (
+        metrics.get("multi_level_kv_cache_statistics", {}).get("ssd_gc") or {}
+    )
+    rps_gc_stats = (
+        metrics.get("multi_level_kv_cache_statistics", {}).get("rps_gc") or {}
+    )
+    gc_count = int(gc_stats.get("ssd_gc_count", 0) or 0) + int(
+        rps_gc_stats.get("ssd_gc_count", 0) or 0
+    )
     if gc_count > 0:
         return []
     n_events = int(
