@@ -278,9 +278,10 @@ def _setup_logger():
         enable_cluster_prefix=_cluster_log_config['enable_cluster_prefix']
     )
     _default_handler.setFormatter(fmt)
-    # Setting this will avoid the message
-    # being propagated to the parent logger.
-    _root_logger.propagate = False
+    # Keep propagation enabled so pytest caplog / third-party handlers on the
+    # root logger can observe Frontier records. The top-level root logger has
+    # no default handler, so output is unchanged in normal CLI runs.
+    _root_logger.propagate = True
 
 
 # The logger is initialized when the module is imported.
