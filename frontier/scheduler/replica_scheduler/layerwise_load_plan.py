@@ -30,6 +30,8 @@ class LayerwiseLoadPlan:
     pipeline_depth: int = 2
     registered_at: float = 0.0
     transport: str = "staged"  # "staged" (SSD->CPU->GPU) | "gds" (direct)
+    rps_io_mode: str = "staged"  # "staged" | "rdma" (used when rps_hashes set)
+    rps_hashes: List[object] = field(default_factory=list)
 
     loaded_upto: int = -1
     next_cpu_load_layer: int = 0

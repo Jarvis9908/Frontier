@@ -373,6 +373,12 @@ class MetricsStore:
             "gds_store_count": 0,
             "gds_load_count": 0,
             "gds_fallback_count": 0,
+            "rps_store_count": 0,
+            "rps_load_count": 0,
+            "rps_staged_store_count": 0,
+            "rps_rdma_store_count": 0,
+            "rps_staged_load_count": 0,
+            "rps_rdma_load_count": 0,
         }
         self._multi_level_cache_span_seq = 0
         self._multi_level_cache_final_stats: Optional[dict] = None
@@ -2292,6 +2298,8 @@ class MetricsStore:
                 "load_time_ms": multi_level_cache_metrics["load_time_ms"],
                 "ssd_store_count": multi_level_cache_metrics["ssd_store_count"],
                 "ssd_load_count": multi_level_cache_metrics["ssd_load_count"],
+                "rps_store_count": multi_level_cache_metrics["rps_store_count"],
+                "rps_load_count": multi_level_cache_metrics["rps_load_count"],
             }
             for gds_key in (
                 "gds_store_count",
@@ -2299,9 +2307,17 @@ class MetricsStore:
             ):
                 if multi_level_cache_metrics[gds_key] > 0:
                     stats_block[gds_key] = multi_level_cache_metrics[gds_key]
+            for rps_key in (
+                "rps_staged_store_count",
+                "rps_rdma_store_count",
+                "rps_staged_load_count",
+                "rps_rdma_load_count",
+            ):
+                if multi_level_cache_metrics[rps_key] > 0:
+                    stats_block[rps_key] = multi_level_cache_metrics[rps_key]
             final_stats = self._multi_level_cache_final_stats or {}
             per_tier = {}
-            for tier in ("cpu", "ssd"):
+            for tier in ("cpu", "ssd", "rps"):
                 tier_stats = final_stats.get(tier)
                 if tier_stats:
                     per_tier[tier] = {
@@ -2317,6 +2333,8 @@ class MetricsStore:
                 stats_block["per_tier"] = per_tier
             if final_stats.get("per_node"):
                 stats_block["per_node"] = final_stats["per_node"]
+            if final_stats.get("rps_pool"):
+                stats_block["rps_pool"] = final_stats["rps_pool"]
             if final_stats.get("unique_bytes"):
                 stats_block["unique_bytes"] = int(final_stats["unique_bytes"])
                 if multi_level_cache_metrics["store_bytes"] > 0:
@@ -4769,6 +4787,7 @@ class MetricsStore:
         domain_id: int = 0,
         gc_wait_ms: float = 0.0,
         transport: str = "staged",
+        server_id: int = -1,
     ) -> None:
         """Record a write-through store into a lower tier (phase 1: CPU)."""
         if not self._config.write_metrics:
@@ -4781,6 +4800,12 @@ class MetricsStore:
             self._multi_level_cache_metrics["ssd_store_count"] += 1
         if transport == "gds":
             self._multi_level_cache_metrics["gds_store_count"] += 1
+        if tier == "rps":
+            self._multi_level_cache_metrics["rps_store_count"] += 1
+            if transport == "rps_rdma":
+                self._multi_level_cache_metrics["rps_rdma_store_count"] += 1
+            else:
+                self._multi_level_cache_metrics["rps_staged_store_count"] += 1
 
         if self._trace_recorder is not None:
             attrs = {
@@ -4791,6 +4816,7 @@ class MetricsStore:
                 "bytes": int(size_bytes),
                 "transfer_time_ms": float(duration_ms),
                 "domain_id": int(domain_id),
+                "server_id": int(server_id),
             }
             if gc_wait_ms > 0:
                 attrs["gc_wait_ms"] = float(gc_wait_ms)
@@ -4835,6 +4861,7 @@ class MetricsStore:
         layer_id: Optional[int] = None,
         num_layers: int = 1,
         gc_wait_ms: float = 0.0,
+        server_id: int = -1,
     ) -> None:
         """Record a lower-tier load segment (async path).
 
@@ -4852,19 +4879,32 @@ class MetricsStore:
                 self._multi_level_cache_metrics["ssd_load_count"] += 1
             if segment == "ssd_to_gpu":
                 self._multi_level_cache_metrics["gds_load_count"] += 1
+            if tier == "rps":
+                self._multi_level_cache_metrics["rps_load_count"] += 1
+                if segment == "rps_to_gpu":
+                    self._multi_level_cache_metrics["rps_rdma_load_count"] += 1
+                else:
+                    self._multi_level_cache_metrics["rps_staged_load_count"] += 1
 
         if self._trace_recorder is not None:
             attrs = {
                 "tier": tier,
                 "segment": segment,
                 "transport": (
-                    "gds" if segment == "ssd_to_gpu" else "staged"
+                    "gds"
+                    if segment == "ssd_to_gpu"
+                    else "rps_rdma"
+                    if segment == "rps_to_gpu"
+                    else "rps_staged"
+                    if segment == "rps_to_cpu"
+                    else "staged"
                 ),
                 "direction": "load",
                 "blocks": len(hashes),
                 "bytes": int(size_bytes),
                 "transfer_time_ms": float(duration_ms),
                 "domain_id": int(domain_id),
+                "server_id": int(server_id),
                 "layer_id": layer_id,
                 "num_layers": int(num_layers),
             }

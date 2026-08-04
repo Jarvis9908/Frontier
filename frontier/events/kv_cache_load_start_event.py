@@ -33,6 +33,7 @@ class KVCacheLoadStartEvent(BaseEvent):
         domain_id: int = 0,
         layer_id: Optional[int] = None,
         num_layers: int = 1,
+        server_id: int = -1,
     ) -> None:
         super().__init__(time, EventType.KV_CACHE_LOAD_START)
         self._replica_id = replica_id
@@ -48,6 +49,7 @@ class KVCacheLoadStartEvent(BaseEvent):
         self._domain_id = int(domain_id)
         self._layer_id = layer_id
         self._num_layers = int(num_layers)
+        self._server_id = int(server_id)
 
     def handle_event(
         self,
@@ -67,6 +69,11 @@ class KVCacheLoadStartEvent(BaseEvent):
                 replica_scheduler, "get_ssd_gc_state", lambda domain: None
             )
             gc_state = get_state(self._domain_id)
+        elif self._segment in ("rps_to_cpu", "rps_to_gpu"):
+            get_state = getattr(
+                replica_scheduler, "get_rps_gc_state", lambda server: None
+            )
+            gc_state = get_state(self._server_id)
         queued = False
         end_time = self.time + self._transfer_time_ms * 1e-3
         gc_wait_ms = 0.0
@@ -92,6 +99,7 @@ class KVCacheLoadStartEvent(BaseEvent):
                     self._num_layers,
                     self._first_segment,
                     wait_ms,
+                    self._server_id,
                 )
 
             queued, end_time, gc_wait_ms, fired_pass = gc_state.plan_io(
@@ -130,6 +138,7 @@ class KVCacheLoadStartEvent(BaseEvent):
                 domain_id=self._domain_id,
                 layer_id=self._layer_id,
                 num_layers=self._num_layers,
+                server_id=self._server_id,
             )
 
         if hasattr(replica_scheduler, "on_multi_level_cache_load_segment_start"):
@@ -140,14 +149,22 @@ class KVCacheLoadStartEvent(BaseEvent):
                 self._domain_id,
                 self._layer_id,
                 self._num_layers,
+                self._server_id,
             )
 
         if queued:
-            release_slot = getattr(
-                replica_scheduler, "release_ssd_io_slot", None
-            )
-            if release_slot is not None:
-                release_slot(self._domain_id, "read")
+            if self._segment in ("rps_to_cpu", "rps_to_gpu"):
+                release_slot = getattr(
+                    replica_scheduler, "release_rps_io_slot", None
+                )
+                if release_slot is not None:
+                    release_slot(self._server_id, "read")
+            else:
+                release_slot = getattr(
+                    replica_scheduler, "release_ssd_io_slot", None
+                )
+                if release_slot is not None:
+                    release_slot(self._domain_id, "read")
             return gc_events
 
         return gc_events + [
@@ -167,6 +184,7 @@ class KVCacheLoadStartEvent(BaseEvent):
                 self._num_layers,
                 self._first_segment,
                 gc_wait_ms,
+                self._server_id,
             )
         ]
 
@@ -190,4 +208,5 @@ class KVCacheLoadStartEvent(BaseEvent):
             "domain_id": self._domain_id,
             "layer_id": self._layer_id,
             "num_layers": self._num_layers,
+            "server_id": self._server_id,
         }

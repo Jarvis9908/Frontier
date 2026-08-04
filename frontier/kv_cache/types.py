@@ -21,6 +21,8 @@ class PrefixLookupResult:
     gpu_tokens: int = 0
     cpu_tokens: int = 0
     ssd_tokens: int = 0
+    rps_tokens: int = 0
     pending_tokens: int = 0
     cpu_hashes: List[Hashable] = field(default_factory=list)
     ssd_hashes: List[Hashable] = field(default_factory=list)
+    rps_hashes: List[Hashable] = field(default_factory=list)

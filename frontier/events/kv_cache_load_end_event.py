@@ -29,6 +29,7 @@ class KVCacheLoadEndEvent(BaseEvent):
         num_layers: int = 1,
         first_segment: bool = True,
         gc_wait_ms: float = 0.0,
+        server_id: int = -1,
     ) -> None:
         super().__init__(time, EventType.KV_CACHE_LOAD_END)
         self._replica_id = replica_id
@@ -45,6 +46,7 @@ class KVCacheLoadEndEvent(BaseEvent):
         self._num_layers = int(num_layers)
         self._first_segment = bool(first_segment)
         self._gc_wait_ms = float(gc_wait_ms)
+        self._server_id = int(server_id)
 
     def handle_event(
         self,
@@ -77,6 +79,7 @@ class KVCacheLoadEndEvent(BaseEvent):
                 layer_id=self._layer_id,
                 num_layers=self._num_layers,
                 gc_wait_ms=self._gc_wait_ms,
+                server_id=self._server_id,
             )
         return replica_scheduler.on_multi_level_cache_load_segment_end(
             hashes=self._hashes,
@@ -90,6 +93,7 @@ class KVCacheLoadEndEvent(BaseEvent):
             layer_id=self._layer_id,
             num_layers=self._num_layers,
             gc_wait_ms=self._gc_wait_ms,
+            server_id=self._server_id,
         )
 
     def get_target_cluster(self) -> ClusterType:
@@ -115,4 +119,5 @@ class KVCacheLoadEndEvent(BaseEvent):
         if self._gc_wait_ms > 0:
             result["gc_wait_ms"] = self._gc_wait_ms
             result["first_segment"] = self._first_segment
+        result["server_id"] = self._server_id
         return result

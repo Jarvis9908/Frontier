@@ -32,6 +32,7 @@ from frontier.entities.batch import (
     SpecDecodeBatchMetadata,
 )
 from frontier.kv_cache.replica_kv_cache_manager import ReplicaKVCacheManager
+from frontier.kv_cache.rps_pool import RpsPoolState, rps_num_blocks, rps_tier_enabled
 from frontier.kv_cache.tiered_cache_manager import KVCacheTier, TieredCacheManager
 from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
     AnalyticalTierTransferPredictor,
@@ -269,6 +270,10 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._decode_iteration_reserved_slots_remaining = 0
         self._kv_cache_manager: Optional[ReplicaKVCacheManager] = None
         self._multi_level_cache_domains: Dict[int, TieredCacheManager] = {}
+        self._rps_pool: Optional[RpsPoolState] = None
+        self._rps_io_mode: str = "staged"
+        self._rps_ranks_per_node: int = 1
+        self._rps_attn_tp: int = 1
         self._tier_transfer_predictor: Optional[AnalyticalTierTransferPredictor] = None
         self._tier_bandwidth_ledgers: Dict[int, TransferBandwidthLedger] = {}
         self._gds_io_budgets: Dict[int, GdsIoBudget] = {}
@@ -304,6 +309,22 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 self._tier_bandwidth_ledgers = shared_context.ledgers
                 self._gds_io_budgets = shared_context.gds_budgets
                 self._ssd_gc_states = shared_context.ssd_gc_states
+                self._rps_pool = shared_context.rps_pool
+                self._rps_io_mode = shared_context.rps_io_mode
+                self._rps_ranks_per_node = max(
+                    int(shared_context.rps_ranks_per_node), 1
+                )
+                self._rps_attn_tp = max(
+                    int(
+                        getattr(
+                            self._replica_config,
+                            "attn_tensor_parallel_size",
+                            1,
+                        )
+                        or 1
+                    ),
+                    1,
+                )
                 self._multi_level_cache_async_load = shared_context.async_load
                 self._multi_level_cache_ssd_io_mode = shared_context.ssd_io_mode
                 self._multi_level_cache_gds_supported = (
@@ -397,7 +418,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         "ssd_blocks": num_ssd_blocks,
                     }
                 )
-                if num_cpu_blocks > 0 or num_ssd_blocks > 0:
+                rps_enabled = rps_tier_enabled(multi_level_cache_config)
+                if num_cpu_blocks > 0 or num_ssd_blocks > 0 or rps_enabled:
                     self._tier_transfer_predictor = AnalyticalTierTransferPredictor(
                         multi_level_cache_config
                     )
@@ -434,6 +456,59 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                                 ].usage(KVCacheTier.SSD)
                             ),
                         )
+                    if rps_enabled:
+                        self._rps_pool = RpsPoolState(
+                            config=multi_level_cache_config,
+                            num_rps_blocks=rps_num_blocks(
+                                multi_level_cache_config, bytes_per_block
+                            ),
+                            bytes_per_block=bytes_per_block,
+                            num_servers=int(
+                                getattr(
+                                    multi_level_cache_config,
+                                    "rps_num_servers",
+                                    1,
+                                )
+                                or 1
+                            ),
+                        )
+                        self._rps_io_mode = str(
+                            getattr(
+                                multi_level_cache_config, "rps_io_mode", "staged"
+                            )
+                        )
+                        self._rps_attn_tp = max(
+                            int(
+                                getattr(
+                                    self._replica_config,
+                                    "attn_tensor_parallel_size",
+                                    1,
+                                )
+                                or 1
+                            ),
+                            1,
+                        )
+                        world = int(
+                            getattr(self._replica_config, "world_size", 0) or 0
+                        )
+                        num_domains = int(
+                            getattr(
+                                multi_level_cache_config,
+                                "cache_domains_per_replica",
+                                1,
+                            )
+                            or 1
+                        )
+                        if (
+                            world > 0
+                            and num_domains > 0
+                            and world % num_domains == 0
+                        ):
+                            self._rps_ranks_per_node = max(
+                                world // num_domains, 1
+                            )
+                        else:
+                            self._rps_ranks_per_node = self._rps_attn_tp
                     self._multi_level_cache_async_load = bool(
                         multi_level_cache_config.enable_async_load
                     )
@@ -505,6 +580,54 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self, domain_id: int
     ) -> Optional[GdsIoBudget]:
         return self._gds_io_budgets.get(int(domain_id))
+
+    def _rps_pool_state(self) -> Optional[RpsPoolState]:
+        return self._rps_pool
+
+    def _rps_server_id(self, request: Request) -> int:
+        pool = self._rps_pool
+        if pool is None:
+            return -1
+        return pool.resolve_server_id(request)
+
+    def _rps_shared_bytes(
+        self, num_blocks: int, bytes_per_block: int
+    ) -> int:
+        """Full-replica bytes charged to the RPS pool / L1 switch ledgers."""
+        return int(num_blocks) * int(bytes_per_block) * self._rps_attn_tp
+
+    def _rps_node_bytes(
+        self, num_blocks: int, bytes_per_block: int
+    ) -> int:
+        """Node-side bytes charged to the per-domain CPU ledger (A')."""
+        return (
+            int(num_blocks)
+            * int(bytes_per_block)
+            * self._rps_ranks_per_node
+        )
+
+    def _rps_shared_bytes_per_block(self, bytes_per_block: int) -> int:
+        return int(bytes_per_block) * self._rps_attn_tp
+
+    def _rps_node_bytes_per_block(self, bytes_per_block: int) -> int:
+        return int(bytes_per_block) * self._rps_ranks_per_node
+
+    def get_rps_gc_state(self, server_id: int) -> Optional[SsdGcState]:
+        """Return the per-server RPS GC state machine (None when disabled)."""
+        pool = self._rps_pool
+        if pool is None:
+            return None
+        return pool.gc_state(int(server_id))  # type: ignore[return-value]
+
+    def release_rps_io_slot(self, server_id: int, direction: str) -> None:
+        """Release an RPS server-pool ledger slot (GC queueing only)."""
+        pool = self._rps_pool
+        if pool is None:
+            return
+        ledger = pool.server_ledger(int(server_id))
+        if ledger is None:
+            return
+        ledger.end("rps_read" if direction == "read" else "rps_write")
 
     def _ssd_transport_for_domain(self, domain_id: int) -> str:
         """Resolve the SSD tier transport for a cache domain.
@@ -1549,10 +1672,30 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
     def _prepare_prefix_cache_admission(
         self, request: Request
     ) -> Tuple[
-        List[object], int, int, List[object], int, List[object], int, bool
+        List[object],
+        int,
+        int,
+        List[object],
+        int,
+        List[object],
+        int,
+        List[object],
+        int,
+        bool,
     ]:
         if not self._is_prefix_caching_enabled():
-            return [], 0, self._get_request_next_num_tokens(request), [], 0, [], 0, False
+            return (
+                [],
+                0,
+                self._get_request_next_num_tokens(request),
+                [],
+                0,
+                [],
+                0,
+                [],
+                0,
+                False,
+            )
         if request.block_hash_ids is None:
             raise ValueError(
                 "block_hash_ids are required when enable_prefix_caching=True"
@@ -1579,6 +1722,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 0,
                 [],
                 0,
+                [],
+                0,
                 False,
             )
 
@@ -1590,6 +1735,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 "gpu_tokens": int(result.gpu_tokens),
                 "cpu_hashes": list(result.cpu_hashes),
                 "ssd_hashes": list(result.ssd_hashes),
+                "rps_hashes": list(result.rps_hashes),
                 "pending_tokens": int(result.pending_tokens),
                 "pending_load_hashes": sorted(
                     getattr(
@@ -1601,10 +1747,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         computed_blocks = list(result.gpu_blocks)
         cpu_hashes = list(result.cpu_hashes)
         ssd_hashes = list(result.ssd_hashes)
+        rps_hashes = list(result.rps_hashes)
         num_computed_tokens = (
             int(result.gpu_tokens)
             + int(result.cpu_tokens)
             + int(result.ssd_tokens)
+            + int(result.rps_tokens)
         )
         num_new_tokens = int(request.num_prefill_tokens) - int(num_computed_tokens)
         if num_new_tokens < 0:
@@ -1614,13 +1762,20 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             excess_blocks = (-num_new_tokens) // int(self._config.block_size)
             for _ in range(excess_blocks):
                 prefix_blocks = (
-                    len(computed_blocks) + len(cpu_hashes) + len(ssd_hashes)
+                    len(computed_blocks)
+                    + len(cpu_hashes)
+                    + len(ssd_hashes)
+                    + len(rps_hashes)
                 )
                 tail_hash = self._get_request_block_hashes(request)[
                     prefix_blocks - 1
                 ]
                 if not self._drop_trailing_prefix_block(
-                    computed_blocks, cpu_hashes, ssd_hashes, tail_hash
+                    computed_blocks,
+                    cpu_hashes,
+                    ssd_hashes,
+                    rps_hashes,
+                    tail_hash,
                 ):
                     break
                 num_computed_tokens -= int(self._config.block_size)
@@ -1628,7 +1783,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 num_computed_tokens
             )
         defer = result.pending_tokens > 0
-        if num_new_tokens == 0 and (computed_blocks or cpu_hashes or ssd_hashes):
+        if num_new_tokens == 0 and (
+            computed_blocks or cpu_hashes or ssd_hashes or rps_hashes
+        ):
             num_computed_tokens -= int(self._config.block_size)
             num_new_tokens = int(self._config.block_size)
             prefill_blocks = ceil(
@@ -1636,7 +1793,11 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             )
             tail_hash = self._get_request_block_hashes(request)[prefill_blocks - 1]
             self._drop_trailing_prefix_block(
-                computed_blocks, cpu_hashes, ssd_hashes, tail_hash
+                computed_blocks,
+                cpu_hashes,
+                ssd_hashes,
+                rps_hashes,
+                tail_hash,
             )
         return (
             computed_blocks,
@@ -1646,6 +1807,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             len(cpu_hashes) * int(self._config.block_size),
             ssd_hashes,
             len(ssd_hashes) * int(self._config.block_size),
+            rps_hashes,
+            len(rps_hashes) * int(self._config.block_size),
             defer,
         )
 
@@ -1654,6 +1817,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         computed_blocks: List[object],
         cpu_hashes: List[object],
         ssd_hashes: List[object],
+        rps_hashes: List[object],
         tail_hash: object,
     ) -> bool:
         """Drop the trailing block of a multi-tier prefix.
@@ -1661,7 +1825,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         The trailing block is the last hit in the request's hash sequence,
         which may live in any tier (GPU/CPU/SSD).
         """
-        if tail_hash in ssd_hashes:
+        if tail_hash in rps_hashes:
+            rps_hashes.remove(tail_hash)
+        elif tail_hash in ssd_hashes:
             ssd_hashes.remove(tail_hash)
         elif tail_hash in cpu_hashes:
             cpu_hashes.remove(tail_hash)
@@ -1686,6 +1852,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         request: Request,
         cpu_hashes: List[object],
         ssd_hashes: List[object],
+        rps_hashes: List[object],
         start_time: float,
     ) -> None:
         """Record synchronous lower-tier load time (enable_async_load=False)."""
@@ -1700,15 +1867,18 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         bytes_per_block = multi_level_cache.bytes_per_block
         num_cpu_blocks = len(cpu_hashes)
         num_ssd_blocks = len(ssd_hashes)
-        if num_cpu_blocks == 0 and num_ssd_blocks == 0:
+        num_rps_blocks = len(rps_hashes)
+        if num_cpu_blocks == 0 and num_ssd_blocks == 0 and num_rps_blocks == 0:
             return
         load_time_ms = 0.0
         total_blocks = 0
+        load_bytes = 0
         if num_cpu_blocks > 0:
             load_time_ms += self._tier_transfer_predictor.get_load_time_ms(
                 num_cpu_blocks, bytes_per_block
             )
             total_blocks += num_cpu_blocks
+            load_bytes += num_cpu_blocks * bytes_per_block
         if num_ssd_blocks > 0:
             if self._ssd_transport_for_domain(
                 getattr(request, "cache_domain_id", 0)
@@ -1726,6 +1896,37 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     num_ssd_blocks, bytes_per_block
                 )
             total_blocks += num_ssd_blocks
+            load_bytes += num_ssd_blocks * bytes_per_block
+        if num_rps_blocks > 0:
+            pool = self._rps_pool
+            if pool is not None:
+                if self._rps_io_mode == "rdma":
+                    load_time_ms += (
+                        self._tier_transfer_predictor.get_rps_load_time_ms(
+                            num_rps_blocks,
+                            self._rps_shared_bytes_per_block(bytes_per_block),
+                        )
+                    )
+                else:
+                    load_time_ms += (
+                        self._tier_transfer_predictor.get_rps_to_cpu_load_time_ms(
+                            num_rps_blocks,
+                            self._rps_shared_bytes_per_block(bytes_per_block),
+                        )
+                    )
+                    load_time_ms += (
+                        self._tier_transfer_predictor.get_load_time_ms(
+                            num_rps_blocks,
+                            self._rps_node_bytes_per_block(bytes_per_block),
+                        )
+                    )
+                total_blocks += num_rps_blocks
+                load_bytes += num_rps_blocks * self._rps_shared_bytes_per_block(
+                    bytes_per_block
+                )
+                rps_manager = pool.server(self._rps_server_id(request))
+                if rps_manager is not None:
+                    rps_manager.touch(rps_hashes, KVCacheTier.RPS)
         from frontier.kv_cache.tiered_cache_manager import KVCacheTier
 
         if num_cpu_blocks > 0:
@@ -1736,7 +1937,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             load_time_ms / 1e3,
             float(start_time),
             total_blocks,
-            total_blocks * bytes_per_block,
+            load_bytes,
         )
 
     def _build_decode_cuda_graph_metadata(
@@ -2382,6 +2583,51 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                             "transport": transport,
                         }
                     )
+                if self._rps_pool is not None and self._rps_pool.enabled:
+                    server_id = self._rps_server_id(request)
+                    rps_manager = self._rps_pool.server(server_id)
+                    server_ledger = self._rps_pool.server_ledger(server_id)
+                    if (
+                        rps_manager is not None
+                        and server_ledger is not None
+                    ):
+                        storing = rps_manager.begin_store(
+                            hashes, KVCacheTier.RPS
+                        )
+                        if storing:
+                            pool_concurrency = server_ledger.begin("rps_write")
+                            switch_concurrency = (
+                                self._rps_pool.switch_ledger.begin(
+                                    "rps_switch_write"
+                                )
+                            )
+                            shared_bpb = self._rps_shared_bytes_per_block(
+                                bytes_per_block
+                            )
+                            duration_ms = (
+                                self._tier_transfer_predictor.get_rps_store_time_ms(
+                                    len(storing),
+                                    shared_bpb,
+                                    pool_concurrency,
+                                    switch_concurrency,
+                                )
+                            )
+                            self._pending_multi_level_store_events.append(
+                                {
+                                    "tier": KVCacheTier.RPS,
+                                    "hashes": list(storing),
+                                    "size_bytes": len(storing) * shared_bpb,
+                                    "duration_ms": duration_ms,
+                                    "request_ids": [request.id],
+                                    "domain_id": domain_id,
+                                    "transport": (
+                                        "rps_rdma"
+                                        if self._rps_io_mode == "rdma"
+                                        else "rps_staged"
+                                    ),
+                                    "server_id": int(server_id),
+                                }
+                            )
             else:
                 storing = multi_level_cache.begin_store(hashes)
                 multi_level_cache.complete_store(storing)
@@ -2404,6 +2650,48 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         "domain_id": domain_id,
                     }
                 )
+                if self._rps_pool is not None and self._rps_pool.enabled:
+                    server_id = self._rps_server_id(request)
+                    rps_manager = self._rps_pool.server(server_id)
+                    if rps_manager is not None:
+                        rps_storing = rps_manager.begin_store(
+                            hashes, KVCacheTier.RPS
+                        )
+                        rps_manager.complete_store(
+                            rps_storing, KVCacheTier.RPS
+                        )
+                        if rps_storing:
+                            shared_bpb = self._rps_shared_bytes_per_block(
+                                bytes_per_block
+                            )
+                            duration_ms = (
+                                self._tier_transfer_predictor.get_rps_store_time_ms(
+                                    len(rps_storing), shared_bpb
+                                )
+                            )
+                            self._pending_multi_level_store_metrics.append(
+                                {
+                                    "time": store_time,
+                                    "replica_id": self._replica_id,
+                                    "dp_id": self._dp_id,
+                                    "cluster_type": self._cluster_type,
+                                    "hashes": list(rps_storing),
+                                    "size_bytes": (
+                                        len(rps_storing) * shared_bpb
+                                    ),
+                                    "duration_ms": duration_ms,
+                                    "request_ids": [request.id],
+                                    "failure_count": 0,
+                                    "domain_id": domain_id,
+                                    "tier": KVCacheTier.RPS.value,
+                                    "transport": (
+                                        "rps_rdma"
+                                        if self._rps_io_mode == "rdma"
+                                        else "rps_staged"
+                                    ),
+                                    "server_id": int(server_id),
+                                }
+                            )
 
     def take_pending_multi_level_store_events(
         self, time: float, replica_id: int, dp_id: int, cluster_type: ClusterType
@@ -2416,10 +2704,20 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         deferred: List[Dict[str, Any]] = []
         for descriptor in self._pending_multi_level_store_events:
             transport = str(descriptor.get("transport", "staged"))
+            server_id = int(descriptor.get("server_id", -1))
             if transport == "gds":
                 budget = self._gds_budget_for_domain(
                     descriptor.get("domain_id", 0)
                 )
+                if budget is not None and not budget.try_reserve(
+                    descriptor["size_bytes"]
+                ):
+                    deferred.append(descriptor)
+                    continue
+            elif transport in ("rps_staged", "rps_rdma"):
+                budget = None
+                if self._rps_pool is not None:
+                    budget = self._rps_pool.budget(server_id)
                 if budget is not None and not budget.try_reserve(
                     descriptor["size_bytes"]
                 ):
@@ -2438,6 +2736,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     descriptor["request_ids"],
                     descriptor.get("domain_id", 0),
                     transport,
+                    server_id=server_id,
                 )
             )
         self._pending_multi_level_store_events = deferred
@@ -2449,35 +2748,53 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         tier,
         domain_id: int = 0,
         time: float = 0.0,
+        server_id: int = -1,
     ) -> List[Any]:
         """Finalize a lower-tier store and re-run admission so requests that
         were waiting on the now-READY blocks (HIT_PENDING) can proceed."""
         from frontier.events.replica_schedule_event import ReplicaScheduleEvent
 
         multi_level_cache = self._multi_level_cache_for_domain(domain_id)
-        if multi_level_cache is not None:
+        if multi_level_cache is not None and tier != KVCacheTier.RPS:
             multi_level_cache.complete_store(hashes, tier)
-        ledger = self._tier_ledger_for_domain(domain_id)
-        if ledger is not None:
-            if tier == KVCacheTier.CPU:
-                link = "cpu"
-            elif (
-                self._multi_level_cache_ssd_io_mode == "gds"
-                and self._ssd_transport_for_domain(domain_id) == "gds"
+        if tier == KVCacheTier.RPS:
+            pool = self._rps_pool
+            if pool is not None:
+                rps_manager = pool.server(server_id)
+                if rps_manager is not None:
+                    rps_manager.complete_store(hashes, KVCacheTier.RPS)
+                server_ledger = pool.server_ledger(server_id)
+                if server_ledger is not None:
+                    server_ledger.end("rps_write")
+                pool.switch_ledger.end("rps_switch_write")
+                budget = pool.budget(server_id)
+                if budget is not None and rps_manager is not None:
+                    budget.release(
+                        self._rps_shared_bytes(
+                            len(hashes), rps_manager.bytes_per_block
+                        )
+                    )
+        else:
+            ledger = self._tier_ledger_for_domain(domain_id)
+            if ledger is not None:
+                if tier == KVCacheTier.CPU:
+                    link = "cpu"
+                elif (
+                    self._multi_level_cache_ssd_io_mode == "gds"
+                    and self._ssd_transport_for_domain(domain_id) == "gds"
+                ):
+                    link = self._gds_ledger_link("write")
+                else:
+                    link = "ssd_write"
+                ledger.end(link)
+            if tier == KVCacheTier.SSD and (
+                self._ssd_transport_for_domain(domain_id) == "gds"
             ):
-                link = self._gds_ledger_link("write")
-            else:
-                link = "ssd_write"
-            ledger.end(link)
-        if tier == KVCacheTier.SSD and (
-            self._ssd_transport_for_domain(domain_id) == "gds"
-        ):
-            budget = self._gds_budget_for_domain(domain_id)
-            multi_level_cache = self._multi_level_cache_for_domain(domain_id)
-            if budget is not None and multi_level_cache is not None:
-                budget.release(
-                    len(hashes) * multi_level_cache.bytes_per_block
-                )
+                budget = self._gds_budget_for_domain(domain_id)
+                if budget is not None and multi_level_cache is not None:
+                    budget.release(
+                        len(hashes) * multi_level_cache.bytes_per_block
+                    )
         if self._cluster_type == ClusterType.MONOLITHIC:
             return [
                 ReplicaScheduleEvent(
@@ -2556,6 +2873,63 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                             ssd_concurrency,
                         )
                     )
+            rps_hashes = plan.get("rps_hashes", [])
+            rps_io_mode = plan.get("rps_io_mode", self._rps_io_mode)
+            server_id = int(plan.get("server_id", -1))
+            rps_pool = self._rps_pool
+            rps_manager = (
+                rps_pool.server(server_id) if rps_pool is not None else None
+            )
+            rps_server_ledger = (
+                rps_pool.server_ledger(server_id)
+                if rps_pool is not None
+                else None
+            )
+            rps_segment = None
+            rps_duration_ms = 0.0
+            rps_size_bytes = 0
+            if (
+                rps_hashes
+                and rps_manager is not None
+                and rps_server_ledger is not None
+            ):
+                rps_size_bytes = self._rps_shared_bytes(
+                    len(rps_hashes), bytes_per_block
+                )
+                shared_bpb = self._rps_shared_bytes_per_block(bytes_per_block)
+                if rps_io_mode == "rdma":
+                    budget = rps_pool.budget(server_id)
+                    if budget is not None and not budget.try_reserve(
+                        rps_size_bytes
+                    ):
+                        if cpu_concurrency is not None:
+                            ledger.end("cpu")
+                        continue
+                    rps_segment = "rps_to_gpu"
+                else:
+                    rps_segment = "rps_to_cpu"
+                pool_concurrency = rps_server_ledger.begin("rps_read")
+                switch_concurrency = rps_pool.switch_ledger.begin(
+                    "rps_switch_read"
+                )
+                if rps_io_mode == "rdma":
+                    rps_duration_ms = (
+                        self._tier_transfer_predictor.get_rps_load_time_ms(
+                            len(rps_hashes),
+                            shared_bpb,
+                            pool_concurrency,
+                            switch_concurrency,
+                        )
+                    )
+                else:
+                    rps_duration_ms = (
+                        self._tier_transfer_predictor.get_rps_to_cpu_load_time_ms(
+                            len(rps_hashes),
+                            shared_bpb,
+                            pool_concurrency,
+                            switch_concurrency,
+                        )
+                    )
             self._pending_multi_level_load_plans.pop(request_id, None)
             if cpu_concurrency is not None:
                 events.append(
@@ -2591,6 +2965,24 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         [request_id],
                         True,
                         domain_id,
+                    )
+                )
+            if rps_segment is not None:
+                events.append(
+                    KVCacheLoadStartEvent(
+                        time,
+                        replica_id,
+                        dp_id,
+                        cluster_type,
+                        KVCacheTier.RPS,
+                        rps_segment,
+                        rps_hashes,
+                        rps_size_bytes,
+                        rps_duration_ms,
+                        [request_id],
+                        True,
+                        domain_id,
+                        server_id=server_id,
                     )
                 )
         return events
@@ -2764,11 +3156,20 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         domain_id: int = 0,
         layer_id: Optional[int] = None,
         num_layers: int = 1,
+        server_id: int = -1,
     ) -> None:
         multi_level_cache = self._multi_level_cache_for_domain(domain_id)
         if multi_level_cache is None:
             return
-        if segment in ("ssd_to_cpu", "ssd_to_gpu"):
+        if segment in ("rps_to_cpu", "rps_to_gpu"):
+            pool = self._rps_pool
+            if pool is not None:
+                rps_manager = pool.server(server_id)
+                if rps_manager is not None:
+                    rps_manager.begin_rps_load(
+                        hashes, num_layers=num_layers
+                    )
+        elif segment in ("ssd_to_cpu", "ssd_to_gpu"):
             multi_level_cache.begin_ssd_load(hashes, num_layers=num_layers)
         elif segment == "cpu_to_gpu":
             # Layerwise CPU->GPU loads may read from a partially promoted CPU
@@ -2792,6 +3193,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         layer_id: Optional[int] = None,
         num_layers: int = 1,
         gc_wait_ms: float = 0.0,
+        server_id: int = -1,
     ) -> List[Any]:
         from frontier.events.kv_cache_load_start_event import KVCacheLoadStartEvent
         from frontier.events.prefill_layer_end_event import PrefillLayerEndEvent
@@ -2824,7 +3226,101 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 ledger=ledger,
                 bytes_per_block=bytes_per_block,
                 gc_wait_ms=gc_wait_ms,
+                server_id=server_id,
             )
+
+        if segment == "rps_to_gpu":
+            pool = self._rps_pool
+            rps_manager = pool.server(server_id) if pool is not None else None
+            if rps_manager is not None:
+                rps_manager.on_rps_load_complete(hashes)
+            self._kv_cache_manager.on_load_complete(hashes, success=True)
+            if pool is not None:
+                server_ledger = pool.server_ledger(server_id)
+                if server_ledger is not None:
+                    server_ledger.end("rps_read")
+                pool.switch_ledger.end("rps_switch_read")
+                budget = pool.budget(server_id)
+                if budget is not None:
+                    budget.release(
+                        self._rps_shared_bytes(len(hashes), bytes_per_block)
+                    )
+            for request_id in request_ids:
+                request = self._find_request_by_id(request_id)
+                if request is not None:
+                    request.on_multi_level_cache_load(
+                        duration_ms / 1e3,
+                        float(start_time),
+                        len(hashes),
+                        self._rps_shared_bytes(len(hashes), bytes_per_block),
+                    )
+                    if gc_wait_ms > 0:
+                        request.on_multi_level_cache_gc_wait(
+                            gc_wait_ms / 1e3, "load"
+                        )
+                self._pending_multi_level_load_requests.discard(request_id)
+            return [
+                ReplicaScheduleEvent(
+                    end_time,
+                    self._replica_id,
+                    self._cluster_type,
+                    self._dp_id,
+                )
+            ]
+
+        if segment == "rps_to_cpu":
+            pool = self._rps_pool
+            rps_manager = pool.server(server_id) if pool is not None else None
+            ok_hashes, failed_hashes = (
+                rps_manager.on_rps_to_cpu_complete(hashes)
+                if rps_manager is not None
+                else ([], [])
+            )
+            if pool is not None:
+                server_ledger = pool.server_ledger(server_id)
+                if server_ledger is not None:
+                    server_ledger.end("rps_read")
+                pool.switch_ledger.end("rps_switch_read")
+            if failed_hashes:
+                self._kv_cache_manager.on_load_complete(
+                    failed_hashes, success=False
+                )
+            for request_id in request_ids:
+                request = self._find_request_by_id(request_id)
+                if request is not None:
+                    request.on_multi_level_cache_load(
+                        duration_ms / 1e3,
+                        float(start_time),
+                        len(hashes),
+                        self._rps_shared_bytes(len(hashes), bytes_per_block),
+                    )
+                    if gc_wait_ms > 0:
+                        request.on_multi_level_cache_gc_wait(
+                            gc_wait_ms / 1e3, "load"
+                        )
+            if not ok_hashes:
+                return []
+            concurrency = ledger.begin("cpu") if ledger is not None else 1
+            node_bpb = self._rps_node_bytes_per_block(bytes_per_block)
+            segment2_ms = self._tier_transfer_predictor.get_load_time_ms(
+                len(ok_hashes), node_bpb, concurrency
+            )
+            return [
+                KVCacheLoadStartEvent(
+                    end_time,
+                    self._replica_id,
+                    self._dp_id,
+                    self._cluster_type,
+                    KVCacheTier.CPU,
+                    "cpu_to_gpu",
+                    ok_hashes,
+                    len(ok_hashes) * node_bpb,
+                    segment2_ms,
+                    request_ids,
+                    False,
+                    domain_id,
+                )
+            ]
 
         if segment == "ssd_to_gpu":
             multi_level_cache.on_gds_load_complete(hashes)
@@ -2969,6 +3465,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         ledger,
         bytes_per_block: int,
         gc_wait_ms: float = 0.0,
+        server_id: int = -1,
     ) -> List[Any]:
         """Layerwise load completion: advance tier/plan state, chain the next
         layer load, and resume any prefill compute chain paused on this layer.
@@ -3535,6 +4032,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             }
         if gc_audits:
             result["ssd_gc_audit"] = gc_audits
+        if self._rps_pool is not None and self._rps_pool.enabled:
+            rps_stats = self._rps_pool.make_stats()
+            rps_stats["io_mode"] = str(self._rps_io_mode)
+            rps_stats["ranks_per_node"] = int(self._rps_ranks_per_node)
+            rps_stats["attn_tp"] = int(self._rps_attn_tp)
+            result["rps_pool"] = rps_stats
         return result
 
     def on_batch_end(self, batch: Batch) -> None:
@@ -4924,6 +5427,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             cpu_tokens = 0
             ssd_hashes: List[object] = []
             ssd_tokens = 0
+            rps_hashes: List[object] = []
+            rps_tokens = 0
             defer_load = False
 
             # Calculate number of new tokens to process
@@ -4937,6 +5442,8 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     cpu_tokens,
                     ssd_hashes,
                     ssd_tokens,
+                    rps_hashes,
+                    rps_tokens,
                     defer_load,
                 ) = self._prepare_prefix_cache_admission(request)
                 max_allowed = self._max_model_len - prefix_cached_tokens
@@ -5006,7 +5513,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 # HIT_PENDING (a copy is being written/loaded): retry later.
                 break
 
-            external_tokens = cpu_tokens + ssd_tokens
+            external_tokens = cpu_tokens + ssd_tokens + rps_tokens
 
             # Async lower-tier load path: allocate GPU blocks, register the
             # pending load, and keep the request in the waiting queue until
@@ -5039,10 +5546,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         request_id=request.id,
                         cpu_hashes=list(cpu_hashes),
                         ssd_hashes=list(ssd_hashes),
+                        rps_hashes=list(rps_hashes),
                         domain_id=int(request.cache_domain_id),
                         transport=self._ssd_transport_for_domain(
                             int(request.cache_domain_id)
                         ),
+                        rps_io_mode=self._rps_io_mode,
                         num_layers=layerwise_num_layers,
                         num_new_tokens=int(num_new_tokens),
                         prefix_cached_tokens=int(prefix_cached_tokens),
@@ -5065,6 +5574,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                             "request_id": request.id,
                             "cpu_hashes": len(cpu_hashes),
                             "ssd_hashes": len(ssd_hashes),
+                            "rps_hashes": len(rps_hashes),
                             "num_layers": plan.num_layers,
                             "num_new_tokens": plan.num_new_tokens,
                         }
@@ -5073,9 +5583,13 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 self._pending_multi_level_load_plans[request.id] = {
                     "cpu_hashes": list(cpu_hashes),
                     "ssd_hashes": list(ssd_hashes),
+                    "rps_hashes": list(rps_hashes),
                     "cpu_tokens": int(cpu_tokens),
                     "ssd_tokens": int(ssd_tokens),
+                    "rps_tokens": int(rps_tokens),
                     "domain_id": int(request.cache_domain_id),
+                    "rps_io_mode": self._rps_io_mode,
+                    "server_id": self._rps_server_id(request),
                 }
                 self._pending_multi_level_load_requests.add(request.id)
                 request.multi_level_cache_load_accounted_in_timeline = True
@@ -5125,11 +5639,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             )
             if prefix_cached_tokens > 0:
                 request.on_cache_hit(prefix_cached_tokens)
-            if cpu_hashes or ssd_hashes:
+            if cpu_hashes or ssd_hashes or rps_hashes:
                 self._record_multi_level_cache_load(
                     request,
                     cpu_hashes,
                     ssd_hashes,
+                    rps_hashes,
                     self._current_schedule_time,
                 )
             self._advance_scheduler_num_computed_tokens(request, num_new_tokens)

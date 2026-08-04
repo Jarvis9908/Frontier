@@ -14,6 +14,7 @@ from typing import Dict, Optional
 
 from frontier.config import ReplicaConfig
 from frontier.kv_cache.tiered_cache_manager import KVCacheTier, TieredCacheManager
+from frontier.kv_cache.rps_pool import RpsPoolState, rps_num_blocks, rps_tier_enabled
 from frontier.kv_cache_transfer.analytical_tier_transfer_predictor import (
     AnalyticalTierTransferPredictor,
 )
@@ -34,6 +35,9 @@ class SharedMultiLevelCacheContext:
     ledgers: Dict[int, TransferBandwidthLedger] = field(default_factory=dict)
     gds_budgets: Dict[int, GdsIoBudget] = field(default_factory=dict)
     ssd_gc_states: Dict[int, SsdGcState] = field(default_factory=dict)
+    rps_pool: Optional[RpsPoolState] = None
+    rps_io_mode: str = "staged"
+    rps_ranks_per_node: int = 1
     async_load: bool = True
     ssd_io_mode: str = "staged"
     gds_supported: bool = True
@@ -82,13 +86,15 @@ def build_shared_multi_level_cache_context(
         * (1024**3)
         // bytes_per_block
     )
-    if num_cpu_blocks <= 0 and num_ssd_blocks <= 0:
+    rps_enabled = rps_tier_enabled(multi_level_cache_config)
+    if num_cpu_blocks <= 0 and num_ssd_blocks <= 0 and not rps_enabled:
         return None
 
     domains: Dict[int, TieredCacheManager] = {}
     ledgers: Dict[int, TransferBandwidthLedger] = {}
     gds_budgets: Dict[int, GdsIoBudget] = {}
     ssd_gc_states: Dict[int, SsdGcState] = {}
+    rps_pool: Optional[RpsPoolState] = None
     num_domains = int(multi_level_cache_config.cache_domains_per_replica)
     for domain_id in range(num_domains):
         domains[domain_id] = TieredCacheManager(
@@ -115,6 +121,44 @@ def build_shared_multi_level_cache_context(
             ),
         )
 
+    if rps_enabled:
+        num_rps_blocks = rps_num_blocks(
+            multi_level_cache_config, bytes_per_block
+        )
+        rps_pool = RpsPoolState(
+            config=multi_level_cache_config,
+            num_rps_blocks=num_rps_blocks,
+            bytes_per_block=bytes_per_block,
+            num_servers=int(
+                getattr(multi_level_cache_config, "rps_num_servers", 1) or 1
+            ),
+        )
+
+    # A' byte accounting: ranks-per-node from the replica topology
+    # (equivalent to world_size // (num_replicas x domains), since
+    # replica_config.world_size is already per-replica).
+    ranks_per_node = 1
+    if rps_enabled:
+        world = int(getattr(replica_config, "world_size", 0) or 0)
+        num_domains = int(
+            getattr(multi_level_cache_config, "cache_domains_per_replica", 1)
+            or 1
+        )
+        if world > 0 and num_domains > 0 and world % num_domains == 0:
+            ranks_per_node = max(world // num_domains, 1)
+        else:
+            ranks_per_node = max(
+                int(
+                    getattr(
+                        replica_config,
+                        "attn_tensor_parallel_size",
+                        1,
+                    )
+                    or 1
+                ),
+                1,
+            )
+
     return SharedMultiLevelCacheContext(
         config=multi_level_cache_config,
         tier_transfer_predictor=AnalyticalTierTransferPredictor(
@@ -131,4 +175,9 @@ def build_shared_multi_level_cache_context(
         gds_supported=bool(
             getattr(multi_level_cache_config, "gds_supported", True)
         ),
+        rps_pool=rps_pool,
+        rps_io_mode=str(
+            getattr(multi_level_cache_config, "rps_io_mode", "staged")
+        ),
+        rps_ranks_per_node=ranks_per_node,
     )

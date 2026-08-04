@@ -113,6 +113,7 @@ class KVCacheManager:
         gpu_blocks: list[KVCacheBlock] = []
         cpu_hashes: list = []
         ssd_hashes: list = []
+        rps_hashes: list = []
         pending_tokens = 0
 
         for block_hash in block_hashes:
@@ -146,21 +147,32 @@ class KVCacheManager:
                 if ssd_result == TierLookupResult.HIT_PENDING:
                     pending_tokens += self.block_size
                     break
+                rps_result = multi_level_cache.lookup_tier(
+                    block_hash, KVCacheTier.RPS
+                )
+                if rps_result == TierLookupResult.HIT:
+                    rps_hashes.append(block_hash)
+                    continue
+                if rps_result == TierLookupResult.HIT_PENDING:
+                    pending_tokens += self.block_size
+                    break
             break
 
         self.prefix_cache_stats.requests += 1
         self.prefix_cache_stats.queries += len(block_hashes)
         self.prefix_cache_stats.hits += (
-            len(gpu_blocks) + len(cpu_hashes) + len(ssd_hashes)
+            len(gpu_blocks) + len(cpu_hashes) + len(ssd_hashes) + len(rps_hashes)
         )
         return PrefixLookupResult(
             gpu_blocks=gpu_blocks,
             gpu_tokens=len(gpu_blocks) * self.block_size,
             cpu_tokens=len(cpu_hashes) * self.block_size,
             ssd_tokens=len(ssd_hashes) * self.block_size,
+            rps_tokens=len(rps_hashes) * self.block_size,
             pending_tokens=pending_tokens,
             cpu_hashes=cpu_hashes,
             ssd_hashes=ssd_hashes,
+            rps_hashes=rps_hashes,
         )
 
     def on_load_complete(

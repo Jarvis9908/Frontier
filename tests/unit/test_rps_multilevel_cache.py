@@ -13,6 +13,8 @@ from frontier.config.multi_level_cache_config import (
     BaseMultiLevelCacheConfig,
     NoneMultiLevelCacheConfig,
 )
+from frontier.kv_cache.base_kv_cache_manager import KVCacheManager
+from frontier.kv_cache.rps_pool import RpsPoolState
 from frontier.kv_cache.tiered_cache_manager import (
     KVCacheTier,
     TierBlockState,
@@ -366,3 +368,149 @@ def test_rps_predictor_disabled_raises() -> None:
     assert not predictor.rps_enabled()
     with pytest.raises(ValueError, match="disabled"):
         predictor.get_rps_net_time_ms(1000, False)
+
+
+# ----------------------------------------------------------------------
+# RpsPoolState routing and isolation
+# ----------------------------------------------------------------------
+
+
+def _rps_request(request_id=1, domain_id=0, session_id="s"):
+    return SimpleNamespace(
+        id=request_id,
+        cache_domain_id=domain_id,
+        session_id=session_id,
+    )
+
+
+def test_rps_pool_domain_routing_and_server_isolation() -> None:
+    config = _rps_config(rps_num_servers=2)
+    pool = RpsPoolState(
+        config=config,
+        num_rps_blocks=4,
+        bytes_per_block=100,
+        num_servers=2,
+    )
+    assert pool.num_servers == 2
+    assert pool.resolve_server_id(_rps_request(request_id=7, domain_id=1)) == 1
+    server0 = pool.server(0)
+    server1 = pool.server(1)
+    assert server0 is not None and server1 is not None
+    server0.complete_store(
+        server0.begin_store(["h1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    assert server0.lookup_tier("h1", KVCacheTier.RPS) == TierLookupResult.HIT
+    assert server1.lookup_tier("h1", KVCacheTier.RPS) == TierLookupResult.MISS
+
+
+def test_rps_pool_session_hash_and_round_robin_routing() -> None:
+    session_config = _rps_config(
+        rps_num_servers=3, rps_server_assignment="session_hash"
+    )
+    session_pool = RpsPoolState(
+        config=session_config,
+        num_rps_blocks=4,
+        bytes_per_block=100,
+        num_servers=3,
+    )
+    assert (
+        session_pool.resolve_server_id(
+            _rps_request(request_id=1, domain_id=0, session_id=7)
+        )
+        == 7 % 3
+    )
+    rr_config = _rps_config(
+        rps_num_servers=3, rps_server_assignment="round_robin"
+    )
+    rr_pool = RpsPoolState(
+        config=rr_config,
+        num_rps_blocks=4,
+        bytes_per_block=100,
+        num_servers=3,
+    )
+    assert (
+        rr_pool.resolve_server_id(_rps_request(request_id=10))
+        == 10 % 3
+    )
+
+
+def test_rps_pool_stats() -> None:
+    pool = RpsPoolState(
+        config=_rps_config(rps_num_servers=2),
+        num_rps_blocks=4,
+        bytes_per_block=100,
+        num_servers=2,
+    )
+    pool.switch_ledger.begin("rps_switch_read")
+    stats = pool.make_stats()
+    assert stats["num_servers"] == 2
+    assert stats["switch_bandwidth_contention_peak"] == {
+        "rps_switch_read": 1
+    }
+    assert len(stats["servers"]) == 2
+    assert stats["servers"][0]["rps_capacity_blocks"] == 4
+
+
+# ----------------------------------------------------------------------
+# Multi-tier lookup order (GPU -> CPU -> SSD -> RPS)
+# ----------------------------------------------------------------------
+
+
+def _lookup_manager():
+    tiered = TieredCacheManager(
+        config=_rps_config(),
+        num_cpu_blocks=8,
+        num_ssd_blocks=8,
+        num_rps_blocks=8,
+        bytes_per_block=100,
+    )
+    return KVCacheManager(
+        block_size=16,
+        num_gpu_blocks=16,
+        enable_caching=True,
+        caching_hash_algo="builtin",
+        num_preallocate_tokens=0,
+        multi_level_cache=tiered,
+    )
+
+
+def _lookup_request(block_hash_ids, num_prefill_tokens=64):
+    return SimpleNamespace(
+        id=1,
+        block_hash_ids=list(block_hash_ids),
+        num_prefill_tokens=num_prefill_tokens,
+        num_processed_tokens=0,
+    )
+
+
+def test_lookup_order_cpu_then_ssd_then_rps() -> None:
+    manager = _lookup_manager()
+    tiered = manager.multi_level_cache
+    assert tiered is not None
+    for block_hash, tier in (
+        (11, KVCacheTier.CPU),
+        (22, KVCacheTier.SSD),
+        (33, KVCacheTier.RPS),
+    ):
+        tiered.complete_store(
+            tiered.begin_store([block_hash], tier), tier
+        )
+    result = manager.lookup_prefix_blocks(_lookup_request([11, 22, 33, 44]))
+    assert result.cpu_hashes == [11]
+    assert result.ssd_hashes == [22]
+    assert result.rps_hashes == [33]
+    assert result.rps_tokens == 16
+    assert result.pending_tokens == 0
+
+
+def test_lookup_cpu_hit_beats_rps() -> None:
+    manager = _lookup_manager()
+    tiered = manager.multi_level_cache
+    assert tiered is not None
+    for tier in (KVCacheTier.CPU, KVCacheTier.RPS):
+        tiered.complete_store(
+            tiered.begin_store([11], tier), tier
+        )
+    result = manager.lookup_prefix_blocks(_lookup_request([11, 22]))
+    assert result.cpu_hashes == [11]
+    assert result.rps_hashes == []

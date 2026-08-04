@@ -1408,6 +1408,60 @@ class Simulator:
                     aggregated.setdefault("ssd_gc_audit", []).extend(
                         gc_audits
                     )
+                rps_pool_stats = stats.get("rps_pool")
+                if rps_pool_stats:
+                    rps_pool_block = aggregated.setdefault("rps_pool", {})
+                    rps_pool_block["num_servers"] = max(
+                        int(rps_pool_block.get("num_servers", 0) or 0),
+                        int(rps_pool_stats.get("num_servers", 0) or 0),
+                    )
+                    rps_pool_block["io_mode"] = rps_pool_stats.get(
+                        "io_mode", "staged"
+                    )
+                    rps_pool_block["ranks_per_node"] = rps_pool_stats.get(
+                        "ranks_per_node", 1
+                    )
+                    rps_pool_block["attn_tp"] = rps_pool_stats.get("attn_tp", 1)
+                    switch_peaks = (
+                        rps_pool_stats.get(
+                            "switch_bandwidth_contention_peak"
+                        )
+                        or {}
+                    )
+                    agg_switch = rps_pool_block.setdefault(
+                        "switch_bandwidth_contention_peak", {}
+                    )
+                    for link, peak in switch_peaks.items():
+                        agg_switch[link] = max(
+                            int(agg_switch.get(link, 0)), int(peak)
+                        )
+                    per_server = rps_pool_block.setdefault("per_server", [])
+                    seen_servers = aggregated.setdefault(
+                        "_rps_seen_servers", set()
+                    )
+                    replica_id = int(
+                        getattr(replica_scheduler, "_replica_id", 0)
+                    )
+                    for server_entry in rps_pool_stats.get("servers") or []:
+                        server_id = int(server_entry.get("server_id", -1))
+                        server_key = (replica_id, server_id)
+                        if server_key in seen_servers:
+                            continue
+                        seen_servers.add(server_key)
+                        per_server.append(server_entry)
+                        rps_agg = aggregated.setdefault("rps", {})
+                        for key in (
+                            "lookup_count",
+                            "hit_count",
+                            "evict_count",
+                            "used_blocks",
+                            "capacity_blocks",
+                            "write_pending",
+                        ):
+                            field = f"rps_{key}"
+                            rps_agg[key] = rps_agg.get(key, 0) + int(
+                                server_entry.get(field, 0)
+                            )
                 domains = stats.get("domains") or []
                 if not domains:
                     continue
@@ -1468,6 +1522,7 @@ class Simulator:
                             int(aggregated_peaks.get(link, 0)), int(peak)
                         )
                     aggregated["per_node"].append(node_entry)
+        aggregated.pop("_rps_seen_servers", None)
         return aggregated
 
     def _add_event(self, event: BaseEvent) -> None:

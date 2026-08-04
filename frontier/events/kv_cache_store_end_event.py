@@ -27,6 +27,7 @@ class KVCacheStoreEndEvent(BaseEvent):
         request_ids: Optional[List[int]] = None,
         gc_wait_ms: float = 0.0,
         transport: str = "staged",
+        server_id: int = -1,
     ) -> None:
         super().__init__(time, EventType.KV_CACHE_STORE_END)
         self._replica_id = replica_id
@@ -41,6 +42,7 @@ class KVCacheStoreEndEvent(BaseEvent):
         self._request_ids = list(request_ids or [])
         self._gc_wait_ms = float(gc_wait_ms)
         self._transport = str(transport)
+        self._server_id = int(server_id)
 
     def handle_event(
         self,
@@ -69,6 +71,7 @@ class KVCacheStoreEndEvent(BaseEvent):
                 domain_id=self._domain_id,
                 gc_wait_ms=self._gc_wait_ms,
                 transport=self._transport,
+                server_id=self._server_id,
             )
             record_wait = getattr(
                 replica_scheduler, "record_ssd_gc_wait", None
@@ -83,6 +86,7 @@ class KVCacheStoreEndEvent(BaseEvent):
                 self._tier,
                 self._domain_id,
                 time=self.time,
+                server_id=self._server_id,
             )
             events.extend(completed or [])
         if self._tier == KVCacheTier.SSD and self._size_bytes > 0:
@@ -122,6 +126,43 @@ class KVCacheStoreEndEvent(BaseEvent):
                             domain_id=self._domain_id,
                         )
                     )
+        if self._tier == KVCacheTier.RPS and self._size_bytes > 0:
+            get_state = getattr(
+                replica_scheduler, "get_rps_gc_state", lambda server: None
+            )
+            gc_state = get_state(self._server_id)
+            if gc_state is not None and gc_state.enable_gc:
+                from frontier.events.ssd_gc_events import (
+                    SSDGcEndEvent,
+                    SSDGcStartEvent,
+                )
+
+                gc_pass = gc_state.on_ssd_write_completed(
+                    self.time, self._size_bytes
+                )
+                if gc_pass is not None:
+                    events.append(
+                        SSDGcStartEvent(
+                            gc_pass.start_time,
+                            gc_pass,
+                            ssd_gc_state=gc_state,
+                            replica_id=self._replica_id,
+                            dp_id=self._dp_id,
+                            cluster_type=self._cluster_type,
+                            domain_id=self._server_id,
+                        )
+                    )
+                    events.append(
+                        SSDGcEndEvent(
+                            gc_pass.end_time,
+                            gc_pass,
+                            ssd_gc_state=gc_state,
+                            replica_id=self._replica_id,
+                            dp_id=self._dp_id,
+                            cluster_type=self._cluster_type,
+                            domain_id=self._server_id,
+                        )
+                    )
         return events
 
     def get_target_cluster(self) -> ClusterType:
@@ -145,4 +186,5 @@ class KVCacheStoreEndEvent(BaseEvent):
             result["gc_wait_ms"] = self._gc_wait_ms
             result["request_ids"] = self._request_ids
         result["transport"] = self._transport
+        result["server_id"] = self._server_id
         return result

@@ -26,6 +26,7 @@ class KVCacheStoreStartEvent(BaseEvent):
         request_ids: List[int],
         domain_id: int = 0,
         transport: str = "staged",
+        server_id: int = -1,
     ) -> None:
         super().__init__(time, EventType.KV_CACHE_STORE_START)
         self._replica_id = replica_id
@@ -38,6 +39,7 @@ class KVCacheStoreStartEvent(BaseEvent):
         self._request_ids = list(request_ids)
         self._domain_id = int(domain_id)
         self._transport = str(transport)
+        self._server_id = int(server_id)
 
     def handle_event(
         self,
@@ -57,6 +59,17 @@ class KVCacheStoreStartEvent(BaseEvent):
                 replica_scheduler, "get_ssd_gc_state", lambda domain: None
             )
             gc_state = get_state(self._domain_id)
+        elif self._tier == KVCacheTier.RPS:
+            cluster_scheduler = scheduler.get_cluster_scheduler(
+                self._cluster_type
+            )
+            replica_scheduler = cluster_scheduler.get_dp_replica_scheduler(
+                self._replica_id, self._dp_id
+            )
+            get_state = getattr(
+                replica_scheduler, "get_rps_gc_state", lambda server: None
+            )
+            gc_state = get_state(self._server_id)
         queued = False
         end_time = self.time + self._transfer_time_ms * 1e-3
         gc_wait_ms = 0.0
@@ -80,6 +93,7 @@ class KVCacheStoreStartEvent(BaseEvent):
                     self._request_ids,
                     wait_ms,
                     self._transport,
+                    self._server_id,
                 )
 
             queued, end_time, gc_wait_ms, fired_pass = gc_state.plan_io(
@@ -115,14 +129,22 @@ class KVCacheStoreStartEvent(BaseEvent):
                 request_ids=self._request_ids,
                 domain_id=self._domain_id,
                 transport=self._transport,
+                server_id=self._server_id,
             )
 
         if queued:
-            release_slot = getattr(
-                replica_scheduler, "release_ssd_io_slot", None
-            )
-            if release_slot is not None:
-                release_slot(self._domain_id, "write")
+            if self._tier == KVCacheTier.RPS:
+                release_slot = getattr(
+                    replica_scheduler, "release_rps_io_slot", None
+                )
+                if release_slot is not None:
+                    release_slot(self._server_id, "write")
+            else:
+                release_slot = getattr(
+                    replica_scheduler, "release_ssd_io_slot", None
+                )
+                if release_slot is not None:
+                    release_slot(self._domain_id, "write")
             return gc_events
 
         return gc_events + [
@@ -140,6 +162,7 @@ class KVCacheStoreStartEvent(BaseEvent):
                 self._request_ids,
                 gc_wait_ms,
                 self._transport,
+                self._server_id,
             )
         ]
 
@@ -160,4 +183,5 @@ class KVCacheStoreStartEvent(BaseEvent):
             "request_ids": self._request_ids,
             "domain_id": self._domain_id,
             "transport": self._transport,
+            "server_id": self._server_id,
         }
