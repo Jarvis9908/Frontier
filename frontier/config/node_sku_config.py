@@ -100,3 +100,15 @@ class H20DgxNodeSKUConfig(BaseNodeSKUConfig):
     @staticmethod
     def get_type():
         return NodeSKUType.H20_DGX
+
+
+@dataclass
+class Ascend950PRLingquNodeSKUConfig(BaseNodeSKUConfig):
+    """8-NPU Ascend 950PR node with LingQu (UB) interconnect."""
+
+    device_sku_type: DeviceSKUType = DeviceSKUType.ASCEND_950PR
+    num_devices_per_node: int = 8
+
+    @staticmethod
+    def get_type():
+        return NodeSKUType.ASCEND_950PR_LINGQU
