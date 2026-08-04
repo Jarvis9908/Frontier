@@ -350,7 +350,9 @@ prefill 按 chunk 边界切分，chunk 间状态串行传递，chunk 内可并�
 3. **带宽效率系数 0.7** 为默认假设，P8/P10 用公开数值反标定。
 4. **MXFP4 scale 开销**：默认按 32 元素/scale，若官方量化配置不同需调整。
 5. **KDA 前缀边界状态缓存粒度**（128 token vs 更大 chunk）：影响 CPU/SSD
-   容量与命中率，P11 先用 128 token 默认值，开放项可调。
+   容量与命中率。P11 实现为“每个前缀块边界一份状态”（
+   `MemoryPlanner` 按 KDA 层状态字节 + MLA block 字节求和），示例默认
+   block=16 便于小 trace 验证；长上下文建议 128。
 6. **Mega-MoE wave 重叠系数**：无公开公式，先用保守默认（0.8 重叠）并做敏感性。
 7. **V4 注意力 kernel 是否 memory-bound**：长上下文下 C128 topk 较大，
    P8 需要同时给出 compute 与 bandwidth 两个时延并取 max（沿用 roofline 惯例）。

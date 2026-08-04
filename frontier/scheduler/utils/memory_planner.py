@@ -127,6 +127,55 @@ class MemoryPlanner:
         family = bind_attention_family(self._replica_config.model_config).family
         return family.family_id == "sparse_mla_v4_attention"
 
+    def _uses_kimi_k3_hybrid_kv_bytes(self) -> bool:
+        """Return whether per-layer KV bytes mix MLA blocks and KDA state."""
+        family = bind_attention_family(self._replica_config.model_config).family
+        return family.family_id == "kimi_k3_hybrid_attention"
+
+    def _get_kimi_k3_kda_state_bytes(self) -> int:
+        """Per-rank KDA recurrent + conv state bytes (all KDA layers)."""
+        model = self._replica_config.model_config
+        linear_attn_config = model.linear_attn_config or {}
+        heads = int(linear_attn_config.get("num_heads", 0) or 0)
+        head_dim = int(linear_attn_config.get("head_dim", 0) or 0)
+        conv_kernel = int(linear_attn_config.get("short_conv_kernel_size", 4) or 4)
+        attn_tp = max(1, int(self._replica_config.attn_tensor_parallel_size))
+        if heads <= 0 or head_dim <= 0:
+            return 0
+        local_heads = max(1, heads // attn_tp)
+        per_layer_state_bytes = (
+            local_heads * head_dim * head_dim
+            + (3 * heads * head_dim // attn_tp) * (conv_kernel - 1)
+        ) * 2
+        kda_layer_count = len(
+            set(
+                int(value)
+                for value in (linear_attn_config.get("kda_layers") or [])
+            )
+        )
+        return int(per_layer_state_bytes * max(kda_layer_count, 0))
+
+    def _get_kimi_k3_mla_bytes_per_block(self, block_size: int) -> int:
+        """Gated-MLA latent block bytes (24 layers, NoPE, BF16)."""
+        model = self._replica_config.model_config
+        kv_lora_rank = int(getattr(model, "kv_lora_rank", 0) or 0)
+        full_attn_layer_count = len(
+            set(
+                int(value)
+                for value in (
+                    (model.linear_attn_config or {}).get("full_attn_layers") or []
+                )
+            )
+        )
+        return int(2 * kv_lora_rank * int(block_size) * full_attn_layer_count)
+
+    def _get_kimi_k3_total_kv_bytes_per_block(self, block_size: int) -> int:
+        """K3 prefix-block payload: MLA latent blocks + KDA boundary states."""
+        return (
+            self._get_kimi_k3_mla_bytes_per_block(block_size)
+            + self._get_kimi_k3_kda_state_bytes()
+        )
+
     def _get_v4_total_kv_bytes_per_block(self, block_size: int) -> int:
         model = self._replica_config.model_config
         return int(
@@ -144,6 +193,9 @@ class MemoryPlanner:
         if self._uses_heterogeneous_kv_bytes():
             total = self._get_v4_total_kv_bytes_per_block(block_size)
             return max(int(total / max(int(self._replica.num_layers), 1)), 1)
+        if self._uses_kimi_k3_hybrid_kv_bytes():
+            total = self._get_kimi_k3_total_kv_bytes_per_block(block_size)
+            return max(int(total / max(int(self._replica.num_layers), 1)), 1)
 
         return (
             self._get_kv_cache_dtype_size_bytes()
@@ -158,6 +210,8 @@ class MemoryPlanner:
             return 0
         if self._uses_heterogeneous_kv_bytes():
             return self._get_v4_total_kv_bytes_per_block(block_size)
+        if self._uses_kimi_k3_hybrid_kv_bytes():
+            return self._get_kimi_k3_total_kv_bytes_per_block(block_size)
         return (
             self._get_kv_cache_memory_per_layer_per_block(block_size)
             * self._replica.num_layers
@@ -203,6 +257,10 @@ class MemoryPlanner:
                     )
                     for layer_id in range(model.num_layers)
                 )
+            )
+        if self._uses_kimi_k3_hybrid_kv_bytes():
+            return self._get_kimi_k3_total_kv_bytes_per_block(
+                self._replica.max_request_tokens
             )
 
         return (

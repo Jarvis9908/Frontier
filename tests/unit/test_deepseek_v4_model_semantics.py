@@ -286,3 +286,25 @@ def test_kimi_k3_theoretical_predictor_smoke() -> None:
     )
     assert moe_et.moe_or_mlp_time_component.moe_grouped_gemm_time > 0.0
     assert moe_et.model_time > 0.0
+
+
+def test_kimi_k3_memory_planner_state_and_mla_block_bytes() -> None:
+    model = BaseModelConfig.create_from_name("moonshotai/Kimi-K3")
+    replica = SimpleNamespace(
+        num_layers=model.num_layers,
+        max_request_tokens=128,
+        total_memory_gb=128,
+        memory_margin_fraction=0.1,
+        kv_heads_per_tensor_parallel_worker=1,
+        attention_head_dim=128,
+    )
+    planner = MemoryPlanner(
+        _k3_replica_config(), replica, ClusterType.MONOLITHIC
+    )
+    kda_state_bytes = planner._get_kimi_k3_kda_state_bytes()
+    assert kda_state_bytes == 420_864 * 69
+    mla_block_bytes = planner._get_kimi_k3_mla_bytes_per_block(128)
+    assert mla_block_bytes == 2 * 512 * 128 * 24
+    total = planner.get_kv_cache_bytes_per_block(128)
+    assert total == mla_block_bytes + kda_state_bytes
+    assert planner._get_kv_cache_memory_per_layer_per_block(128) == total // 93
