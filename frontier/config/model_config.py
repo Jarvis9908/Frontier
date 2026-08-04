@@ -223,12 +223,68 @@ def _infer_share_expert_dim_from_hf_config(
     if raw_value is None:
         raw_value = cfg.get("shared_expert_intermediate_size")
     if raw_value is None:
+        # DeepSeek-V2/V3 family: the shared expert FFN width is
+        # moe_intermediate_size x n_shared_experts (vLLM DeepseekV2MLP semantics).
+        n_shared_experts = cfg.get("n_shared_experts")
+        moe_intermediate_size = cfg.get("moe_intermediate_size")
+        if (
+            n_shared_experts is not None
+            and moe_intermediate_size is not None
+            and int(n_shared_experts) > 0
+        ):
+            raw_value = int(moe_intermediate_size) * int(n_shared_experts)
+    if raw_value is None:
         return None
 
     share_expert_dim = int(raw_value)
     if share_expert_dim <= 0:
         return None
     return share_expert_dim
+
+
+def _infer_moe_expert_count_from_hf_config(cfg: Dict[str, Any]) -> int:
+    """Resolve the routed expert count used for MoE detection.
+
+    Standard MoE configs expose ``num_experts``; DeepSeek-V2/V3-family configs
+    expose ``n_routed_experts`` (routed experts, excluding shared experts).
+    """
+    raw_value = cfg.get("num_experts")
+    if raw_value is None:
+        raw_value = cfg.get("n_routed_experts")
+    if raw_value is None:
+        return 0
+    return int(raw_value)
+
+
+def _infer_moe_layers_enum_from_hf_config(
+    cfg: Dict[str, Any],
+    num_layers: int,
+) -> Optional[str]:
+    """Derive an explicit MoE layer list from DeepSeek-style fields.
+
+    ``first_k_dense_replace`` marks the first N layers as dense and
+    ``moe_layer_freq`` selects every k-th remaining layer for MoE. Returns a
+    comma-separated layer-id list, or None when the fields are absent.
+    """
+    if cfg.get("first_k_dense_replace") is None:
+        return None
+    first_dense = int(cfg["first_k_dense_replace"])
+    raw_freq = cfg.get("moe_layer_freq", 1)
+    freq = int(raw_freq) if raw_freq is not None else 1
+    if freq <= 0:
+        raise ValueError(f"moe_layer_freq must be positive, got {freq}")
+    if first_dense < 0 or first_dense > num_layers:
+        raise ValueError(
+            f"first_k_dense_replace={first_dense} out of range for "
+            f"num_layers={num_layers}"
+        )
+    layer_ids = list(range(first_dense, num_layers, freq))
+    if not layer_ids:
+        raise ValueError(
+            f"first_k_dense_replace={first_dense} leaves no MoE layers for "
+            f"num_layers={num_layers}"
+        )
+    return ",".join(str(layer_id) for layer_id in layer_ids)
 
 
 @dataclass
@@ -246,6 +302,7 @@ class BaseModelConfig(BaseFixedConfig):
     norm: NormType
     post_attn_norm: bool
     vocab_size: int
+    dense_mlp_hidden_dim: Optional[int] = None
     use_qk_norm: bool = False
     attn_output_gate: bool = False
     is_neox_style: Optional[bool] = True
@@ -570,17 +627,18 @@ class BaseModelConfig(BaseFixedConfig):
             ("vocab_size", int),
             ("hidden_act", str),
         ]
+        moe_expert_count = _infer_moe_expert_count_from_hf_config(cfg)
         for k, _t in required:
             if k not in cfg:
                 # For MoE models, intermediate_size may be absent but moe_intermediate_size required instead.
-                if k == "intermediate_size" and ("num_experts" in cfg and isinstance(cfg["num_experts"], int) and cfg["num_experts"] > 1):
+                if k == "intermediate_size" and moe_expert_count > 1:
                     if "moe_intermediate_size" not in cfg:
                         raise ValueError(f"Missing required key 'moe_intermediate_size' in {file_path} for MoE model")
                     continue
                 raise ValueError(f"Missing required key '{k}' in {file_path}")
 
         # Detect MoE
-        is_moe = int(cfg.get("num_experts", 0)) > 1
+        is_moe = moe_expert_count > 1
         model_type_lower = str(cfg.get("model_type", "")).lower()
 
         # Map common fields
@@ -696,6 +754,9 @@ class BaseModelConfig(BaseFixedConfig):
             num_kv_heads=num_kv_heads,
             embedding_dim=embedding_dim,
             mlp_hidden_dim=mlp_hidden_dim,
+            dense_mlp_hidden_dim=(
+                int(cfg["intermediate_size"]) if "intermediate_size" in cfg else None
+            ),
             max_position_embeddings=max_pos,
             use_gated_mlp=use_gated_mlp,
             use_bias=use_bias,
@@ -726,11 +787,14 @@ class BaseModelConfig(BaseFixedConfig):
             torch_dtype=torch_dtype,
             quantization_config=quantization_config,
             fused_add_norm_capability=fused_add_norm_capability,
-            moe_layers_enum=cfg.get("moe_layers_enum"),
+            moe_layers_enum=(
+                cfg.get("moe_layers_enum")
+                or _infer_moe_layers_enum_from_hf_config(cfg, num_layers)
+            ),
         )
 
         if is_moe:
-            num_experts = int(cfg["num_experts"])  # already validated
+            num_experts = moe_expert_count  # already validated
             num_experts_per_tok = int(cfg.get("num_experts_per_tok", 0))
             return MoEModelConfig(
                 **base_kwargs,

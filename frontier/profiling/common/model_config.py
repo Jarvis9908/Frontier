@@ -36,6 +36,7 @@ class ModelConfig:
         norm: NormType,
         post_attn_norm: bool,
         vocab_size: int,
+        dense_mlp_hidden_dim: Optional[int] = None,
         is_neox_style: Optional[bool] = True,
         rope_theta: Optional[int] = None,
         rope_scaling: Optional[Dict[str, Any]] = None,
@@ -76,6 +77,7 @@ class ModelConfig:
         self.num_kv_heads = num_kv_heads
         self.embedding_dim = embedding_dim
         self.mlp_hidden_dim = mlp_hidden_dim
+        self.dense_mlp_hidden_dim = dense_mlp_hidden_dim
         self.max_position_embeddings = max_position_embeddings
         self.use_gated_mlp = use_gated_mlp
         self.vocab_size = vocab_size
