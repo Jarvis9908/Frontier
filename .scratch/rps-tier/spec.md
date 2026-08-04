@@ -52,7 +52,7 @@ Kimi-K3 16 机 x 8 卡（128 NPU）的 KV 多级缓存优化。
 | `rps_io_mode` | staged | staged / rdma |
 | `rps_server_assignment` | domain | domain / session_hash / round_robin |
 | `rps_network_latency_ms` | 0.05 | 每段网络固定延迟 |
-| `l1_switch_bandwidth_gbps` | 30000.0 | 理论锚点；配平需 >= 池聚合读带宽 |
+| `l1_switch_bandwidth_gbps` | 30000.0（V4/K3 配平 32768 / 65536） | 理论锚点；配平需 >= 池聚合读带宽 |
 | `l1_switch_efficiency` | 0.8 | (0,1] |
 | `rps_buffer_pool_mb` | 128.0 | rdma 注册缓冲（per domain） |
 | `rps_chunk_size_mb` | 0.0 | 0=按池切 |

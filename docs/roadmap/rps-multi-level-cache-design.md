@@ -161,6 +161,14 @@ server_write_latency_ms   = rps_per_ssd_write_latency_ms
   `l1_switch_efficiency` 近似）；
 - **配平场景定位**：目标场景各口径带宽配平，双层账本用于精确计算各链路
   流经字节与串行时延，而非制造 switch 饱和现象（D13）。
+- **配平锚点（`docs/deepseek-kimi建模信息.xlsx`）**：V4 = 96 SSD × 40/20 GB/s
+  （池读 3840 GB/s）、NPU 上行 4096 GB/s、switch 有效 2867.2 GB/s
+  （= 上行 × 0.7）；K3 = 192 SSD（池读 7680 GB/s）、上行 8192 GB/s、switch
+  有效 5734.4 GB/s。Frontier 配置：`l1_switch_bandwidth_gbps = 上行理论 × 8`
+  （V4 32768 / K3 65536）、`l1_switch_efficiency = 1.0`，0.7 由全局
+  `bandwidth_efficiency` 施加；staged 节点侧暂存按每节点 DDR 32 GB/s 折算
+  （`gpu_to_cpu_bandwidth_gbps = 256`，按文件 DDR 集群总量 256/512 GB/s
+  除以节点数 8/16）。
 
 ### 4.3 时间模型公式
 
@@ -317,7 +325,7 @@ lookup 顺序：GPU -> CPU -> SSD -> RPS；RPS miss 即最终 miss（无更深�
 | `rps_io_mode` | `"staged"` | `"staged"` / `"rdma"` |
 | `rps_server_assignment` | `"domain"` | `"domain"` / `"session_hash"` / `"round_robin"` |
 | `rps_network_latency_ms` | `0.05` | 每段跨网络传输固定延迟 |
-| `l1_switch_bandwidth_gbps` | `30000.0` | L1 switch 理论总带宽（需标定；92 盘 x 320 Gbps ≈ 29.4 Tbps，配平需 >= 池聚合读带宽，按部署调整） |
+| `l1_switch_bandwidth_gbps` | `30000.0` | L1 switch 理论总带宽（V4/K3 配平锚点：32768 / 65536，即 NPU 上行 4096/8192 GB/s × 8；配平需 >= 池聚合读带宽，按部署调整） |
 | `l1_switch_efficiency` | `0.8` | switch 有效带宽效率 `(0,1]` |
 | `rps_buffer_pool_mb` | `128.0` | rdma 注册缓冲池（per domain，LMCache 同量级） |
 | `rps_chunk_size_mb` | `0.0` | rdma 显式 chunk；`0` = 按缓冲池切 |
@@ -525,10 +533,10 @@ rdma 单段），`multi_level_cache_load_time` 语义不变（RPS 计入其中�
 
 | 变体 | 基线脚本 | RPS 配置要点 | 预期 |
 | --- | --- | --- | --- |
-| V4 staged | `deepseek_v4_pro_ascend_multinode_layerwise.sh` | `cpu=0, ssd=0, rps_ssds_per_server>0, rps_io_mode=staged, domains=8, layerwise` | store 16 块；layerwise 488 层（8x61）；trace check 全绿 |
-| V4 rdma | `deepseek_v4_pro_ascend_gds_ssd.sh` | 同拓扑，`rps_io_mode=rdma, rps_buffer_pool_mb=256` | store 16；layerwise 488；`rps_pool_*` 统计正确 |
-| K3 staged | `kimi_k3_ascend_state_cache_layerwise.sh` | `rps_ssds_per_server>0, rps_io_mode=staged, domains=16, layerwise` | store 16（含 KDA 状态）；layerwise 744 层（8x93）；trace check 全绿 |
-| K3 rdma | `kimi_k3_ascend_gds_ssd.sh` | 同拓扑，`rps_io_mode=rdma` | store 16；layerwise 744；KDA/MLA 状态字节口径正确 |
+| V4 staged | `deepseek_v4_pro_ascend_rps.sh` | `rps_ssds_per_server=96, rps_io_mode=staged, l1_switch_bandwidth_gbps=32768, l1_switch_efficiency=1.0, gpu_to_cpu_bandwidth_gbps=256, domains=8, layerwise` | store 16 块；layerwise 488 层（8x61）；trace check 全绿 |
+| V4 rdma | 同上，`RPS_IO_MODE=rdma` | `rps_io_mode=rdma, rps_buffer_pool_mb=256` | store 16；layerwise 488；`rps_pool_*` 统计正确 |
+| K3 staged | `kimi_k3_ascend_rps.sh` | `rps_ssds_per_server=192, rps_io_mode=staged, l1_switch_bandwidth_gbps=65536, l1_switch_efficiency=1.0, gpu_to_cpu_bandwidth_gbps=256, domains=16, layerwise` | store 16（含 KDA 状态）；layerwise 744 层（8x93）；trace check 全绿 |
+| K3 rdma | 同上，`RPS_IO_MODE=rdma` | `rps_io_mode=rdma` | store 16；layerwise 744；KDA/MLA 状态字节口径正确 |
 
 通过口径：
 

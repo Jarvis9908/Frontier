@@ -11,6 +11,13 @@
 #
 # A' byte accounting: ranks_per_node = 128 / (1 x 16) = 8.
 #
+# Bandwidth anchors (docs/deepseek-kimi-建模信息.xlsx): 192 SSDs x 40/20 GB/s
+# (pool read 7680 GB/s), NPU uplink 8192 GB/s, switch effective 5734.4 GB/s
+# (= uplink x 0.7). Frontier flags: rps_ssds_per_server=192,
+# l1_switch_bandwidth_gbps=65536 (= 8192 GB/s x 8), l1_switch_efficiency=1.0
+# (the 0.7 factor is applied by the global bandwidth_efficiency), and
+# gpu_to_cpu_bandwidth_gbps=256 (staged node-side DDR 32 GB/s).
+#
 # Verification:
 #   python -m frontier.trace check  <run_dir>
 # =============================================================================
@@ -50,7 +57,9 @@ RPS_SSDS_PER_SERVER="${RPS_SSDS_PER_SERVER:-192}"
 RPS_NUM_SERVERS="${RPS_NUM_SERVERS:-1}"
 RPS_PER_SSD_READ_BANDWIDTH_GBPS="${RPS_PER_SSD_READ_BANDWIDTH_GBPS:-320.0}"
 RPS_PER_SSD_WRITE_BANDWIDTH_GBPS="${RPS_PER_SSD_WRITE_BANDWIDTH_GBPS:-160.0}"
-L1_SWITCH_BANDWIDTH_GBPS="${L1_SWITCH_BANDWIDTH_GBPS:-60000.0}"
+L1_SWITCH_BANDWIDTH_GBPS="${L1_SWITCH_BANDWIDTH_GBPS:-65536.0}"
+L1_SWITCH_EFFICIENCY="${L1_SWITCH_EFFICIENCY:-1.0}"
+GPU_TO_CPU_BANDWIDTH_GBPS="${GPU_TO_CPU_BANDWIDTH_GBPS:-256.0}"
 RPS_BUFFER_POOL_MB="${RPS_BUFFER_POOL_MB:-256.0}"
 CACHE_DOMAINS_PER_REPLICA="${CACHE_DOMAINS_PER_REPLICA:-16}"
 CACHE_DOMAIN_ASSIGNMENT="${CACHE_DOMAIN_ASSIGNMENT:-session_hash}"
@@ -112,6 +121,8 @@ CMD=(
   --analytical_multi_level_cache_config_rps_per_ssd_write_bandwidth_gbps "$RPS_PER_SSD_WRITE_BANDWIDTH_GBPS"
   --analytical_multi_level_cache_config_rps_io_mode "$RPS_IO_MODE"
   --analytical_multi_level_cache_config_l1_switch_bandwidth_gbps "$L1_SWITCH_BANDWIDTH_GBPS"
+  --analytical_multi_level_cache_config_l1_switch_efficiency "$L1_SWITCH_EFFICIENCY"
+  --analytical_multi_level_cache_config_gpu_to_cpu_bandwidth_gbps "$GPU_TO_CPU_BANDWIDTH_GBPS"
   --analytical_multi_level_cache_config_rps_buffer_pool_mb "$RPS_BUFFER_POOL_MB"
   --analytical_multi_level_cache_config_enable_async_load
   --analytical_multi_level_cache_config_enable_layerwise_load

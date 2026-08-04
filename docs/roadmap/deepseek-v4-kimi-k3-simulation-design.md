@@ -370,20 +370,24 @@ RPS 是跨域共享的最低层缓存（设计见 `rps-multi-level-cache-design.
 
 | 场景 | 域 | RPS 配置要点 |
 | --- | --- | --- |
-| V4-Pro（64 NPU = 8 机 x 8 卡，TP8 x DP8，EP64） | 8（session_hash） | `rps_ssds_per_server>0`、`rps_io_mode=staged\|rdma`、`l1_switch_bandwidth_gbps=30000`（配平需 >= 池聚合读带宽）、layerwise |
-| Kimi-K3（128 NPU = 16 机 x 8 卡，TP8 x DP16，EP128） | 16（session_hash） | 同上；KDA/MLA 状态与块 KV 同池 |
+| V4-Pro（64 NPU = 8 机 x 8 卡，TP8 x DP8，EP64） | 8（session_hash） | `rps_ssds_per_server=96`、`rps_io_mode=staged\|rdma`、`l1_switch_bandwidth_gbps=32768`、`l1_switch_efficiency=1.0`、`gpu_to_cpu_bandwidth_gbps=256`（staged）、layerwise |
+| Kimi-K3（128 NPU = 16 机 x 8 卡，TP8 x DP16，EP128） | 16（session_hash） | `rps_ssds_per_server=192`、`rps_io_mode=staged\|rdma`、`l1_switch_bandwidth_gbps=65536`、`l1_switch_efficiency=1.0`、`gpu_to_cpu_bandwidth_gbps=256`（staged）；KDA/MLA 状态与块 KV 同池 |
 
-默认单盘锚点：读 40 GB/s、写 20 GB/s、容量 64 TB（GiB 折算 65,536），
-`rps_pooling_efficiency=1.0`（线性聚合）；92 盘池读聚合 ≈ 29.4 Tbps。
+默认单盘锚点（来源 `docs/deepseek-kimi建模信息.xlsx`）：读 40 GB/s、
+写 20 GB/s、容量 64 TB（GiB 折算 65,536），`rps_pooling_efficiency=1.0`
+（线性池化）；V4 池读 = 96 × 40 = 3840 GB/s，K3 = 192 × 40 = 7680 GB/s；
+switch 有效带宽 = NPU 上行 × 0.7 = 2867.2 / 5734.4 GB/s（对应
+`l1_switch_bandwidth_gbps = 32768 / 65536`、`l1_switch_efficiency=1.0`，
+0.7 由全局 `bandwidth_efficiency` 施加）；staged 节点侧 DDR 每节点 32 GB/s
+（`gpu_to_cpu_bandwidth_gbps=256`）。
 
 ### 9.2 验收
 
-- V4：`deepseek_v4_pro_ascend_multinode_layerwise.sh` 与
-  `deepseek_v4_pro_ascend_gds_ssd.sh` 的 RPS 变体（staged / rdma 各一组）：
+- V4：`deepseek_v4_pro_ascend_rps.sh`（`RPS_IO_MODE=staged` / `rdma` 各一组）：
   RPS-only（`cpu=0, ssd=0`）、layerwise 488 层（8 x 61）、store 16 块、
   trace check 全绿；
-- K3：`kimi_k3_ascend_state_cache_layerwise.sh` 与
-  `kimi_k3_ascend_gds_ssd.sh` 的 RPS 变体：layerwise 744 层（8 x 93）、
+- K3：`kimi_k3_ascend_rps.sh`（`RPS_IO_MODE=staged` / `rdma` 各一组）：
+  layerwise 744 层（8 x 93）、
   含 KDA/MLA 状态字节；
 - 字节口径审计：共享账本 = `TP x per-rank x blocks`，节点链路 =
   `ranks_per_node x per-rank x blocks`；
