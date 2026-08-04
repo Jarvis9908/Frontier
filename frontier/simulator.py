@@ -1462,6 +1462,38 @@ class Simulator:
                             rps_agg[key] = rps_agg.get(key, 0) + int(
                                 server_entry.get(field, 0)
                             )
+                        gc_entry = server_entry.get("rps_gc")
+                        if gc_entry:
+                            agg_gc = aggregated.setdefault("rps_gc", {})
+                            for key in (
+                                "ssd_gc_count",
+                                "ssd_gc_stall_total_ms",
+                                "ssd_gc_blocked_load_count",
+                                "ssd_gc_blocked_store_count",
+                                "ssd_gc_extra_load_ms",
+                                "ssd_gc_extra_store_ms",
+                            ):
+                                agg_gc[key] = float(
+                                    agg_gc.get(key, 0) or 0
+                                ) + float(gc_entry.get(key, 0) or 0)
+                            agg_gc["ssd_io_queue_depth_peak"] = max(
+                                int(
+                                    agg_gc.get("ssd_io_queue_depth_peak", 0)
+                                    or 0
+                                ),
+                                int(
+                                    gc_entry.get(
+                                        "ssd_io_queue_depth_peak", 0
+                                    )
+                                    or 0
+                                ),
+                            )
+                            if gc_entry.get("ssd_gc_audit"):
+                                audit = dict(gc_entry["ssd_gc_audit"])
+                                audit["server_id"] = server_id
+                                aggregated.setdefault(
+                                    "rps_gc_audit", []
+                                ).append(audit)
                 domains = stats.get("domains") or []
                 if not domains:
                     continue

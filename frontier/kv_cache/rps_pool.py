@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 from frontier.kv_cache.domain_resolver import resolve_rps_server_id
 from frontier.kv_cache.tiered_cache_manager import KVCacheTier, TieredCacheManager
 from frontier.kv_cache_transfer.bandwidth_ledger import TransferBandwidthLedger
+from frontier.kv_cache_transfer.ssd_gc_state import SsdGcState
 
 if TYPE_CHECKING:
     from frontier.entities.request import Request
@@ -47,6 +48,23 @@ class RpsPoolState:
         # per-server GC state machines (M4).
         self.io_budgets: Dict[int, object] = {}
         self.gc_states: Dict[int, object] = {}
+        if bool(getattr(config, "enable_rps_gc", False)):
+            for server_id, manager in self.servers.items():
+                self.gc_states[server_id] = SsdGcState(
+                    config,
+                    capacity_bytes=(
+                        int(num_rps_blocks) * int(bytes_per_block)
+                    ),
+                    domain_id=server_id,
+                    enable_gc_override=bool(
+                        getattr(config, "enable_rps_gc", False)
+                    ),
+                    usage_fn=(
+                        lambda server_id=server_id: self.servers[
+                            server_id
+                        ].usage(KVCacheTier.RPS)
+                    ),
+                )
 
     @property
     def enabled(self) -> bool:

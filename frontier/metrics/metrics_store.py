@@ -2363,6 +2363,14 @@ class MetricsStore:
             gc_audit = final_stats.get("ssd_gc_audit")
             if gc_audit:
                 stats_block["ssd_gc_audit"] = gc_audit
+            rps_gc_stats = final_stats.get("rps_gc")
+            if rps_gc_stats and int(
+                rps_gc_stats.get("ssd_gc_count", 0) or 0
+            ) > 0:
+                stats_block["rps_gc"] = rps_gc_stats
+            rps_gc_audit = final_stats.get("rps_gc_audit")
+            if rps_gc_audit:
+                stats_block["rps_gc_audit"] = rps_gc_audit
             system_metrics["multi_level_kv_cache_statistics"] = stats_block
 
         # 8. M2N Transfer statistics (for PD+AF disaggregated mode)

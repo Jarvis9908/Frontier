@@ -13,6 +13,8 @@ from frontier.config.multi_level_cache_config import (
     BaseMultiLevelCacheConfig,
     NoneMultiLevelCacheConfig,
 )
+from frontier.events.kv_cache_store_end_event import KVCacheStoreEndEvent
+from frontier.events.ssd_gc_events import SSDGcEndEvent, SSDGcStartEvent
 from frontier.kv_cache.base_kv_cache_manager import KVCacheManager
 from frontier.kv_cache.rps_pool import RpsPoolState
 from frontier.kv_cache.tiered_cache_manager import (
@@ -784,3 +786,90 @@ def test_layerwise_rps_rdma_single_chain_completes_plan() -> None:
     assert scheduler._layerwise_load_count == 1
     # rdma direct chain never creates a CPU copy.
     assert rps_manager.num_cpu_used_blocks == 0
+
+
+# ----------------------------------------------------------------------
+# M4: per-server RPS GC
+# ----------------------------------------------------------------------
+
+
+class _FakeReplicaScheduler:
+    def __init__(self, gc_state):
+        self._gc_state = gc_state
+
+    def get_rps_gc_state(self, server_id):
+        return self._gc_state
+
+    def on_multi_level_cache_store_complete(
+        self, hashes, tier, domain_id, time=0.0, server_id=-1
+    ):
+        return []
+
+
+class _FakeClusterScheduler:
+    def __init__(self, replica):
+        self._replica = replica
+
+    def get_dp_replica_scheduler(self, replica_id, dp_id):
+        return self._replica
+
+
+class _FakeGlobalScheduler:
+    def __init__(self, replica):
+        self._cluster = _FakeClusterScheduler(replica)
+
+    def get_cluster_scheduler(self, cluster_type):
+        return self._cluster
+
+
+def test_rps_pool_builds_per_server_gc_states() -> None:
+    config = _rps_config(enable_rps_gc=True, gc_trigger_write_gb=0.000000001)
+    pool = RpsPoolState(
+        config=config,
+        num_rps_blocks=8,
+        bytes_per_block=100,
+        num_servers=2,
+    )
+    assert pool.gc_state(0) is not None
+    assert pool.gc_state(1) is not None
+    stats = pool.make_stats()
+    assert "rps_gc" in stats["servers"][0]
+    assert "rps_gc" in stats["servers"][1]
+
+
+def test_rps_store_end_triggers_per_server_gc_pass() -> None:
+    config = _rps_config(enable_rps_gc=True, gc_trigger_write_gb=0.000000001)
+    pool = RpsPoolState(
+        config=config,
+        num_rps_blocks=8,
+        bytes_per_block=100,
+        num_servers=1,
+    )
+    gc_state = pool.gc_state(0)
+    assert gc_state is not None and gc_state.enable_gc
+    manager = pool.server(0)
+    assert manager is not None
+    manager.complete_store(
+        manager.begin_store(["h1"], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+
+    replica = _FakeReplicaScheduler(gc_state)
+    event = KVCacheStoreEndEvent(
+        time=1.0,
+        replica_id=0,
+        dp_id=0,
+        cluster_type=ClusterType.MONOLITHIC,
+        tier=KVCacheTier.RPS,
+        hashes=["h1"],
+        domain_id=0,
+        size_bytes=100,
+        start_time=0.9,
+        transfer_time_ms=100.0,
+        request_ids=[1],
+        transport="rps_staged",
+        server_id=0,
+    )
+    events = event.handle_event(_FakeGlobalScheduler(replica), None)
+    assert any(isinstance(e, SSDGcStartEvent) for e in events)
+    assert any(isinstance(e, SSDGcEndEvent) for e in events)
+    assert gc_state.make_stats().get("ssd_gc_count", 0) >= 1

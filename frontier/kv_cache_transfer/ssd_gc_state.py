@@ -116,11 +116,16 @@ class SsdGcState:
         capacity_bytes: int,
         domain_id: int = 0,
         usage_fn: Optional[Callable[[], float]] = None,
+        enable_gc_override: Optional[bool] = None,
     ) -> None:
         self._config = config
         self._capacity_bytes = max(int(capacity_bytes), 0)
         self._domain_id = int(domain_id)
-        self._enable = bool(config.enable_ssd_gc)
+        self._enable = bool(
+            config.enable_ssd_gc
+            if enable_gc_override is None
+            else enable_gc_override
+        )
         self._trigger_mode = str(config.gc_trigger_mode)
         self._policy = str(config.gc_service_policy)
         self._priority_policy = str(config.gc_priority_policy)
