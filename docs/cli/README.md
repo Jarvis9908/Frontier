@@ -214,6 +214,29 @@ machine's local CPU/SSD):
 | `--analytical_multi_level_cache_config_gds_fallback_to_staged` | Fall back to the staged two-segment path when GDS is unsupported (default True). |
 | `--analytical_multi_level_cache_config_gds_supported` | Whether the filesystem supports GDS (default True); `--no-...` forces the staged fallback and counts `gds_fallback_count`. |
 | `--analytical_multi_level_cache_config_gds_share_pcie_with_cpu` | Share one PCIe bandwidth budget between GDS DMA and GPU<->CPU transfers (default False). |
+| `--analytical_multi_level_cache_config_rps_ssds_per_server` | SSDs per storage server; `> 0` enables the RPS tier (0 = disabled, default). |
+| `--analytical_multi_level_cache_config_rps_num_servers` | Storage servers in the shared pool (default 1). |
+| `--analytical_multi_level_cache_config_rps_per_ssd_capacity_gb` | Per-SSD capacity in GiB (default 65536.0 = 64 TB); server capacity = N x per-SSD capacity. |
+| `--analytical_multi_level_cache_config_rps_per_ssd_read_bandwidth_gbps` | Per-SSD theoretical read bandwidth in Gbps (default 320.0 = 40 GB/s; note B, not b). |
+| `--analytical_multi_level_cache_config_rps_per_ssd_write_bandwidth_gbps` | Per-SSD theoretical write bandwidth in Gbps (default 160.0 = 20 GB/s). |
+| `--analytical_multi_level_cache_config_rps_per_ssd_read_latency_ms` / `_write_` | Per-SSD fixed latencies in ms (default 0.2 / 0.2). |
+| `--analytical_multi_level_cache_config_rps_pooling_efficiency` | Aggregated-pool bandwidth factor in (0, 1] (default 1.0 = linear). |
+| `--analytical_multi_level_cache_config_rps_io_mode staged\|rdma` | RPS transport: `staged` (default; RPS->CPU->GPU with CPU copy promotion) or `rdma` (single-segment direct; requires `enable_async_load=True`). |
+| `--analytical_multi_level_cache_config_rps_server_assignment` | Request->server policy: `domain` (default), `session_hash`, or `round_robin`. |
+| `--analytical_multi_level_cache_config_rps_network_latency_ms` | Fixed network latency per network segment in ms (default 0.05). |
+| `--analytical_multi_level_cache_config_l1_switch_bandwidth_gbps` | L1 switch aggregate theoretical bandwidth in Gbps (default 30000.0; keep >= server-pool read aggregate for balanced configs). |
+| `--analytical_multi_level_cache_config_l1_switch_efficiency` | Switch effective-bandwidth factor in (0, 1] (default 0.8). |
+| `--analytical_multi_level_cache_config_rps_buffer_pool_mb` | Per-domain RDMA registered buffer pool in MiB (default 128); caps in-flight bytes, larger transfers are chunked serially. |
+| `--analytical_multi_level_cache_config_rps_chunk_size_mb` | Explicit RPS chunk size in MiB (default 0 = pool-sized chunking only). |
+| `--analytical_multi_level_cache_config_rps_alignment_bytes` | RDMA alignment (default 4096; quantizes transfer size for duration only). |
+| `--analytical_multi_level_cache_config_enable_rps_gc` | Per-server RPS GC long-tail latency model (default False; reuses the `gc_*` parameter family). |
+
+RPS byte accounting (A'): `bytes_per_block` is per-rank; node-side links
+charge `ranks_per_node = world_size // (num_replicas * cache_domains_per_replica)`
+x per-rank bytes, while server-pool and L1-switch ledgers charge full-replica
+bytes (`attn_tp` x per-rank). RPS-only tiering (`cpu_capacity_gb=0` and
+`ssd_capacity_gb=0`) is supported; `rdma` requires `enable_async_load=True`.
+Design: `docs/roadmap/rps-multi-level-cache-design.md`.
 
 GDS verification workflow (see
 `examples/architecture/co-location/offline/dense_gds_prefix_caching.sh` and
@@ -240,7 +263,9 @@ Deployment mapping: an 8-machine x 8-GPU DP deployment is
 `num_replicas=8` with one domain per replica; a single engine spanning machines
 is `num_replicas=1` with `cache_domains_per_replica=<nodes>` and
 `cache_domain_assignment=session_hash`. Each GPU can only access its own
-machine's CPU/SSD pools; cross-domain copies are invisible (no remote tier).
+machine's CPU/SSD pools; cross-domain copies of local tiers are invisible.
+The optional RPS tier (`rps_ssds_per_server > 0`) is the cross-domain shared
+layer behind the L1 switch.
 
 ### DeepSeek-V3 x Ascend 950PR theoretical modeling
 

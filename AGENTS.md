@@ -129,7 +129,19 @@ copies of prefix-cache blocks:
   CPU/SSD pool. DP multi-node deployments use one domain per replica;
   single-engine cross-node deployments use `cache_domains_per_replica > 1`
   with `session_hash` request mapping. Cross-domain copies are not visible
-  (no remote tier in this release).
+  for the local CPU/SSD tiers.
+- **Remote pooled storage (RPS) tier** (`rps_ssds_per_server > 0`): a
+  cross-domain shared storage pool of one or more storage servers behind an
+  L1 switch; each server aggregates N SSDs (per-SSD bandwidth/capacity times
+  `rps_pooling_efficiency`, with a server-level pool bandwidth ledger).
+  `rps_io_mode=staged` (default) uses RPS->CPU->GPU loads with CPU copy
+  promotion; `rdma` uses single-segment direct reads/writes with no CPU copy
+  and requires `enable_async_load=True`. Server-pool and L1-switch ledgers
+  are separate shared resources; optional per-server GC long-tail modeling
+  (`enable_rps_gc`, default off) reuses the `gc_*` parameter family. RPS
+  hits never backfill the SSD tier. Byte accounting (A'): node links charge
+  `ranks_per_node = world_size // (num_replicas * cache_domains_per_replica)`
+  times per-rank bytes; pool/switch ledgers charge full-replica bytes.
 
 Release constraints:
 
@@ -137,6 +149,10 @@ Release constraints:
   `enable_prefix_caching=True`; `pd-disaggregation` is guarded out.
 - Capacities and bandwidths are per-domain values; cluster totals are
   `num_replicas * cache_domains_per_replica * per-domain value`.
+- The RPS tier follows the same architecture guard; RPS-only
+  (`cpu_capacity_gb=0`, `ssd_capacity_gb=0`) is allowed, and server
+  capacity/bandwidths are per-server values (cluster total =
+  `rps_num_servers * per-server value`).
 
 Configuration: `--multi_level_cache_config_type analytical` plus
 `--analytical_multi_level_cache_config_*` flags (see `docs/cli/README.md`),
@@ -144,12 +160,14 @@ including `--analytical_multi_level_cache_config_enable_layerwise_load`,
 `--analytical_multi_level_cache_config_load_pipeline_depth`, and
 `--analytical_multi_level_cache_config_load_compute_interference_factor`,
 plus the GDS transport family (`ssd_io_mode`, `gds_read/write_bandwidth_gbps`,
-`gds_buffer_pool_mb`, etc.).
+`gds_buffer_pool_mb`, etc.) and the RPS family (`rps_ssds_per_server`,
+`rps_io_mode`, `rps_*`, `l1_switch_*`, `enable_rps_gc`).
 Design and phase documents: `docs/roadmap/multi-level-kv-cache-design.md`
 and `docs/roadmap/multi-level-kv-cache-phase*.md`; layerwise design and
 verification: `docs/roadmap/layerwise-kv-load-design.md`; GDS design:
 `docs/roadmap/gds-multi-level-cache-design.md` and
-`docs/roadmap/gds-multi-level-cache-phase*.md`.
+`docs/roadmap/gds-multi-level-cache-phase*.md`; RPS design:
+`docs/roadmap/rps-multi-level-cache-design.md`.
 
 ### DeepSeek-V4-Pro / Kimi-K3 numerical support
 

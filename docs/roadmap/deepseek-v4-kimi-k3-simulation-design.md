@@ -359,7 +359,38 @@ prefill 按 chunk 边界切分，chunk 间状态串行传递，chunk 内可并�
 7. **V4 注意力 kernel 是否 memory-bound**：长上下文下 C128 topk 较大，
    P8 需要同时给出 compute 与 bandwidth 两个时延并取 max（沿用 roofline 惯例）。
 
-## 9. 参考来源
+## 9. RPS 接入与验收（远端池化存储）
+
+RPS 是跨域共享的最低层缓存（设计见 `rps-multi-level-cache-design.md`）。
+两个目标场景均为 **TP8 机内、DP 跨机**（每 domain 8 rank），
+`ranks_per_node = world_size // (num_replicas × cache_domains_per_replica)`
+自动推导为 8。
+
+### 9.1 推荐配置
+
+| 场景 | 域 | RPS 配置要点 |
+| --- | --- | --- |
+| V4-Pro（64 NPU = 8 机 x 8 卡，TP8 x DP8，EP64） | 8（session_hash） | `rps_ssds_per_server>0`、`rps_io_mode=staged\|rdma`、`l1_switch_bandwidth_gbps=30000`（配平需 >= 池聚合读带宽）、layerwise |
+| Kimi-K3（128 NPU = 16 机 x 8 卡，TP8 x DP16，EP128） | 16（session_hash） | 同上；KDA/MLA 状态与块 KV 同池 |
+
+默认单盘锚点：读 40 GB/s、写 20 GB/s、容量 64 TB（GiB 折算 65,536），
+`rps_pooling_efficiency=1.0`（线性聚合）；92 盘池读聚合 ≈ 29.4 Tbps。
+
+### 9.2 验收
+
+- V4：`deepseek_v4_pro_ascend_multinode_layerwise.sh` 与
+  `deepseek_v4_pro_ascend_gds_ssd.sh` 的 RPS 变体（staged / rdma 各一组）：
+  RPS-only（`cpu=0, ssd=0`）、layerwise 488 层（8 x 61）、store 16 块、
+  trace check 全绿；
+- K3：`kimi_k3_ascend_state_cache_layerwise.sh` 与
+  `kimi_k3_ascend_gds_ssd.sh` 的 RPS 变体：layerwise 744 层（8 x 93）、
+  含 KDA/MLA 状态字节；
+- 字节口径审计：共享账本 = `TP x per-rank x blocks`，节点链路 =
+  `ranks_per_node x per-rank x blocks`；
+- 配平带宽 A/B：rdma TTFT <= staged，差值落在「单段 vs 两段」解析界内；
+- 与 P8–P11 基线同 fixture、同拓扑，仅低层替换，验收数字可比。
+
+## 10. 参考来源
 
 - 本地 vLLM：`E:\code\llm_simulator\vllm\vllm\models\deepseek_v4\`
   （attention/compressor/sparse_mla/cache_utils）与
