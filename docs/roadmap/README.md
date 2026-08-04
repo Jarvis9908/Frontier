@@ -101,3 +101,18 @@ The dedicated implementation plan
 
 Phase 4 (dynamic replay / step debugging) is a far-term item and has not
 started.
+
+## DeepSeek-V4-Pro / Kimi-K3 Numerical Simulation (completed)
+
+The design and acceptance documentation for theoretical Ascend 950PR
+simulation of DeepSeek-V4-Pro (CSA/HCA sparse-MLA) and Kimi-K3 (KDA linear
+attention + Gated MLA + Latent MoE) is complete:
+
+- [deepseek-v4-kimi-k3-simulation-design.md](./deepseek-v4-kimi-k3-simulation-design.md)
+  — architecture, operator/roofline formulas, KV/state cache layouts,
+  parallel topologies (V4: 64 NPU; K3: 128 NPU), and P8–P11 phase plan.
+- [deepseek-v4-kimi-k3-numerical-acceptance.md](./deepseek-v4-kimi-k3-numerical-acceptance.md)
+  — unit/formula acceptance plus end-to-end layerwise and GDS/SSD results.
+
+Phase P8 (V4 roofline), P9 (V4 heterogeneous multi-level cache), P10 (K3 KDA/
+MLA numerical model) and P11 (K3 state-cache multi-tiering) are implemented.

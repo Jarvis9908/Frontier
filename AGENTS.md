@@ -57,6 +57,10 @@ Frontier models an LLM serving system as a set of clusters and replicas processi
 - MoE support (EP synchronization, routing and imbalance modeling)
   - Speculative decoding support via `frontier/spec_decode/` and `ReplicaConfig.speculative_decoding_config`
   - Prefix caching for supported replica schedulers (`vllm_v1`, `sglang`)
+  - DeepSeek-V4-Pro / Kimi-K3 numerical simulation on Ascend 950PR:
+    sparse-MLA (CSA/HCA/SWA), Hyper-Connections, KDA linear attention,
+    Gated MLA, Latent MoE, heterogeneous multi-level KV cache and KDA state
+    cache (see `docs/roadmap/deepseek-v4-kimi-k3-simulation-design.md`)
   - Multi-level KV cache (CPU/SSD tiers) with write-through copies, ordered
     lookup, async promotion, bandwidth contention, and node-local cache
     domains for multi-machine deployments; optional layerwise load that
@@ -146,6 +150,25 @@ and `docs/roadmap/multi-level-kv-cache-phase*.md`; layerwise design and
 verification: `docs/roadmap/layerwise-kv-load-design.md`; GDS design:
 `docs/roadmap/gds-multi-level-cache-design.md` and
 `docs/roadmap/gds-multi-level-cache-phase*.md`.
+
+### DeepSeek-V4-Pro / Kimi-K3 numerical support
+
+The theoretical roofline path models two additional model families with no
+profiling data required (Ascend 950PR: FP8 1P / FP4 2P / BF16 500T):
+
+- **DeepSeek-V4-Pro** (`deepseek-ai/DeepSeek-V4-Pro`): sparse-MLA family with
+  per-layer CSA/HCA compression ratios, SWA cache, mHC, and MXFP4 Mega-MoE.
+  Multi-level cache uses heterogeneous per-layer KV bytes (584 B/token plus
+  compressed entries per layer type).
+- **Kimi-K3** (`moonshotai/Kimi-K3`): 69 KDA layers (exact recurrent-state
+  model) + 24 NoPE Gated-MLA layers + Latent MoE. Multi-level cache payloads
+  combine MLA latent blocks with KDA recurrent/conv boundary states.
+
+Official configs are stored under `data/models/` with loader-compatible copies
+under `data/config/models/`. Recipes: `deepseek_v4_pro_ascend_*` (64 NPU) and
+`kimi_k3_ascend_*` (128 NPU) in `examples/architecture/co-location/offline/`.
+Design: `docs/roadmap/deepseek-v4-kimi-k3-simulation-design.md`; acceptance:
+`docs/roadmap/deepseek-v4-kimi-k3-numerical-acceptance.md`.
 
 ## Repository Layout
 
@@ -452,6 +475,11 @@ Co-location recipes:
 | `examples/architecture/co-location/offline/thinking_mode_basic.sh`       | Offline Thinking Mode co-location smoke       | `--cc_backend_config_type analytical`, Thinking Mode enabled, CSV/JSON metrics enabled                                              |
 | `examples/architecture/co-location/offline/moe_spec_dec.sh`              | Offline MoE Speculative Decoding / MTP recipe | Speculative Decoding / MTP enabled, `decode_cuda_graph_mode=none` to avoid the current runtime conflict                             |
 | `examples/architecture/co-location/offline/moe_prefix_caching.sh`        | Offline MoE Prefix Caching recipe             | Prefix Caching enabled against `examples/fixtures/prefix_cache_shared_session_trace.csv`                                            |
+| `examples/architecture/co-location/offline/deepseek_v4_pro_ascend_multinode_layerwise.sh` | DeepSeek-V4-Pro x Ascend 950PR multi-node layerwise | Single-engine 64 NPU (TP8 x DP8, EP64), sparse-MLA roofline, heterogeneous per-layer KV bytes, 8 cache domains + layerwise load |
+| `examples/architecture/co-location/offline/deepseek_v4_pro_ascend_gds_ssd.sh`             | DeepSeek-V4-Pro x Ascend 950PR GDS + SSD       | SSD-only tier in GDS transport mode with layerwise load; `GDS_SUPPORTED=false` exercises the staged fallback |
+| `examples/architecture/co-location/offline/kimi_k3_ascend_online_basic.sh`                | Kimi-K3 x Ascend 950PR online numerical        | Single-engine 128 NPU (TP8 x DP16, EP128), KDA/MLA hybrid roofline + Latent MoE |
+| `examples/architecture/co-location/offline/kimi_k3_ascend_state_cache_layerwise.sh`       | Kimi-K3 x Ascend 950PR state-cache layerwise   | 24 Gated-MLA latent blocks + 69 KDA recurrent/conv state bytes per prefix block, layerwise async load |
+| `examples/architecture/co-location/offline/kimi_k3_ascend_gds_ssd.sh`                     | Kimi-K3 x Ascend 950PR GDS + SSD state cache   | SSD-only tier in GDS transport mode with layerwise state/block loads; staged fallback via `GDS_SUPPORTED=false` |
 | `examples/architecture/co-location/online/dense_model_basic_online.sh`   | Online dense co-location baseline             | Mirrors the dense offline case with `--simulation_mode online`                                                                      |
 | `examples/architecture/co-location/online/moe_model_basic_online.sh`     | Online MoE co-location baseline               | Mirrors the MoE offline case with `--simulation_mode online`                                                                        |
 | `examples/architecture/co-location/online/thinking_mode_basic_online.sh` | Online Thinking Mode co-location smoke        | Mirrors the Thinking Mode offline case with `--simulation_mode online`                                                              |

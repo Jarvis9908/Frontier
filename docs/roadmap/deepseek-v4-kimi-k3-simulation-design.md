@@ -1,6 +1,8 @@
 # DeepSeek-V4-Pro / Kimi-K3 昇腾 950PR 数值仿真设计
 
-> 状态：设计稿 v0.1（用户已确认关键口径，待 P8 实现时按官方 `config.json` 做最终数值核对）
+> 状态：**P8–P11 已实现并完成数值验收**（官方 `config.json` 已本地化于
+> `data/models/` 与 `data/config/models/`；端到端结果见
+> `docs/roadmap/deepseek-v4-kimi-k3-numerical-acceptance.md`）
 > 范围：文本 backbone 数值仿真；不含多模态、不含 MTP/DSpark 推测解码。
 
 ## 1. 背景与目标
@@ -298,12 +300,12 @@ prefill 按 chunk 边界切分，chunk 间状态串行传递，chunk 内可并�
 
 ## 6. Frontier 改造点与实施阶段（P8–P11）
 
-| 阶段 | 内容 | 关键交付 | 验证 |
-| --- | --- | --- | --- |
-| P8 | V4-Pro 数值模型：`sparse_mla_v4` 注意力族、mHC、FP4=2P、MXFP4 scale、模型 JSON | roofline 公式 + 单测 | 算子级 FLOPs/bytes 单测；公开 950 超节点 TPOT ~20ms / 单卡 decode ~4700 TPS 标定 |
-| P9 | V4-Pro 多级缓存：异构 per-layer 字节、压缩写事件、layerwise/GDS 复用 | 缓存扩展 + 示例 | CPU/SSD 命中、GDS fallback、trace check |
-| P10 | K3 数值模型：KDA 算子族 + 精确状态模型、Gated MLA、Latent MoE、AttnRes | roofline + 状态缓存事件 + 单测 | 状态尺寸公式单测；chunk/decode 时延交叉验证 |
-| P11 | K3 状态缓存与多级缓存：state cache 分层、前缀边界状态 | 缓存扩展 + 示例 | 128 卡端到端数值验收；GDS/SSD 状态传输端到端 |
+| 阶段 | 内容 | 关键交付 | 验证 | 状态 |
+| --- | --- | --- | --- | --- |
+| P8 | V4-Pro 数值模型：`sparse_mla_v4` 注意力族、mHC、FP4=2P、MXFP4 scale、模型 JSON | roofline 公式 + 单测 | 算子级 FLOPs/bytes 单测；公开 950 超节点 TPOT ~20ms / 单卡 decode ~4700 TPS 标定 | 已完成（`13b9fdf`） |
+| P9 | V4-Pro 多级缓存：异构 per-layer 字节、压缩写事件、layerwise/GDS 复用 | 缓存扩展 + 示例 | CPU/SSD 命中、GDS fallback、trace check | 已完成（`4fe9176`） |
+| P10 | K3 数值模型：KDA 算子族 + 精确状态模型、Gated MLA、Latent MoE、AttnRes | roofline + 状态缓存事件 + 单测 | 状态尺寸公式单测；chunk/decode 时延交叉验证 | 已完成（`4a4fe85`） |
+| P11 | K3 状态缓存与多级缓存：state cache 分层、前缀边界状态 | 缓存扩展 + 示例 | 128 卡端到端数值验收；GDS/SSD 状态传输端到端 | 已完成（`0a31ee5`） |
 
 每阶段都包含：
 

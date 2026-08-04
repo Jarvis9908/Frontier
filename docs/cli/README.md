@@ -60,6 +60,13 @@ bash examples/architecture/co-location/offline/thinking_mode_basic.sh
 bash examples/architecture/co-location/offline/moe_spec_dec.sh
 bash examples/architecture/co-location/offline/moe_prefix_caching.sh
 
+# Ascend 950PR theoretical (no profiling data) recipes for newest model families.
+bash examples/architecture/co-location/offline/deepseek_v4_pro_ascend_multinode_layerwise.sh
+bash examples/architecture/co-location/offline/deepseek_v4_pro_ascend_gds_ssd.sh
+bash examples/architecture/co-location/offline/kimi_k3_ascend_online_basic.sh
+bash examples/architecture/co-location/offline/kimi_k3_ascend_state_cache_layerwise.sh
+bash examples/architecture/co-location/offline/kimi_k3_ascend_gds_ssd.sh
+
 # Online cases.
 bash examples/architecture/co-location/online/dense_model_basic_online.sh
 bash examples/architecture/co-location/online/moe_model_basic_online.sh
@@ -146,6 +153,11 @@ Dummy predictor mode is useful for smoke tests. For latency studies, disable dum
 | `--replica_config_total_expert_num` | Total expert count for MoE models. |
 | `--replica_config_router_topk` | Number of routed experts per token. |
 | `--replica_config_moe_routing_mode` | MoE routing mode: `simulation`, `uniform_legacy`, or `uniform_random`. |
+
+`--replica_config_model_name` resolves model JSON from `data/config/models/<name>.json`
+(e.g. `deepseek-ai/DeepSeek-V4-Pro`, `moonshotai/Kimi-K3`; raw official configs are
+kept under `data/models/`). These entries drive architecture binding, attention
+family selection, and the theoretical roofline formulas.
 
 ### Runtime optimization
 

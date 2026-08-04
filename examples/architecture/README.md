@@ -4,6 +4,7 @@
 
 | Date       | Summary of Changes |
 |------------|--------------------|
+| 2026-08-04 | Added DeepSeek-V4-Pro (64 NPU) and Kimi-K3 (128 NPU) Ascend 950PR numerical recipes: multi-node layerwise, state-cache, and GDS/SSD tier verification. |
 | 2026-08-03 | Added SSD GC long-tail recipes: explicit periodic mechanism demo and theory-derived parameter source (occupancy trigger) demo. |
 | 2026-07-05 | Added profiling-independent dummy smoke matrix runner documentation. |
 | 2026-06-22 | Removed legacy split-decode terminology from the public PDD surface. |
@@ -31,6 +32,11 @@ This directory contains one-click architecture entrypoints for Frontier's releas
 | `co-location/offline/dense_layerwise_prefix_caching.sh` | Offline dense Layerwise KV Load | Prefix Caching + multi-level cache with `enable_layerwise_load`; uses `examples/fixtures/prefix_cache_eviction_trace.csv` to force a CPU-tier hit; emits a structured trace for Perfetto verification |
 | `co-location/offline/deepseek_v3_ascend_multinode_layerwise.sh` | DeepSeek-V3 x Ascend 950PR multi-node layerwise | Single-engine 64 NPU (TP8 x DP8, EP64), theoretical roofline predictor, 8 node-local cache domains + layerwise load; no profiling data required |
 | `co-location/offline/deepseek_v3_ascend_gds_ssd.sh` | DeepSeek-V3 x Ascend 950PR GDS + SSD verification | SSD-only tier in GDS transport mode with layerwise load; `GDS_SUPPORTED=false` exercises the staged fallback (`gds_fallback_count`) |
+| `co-location/offline/deepseek_v4_pro_ascend_multinode_layerwise.sh` | DeepSeek-V4-Pro x Ascend 950PR multi-node layerwise | Single-engine 64 NPU (TP8 x DP8, EP64), sparse-MLA theoretical roofline, heterogeneous per-layer KV bytes (C4/C128/SWA), 8 node-local cache domains + layerwise load |
+| `co-location/offline/deepseek_v4_pro_ascend_gds_ssd.sh` | DeepSeek-V4-Pro x Ascend 950PR GDS + SSD verification | SSD-only tier in GDS transport mode with layerwise load; `GDS_SUPPORTED=false` exercises the staged fallback |
+| `co-location/offline/kimi_k3_ascend_online_basic.sh` | Kimi-K3 x Ascend 950PR online numerical baseline | Single-engine 128 NPU (TP8 x DP16, EP128), KDA/MLA hybrid roofline, Latent MoE; official `moonshotai/Kimi-K3` config |
+| `co-location/offline/kimi_k3_ascend_state_cache_layerwise.sh` | Kimi-K3 x Ascend 950PR state-cache layerwise | 24 Gated-MLA latent blocks + 69 KDA recurrent/conv state bytes per prefix block, layerwise async CPU load, 16 node-local cache domains |
+| `co-location/offline/kimi_k3_ascend_gds_ssd.sh` | Kimi-K3 x Ascend 950PR GDS + SSD state-cache verification | SSD-only tier in GDS transport mode with layerwise state/block loads; `GDS_SUPPORTED=false` exercises the staged fallback |
 | `co-location/offline/multinode_multilevel.sh` | Generic multi-node multi-level cache template | `DEPLOYMENT=dpmultinode` (8 replicas x 8 GPUs, one domain/replica) or `DEPLOYMENT=single_engine` (one engine, 8 domains, session_hash); dummy mode by default |
 | `co-location/offline/dense_ssd_gc_prefix_caching.sh` | Offline dense SSD GC long-tail mechanism demo | Explicit periodic GC pass aligned onto an SSD below-hit load; GC on/off comparison and Perfetto trace |
 | `co-location/offline/dense_ssd_gc_theory_prefix_caching.sh` | Offline dense SSD GC theory parameter source | `gc_parameter_source=theory` with occupancy trigger on a tiny SSD cache; prints the theory audit and runs a GC-off control |

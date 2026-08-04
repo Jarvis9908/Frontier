@@ -92,6 +92,16 @@ Current release-facing PDD and co-location examples are split by simulation mode
 
 These examples cover most runtime optimizations. Note that dummy analytical smoke runs only validate runtime plumbing, not profiling fidelity. Profiling outputs and reusable compute data are organized under data/profiling/compute.
 
+Theoretical (no-profiling-data) Ascend 950PR recipes for the newest model families are also available under `examples/architecture/co-location/offline/`:
+
+- `deepseek_v4_pro_ascend_multinode_layerwise.sh` — DeepSeek-V4-Pro on 64 NPU (8x8) with per-layer heterogeneous KV bytes and layerwise async load
+- `deepseek_v4_pro_ascend_gds_ssd.sh` — DeepSeek-V4-Pro GDS/SSD tier verification
+- `kimi_k3_ascend_online_basic.sh` — Kimi-K3 on 128 NPU (16x8) KDA/MLA hybrid numerical model
+- `kimi_k3_ascend_state_cache_layerwise.sh` — Kimi-K3 KDA state cache + MLA block cache layerwise load
+- `kimi_k3_ascend_gds_ssd.sh` — Kimi-K3 GDS/SSD state-cache tier verification
+
+Official model configs are stored under `data/config/models/` (loader-compatible) with raw copies under `data/models/`. See `docs/roadmap/deepseek-v4-kimi-k3-simulation-design.md` and `docs/roadmap/deepseek-v4-kimi-k3-numerical-acceptance.md`.
+
 > Currently, only the `h800` and `rtx_pro_6000` datasets contain full-feature format profiles; we highly recommend re-collecting profiling data locally for your specific hardware.
 
 Example fixtures live under:
