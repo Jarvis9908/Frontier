@@ -742,3 +742,17 @@ These checked-in docs are useful follow-up references:
 - `examples/README.md` - runnable example catalog
 - `frontier/profiling/README.md` - profiling workflow details
 - `tests/comparison/README.md` - Frontier vs vLLM comparison workflow
+
+## Agent skills
+
+### Issue tracker
+
+Issues live as local markdown files under `.scratch/<feature-slug>/`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical roles use the default label strings (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: root `CONTEXT.md` plus `docs/adr/`, read lazily. See `docs/agents/domain.md`.
