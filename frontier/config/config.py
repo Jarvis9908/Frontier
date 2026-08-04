@@ -2935,6 +2935,58 @@ class RandomForrestExecutionTimePredictorConfig(BaseExecutionTimePredictorConfig
 
 
 @dataclass
+class TheoreticalExecutionTimePredictorConfig(BaseExecutionTimePredictorConfig):
+    """Roofline theoretical predictor config (Ascend 950PR / DeepSeek-V3 path).
+
+    Per-operator time = max(FLOPs / (peak * compute_efficiency),
+    bytes / (bandwidth * bandwidth_efficiency)) using device SKU specs.
+    No profiling data is required.
+    """
+
+    compute_efficiency: float = field(
+        default=0.35,
+        metadata={"help": "Compute-side efficiency factor (effective = peak * factor)."},
+    )
+    bandwidth_efficiency: float = field(
+        default=0.8,
+        metadata={
+            "help": "Bandwidth-side efficiency factor (effective = peak * factor)."
+        },
+    )
+    precision: str = field(
+        default="fp8",
+        metadata={
+            "help": "GEMM precision for the roofline model: 'fp8' (default) or 'bf16'.",
+            "choices": ["fp8", "bf16"],
+        },
+    )
+    kv_cache_dtype_bytes: float = field(
+        default=2.0,
+        metadata={
+            "help": "KV cache element size in bytes (2.0 = BF16 default, 1.0 = FP8)."
+        },
+    )
+    cpu_overhead_ms: float = field(
+        default=0.0,
+        metadata={"help": "Per-stage CPU overhead (schedule/sampler/IO) in ms."},
+    )
+    fallback_network_bandwidth_gbps: float = field(
+        default=16000.0,
+        metadata={
+            "help": "Fallback inter-node bandwidth in Gbps when no CC backend is attached (2 TB/s LingQu default)."
+        },
+    )
+    fallback_network_latency_us: float = field(
+        default=1.0,
+        metadata={"help": "Fallback network latency in microseconds."},
+    )
+
+    @staticmethod
+    def get_type():
+        return ExecutionTimePredictorType.THEORETICAL
+
+
+@dataclass
 class ClusterConfig:
     # === Common fields for all modes ===
     cluster_scheduler_config: BaseClusterSchedulerConfig = field(

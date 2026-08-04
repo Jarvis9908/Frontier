@@ -19,6 +19,9 @@ from frontier.execution_time_predictor.linear_regression_execution_time_predicto
 from frontier.execution_time_predictor.random_forrest_execution_time_predictor import (
     RandomForrestExecutionTimePredictor,
 )
+from frontier.execution_time_predictor.theoretical_execution_time_predictor import (
+    TheoreticalExecutionTimePredictor,
+)
 from frontier.types import ClusterType, ExecutionTimePredictorType
 from frontier.utils.base_registry import BaseRegistry
 
@@ -99,4 +102,7 @@ ExecutionTimePredictorRegistry.register(
 )
 ExecutionTimePredictorRegistry.register(
     ExecutionTimePredictorType.LINEAR_REGRESSION, LinearRegressionExecutionTimePredictor
+)
+ExecutionTimePredictorRegistry.register(
+    ExecutionTimePredictorType.THEORETICAL, TheoreticalExecutionTimePredictor
 )

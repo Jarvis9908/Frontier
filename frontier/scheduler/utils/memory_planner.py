@@ -85,10 +85,28 @@ class MemoryPlanner:
             return 0
 
         return (
-            2  # 2 bytes per fp16/bf16 element
+            self._get_kv_cache_dtype_size_bytes()
             * self._get_kv_cache_elements_per_token_per_worker()
             * self._replica.max_request_tokens
         )
+
+    def _get_kv_cache_dtype_size_bytes(self) -> float:
+        """KV cache element size in bytes (2.0 BF16 default; FP8 = 1.0).
+
+        Honors an explicit ``kv_cache_transfer`` quantization precision when
+        configured, otherwise defaults to BF16.
+        """
+        try:
+            from frontier.config import get_quantization_manager
+
+            quant_manager = get_quantization_manager()
+            if quant_manager.has_explicit_precision("kv_cache_transfer"):
+                return float(
+                    quant_manager.get_precision("kv_cache_transfer").bytes_per_element
+                )
+        except Exception:
+            pass
+        return 2.0
 
     def _get_kv_cache_elements_per_token_per_worker(self) -> int:
         if self._cluster_type == ClusterType.DECODE_FFN:
@@ -110,7 +128,7 @@ class MemoryPlanner:
             return 0
 
         return (
-            2  # 2 bytes per fp16/bf16 element
+            self._get_kv_cache_dtype_size_bytes()
             * block_size
             * self._get_kv_cache_elements_per_token_per_worker()
         )
@@ -126,7 +144,23 @@ class MemoryPlanner:
         )
 
     def _get_parameter_memory_per_device(self) -> int:
-        return 2 * self._param_counter.get_num_parameters_per_device()
+        return int(
+            self._get_param_bytes_per_element()
+            * self._param_counter.get_num_parameters_per_device()
+        )
+
+    def _get_param_bytes_per_element(self) -> float:
+        """Weight element size in bytes (2.0 BF16 default; FP8 = 1.0)."""
+        quantization_config = getattr(
+            self._replica_config.model_config, "quantization_config", None
+        )
+        if quantization_config is not None:
+            quant_method = str(
+                getattr(quantization_config, "quant_method", "") or ""
+            ).lower()
+            if quant_method == "fp8":
+                return 1.0
+        return 2.0
 
     def get_parameter_memory_per_device_bytes(self) -> int:
         """Return parameter memory per device in bytes."""

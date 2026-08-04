@@ -1,0 +1,837 @@
+"""Theoretical roofline execution-time predictor.
+
+Implements the Ascend 950PR / DeepSeek-V3 theoretical modeling path from
+docs/roadmap/deepseek-v3-ascend-950pr-simulation-design.md. Per-operator time is
+``max(FLOPs / (peak * compute_efficiency), bytes / (bandwidth * bandwidth_efficiency))``
+using device SKU peak throughput and HBM bandwidth, so no profiling CSVs are
+required. Communication collectives delegate to the configured CC backend.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, Optional, TYPE_CHECKING
+
+from frontier.config import (
+    BaseExecutionTimePredictorConfig,
+    BaseReplicaSchedulerConfig,
+    MetricsConfig,
+    ReplicaConfig,
+)
+from frontier.entities import Batch, ExecutionTime
+from frontier.entities.time_components import AttentionTime, MLPTime, MoETime
+from frontier.execution_time_predictor.base_execution_time_predictor import (
+    BaseExecutionTimePredictor,
+)
+from frontier.types import ClusterType
+from frontier.logger import init_logger
+
+if TYPE_CHECKING:
+    from frontier.cc_backend import BaseCCBackend
+    from frontier.entities import EPBatchGroup
+
+logger = init_logger(__name__)
+
+
+class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
+    """Roofline predictor driven by theoretical device specs.
+
+    The predictor always operates in "normal" (non-dummy) mode from the base
+    class perspective but bypasses the sklearn training/cache machinery by
+    overriding ``_initialize_normal_mode`` and every prediction entry point.
+    """
+
+    # ExecutionTime constructor fields that are accumulated per layer
+    # (single-layer granularity; stage-level overheads added once).
+    _EXECUTION_TIME_FIELD_NAMES: tuple[str, ...] = (
+        "attention_rope_execution_time",
+        "attention_kv_cache_save_execution_time",
+        "attention_decode_execution_time",
+        "attention_prefill_execution_time",
+        "attention_layer_pre_proj_execution_time",
+        "attention_layer_post_proj_execution_time",
+        "attn_norm_time",
+        "mlp_norm_time",
+        "add_time",
+        "tensor_parallel_communication_time",
+        "pipeline_parallel_communication_time",
+        "expert_parallel_communication_time",
+        "moe_gating_time",
+        "moe_shuffling_time",
+        "schedule_time",
+        "sampler_e2e_time",
+        "prepare_inputs_e2e_time",
+        "process_model_outputs_time",
+        "ray_comm_time",
+        "mlp_layer_up_proj_execution_time",
+        "mlp_layer_down_proj_execution_time",
+        "mlp_layer_act_execution_time",
+        "moe_grouped_gemm_time",
+        "moe_gating_linear_time",
+        "moe_gating_routing_topk_time",
+        "add_attn_residual_time",
+        "add_ffn_residual_time",
+        "share_expert_up_proj_time",
+        "share_expert_down_proj_time",
+        "share_expert_act_time",
+        "tensor_parallel_allgather_time",
+        "share_expert_tensor_parallel_allreduce_time",
+        "dp_input_allreduce_time",
+        "dp_output_allreduce_time",
+        "attn_tensor_parallel_allreduce_time",
+        "moe_tensor_parallel_allreduce_time",
+        "attn_mla_kv_cache_save_time",
+        "attn_mla_prefill_kv_up_proj_time",
+        "attn_mla_prefill_time",
+        "attn_mla_decode_q_latent_proj_time",
+        "attn_mla_decode_time",
+        "attn_mla_v_up_proj_time",
+    )
+
+    def __init__(
+        self,
+        predictor_config: BaseExecutionTimePredictorConfig,
+        replica_config: ReplicaConfig,
+        replica_scheduler_config: BaseReplicaSchedulerConfig,
+        metrics_config: MetricsConfig,
+        cc_backend: Optional["BaseCCBackend"] = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            predictor_config,
+            replica_config,
+            replica_scheduler_config,
+            metrics_config,
+        )
+        self._cc_backend = cc_backend
+        self._precision = str(getattr(predictor_config, "precision", "fp8")).lower()
+        self._compute_efficiency = float(
+            getattr(predictor_config, "compute_efficiency", 0.35)
+        )
+        self._bandwidth_efficiency = float(
+            getattr(predictor_config, "bandwidth_efficiency", 0.8)
+        )
+        self._kv_cache_dtype_bytes = float(
+            getattr(predictor_config, "kv_cache_dtype_bytes", 2.0)
+        )
+        self._cpu_overhead_ms = float(
+            getattr(predictor_config, "cpu_overhead_ms", 0.0)
+        )
+        self._fallback_network_bandwidth_gbps = float(
+            getattr(predictor_config, "fallback_network_bandwidth_gbps", 16000.0)
+        )
+        self._fallback_network_latency_us = float(
+            getattr(predictor_config, "fallback_network_latency_us", 1.0)
+        )
+
+        device = replica_config.device_config
+        self._fp16_tflops = float(getattr(device, "fp16_tflops", 0) or 0)
+        self._fp8_tflops = float(getattr(device, "fp8_tflops", 0) or 0)
+        self._hbm_bandwidth_gbps = float(
+            getattr(device, "hbm_bandwidth_gbps", 0) or 0
+        )
+        self._use_fp8 = self._precision == "fp8" and self._fp8_tflops > 0
+        self._gemm_tflops = self._fp8_tflops if self._use_fp8 else self._fp16_tflops
+        self._bytes_per_elem = 1.0 if self._use_fp8 else 2.0
+        if self._gemm_tflops <= 0 or self._hbm_bandwidth_gbps <= 0:
+            raise ValueError(
+                "TheoreticalExecutionTimePredictor requires a device SKU with "
+                "fp16_tflops > 0 and hbm_bandwidth_gbps > 0 (e.g. 'ascend_950pr'). "
+                f"Got fp16={self._fp16_tflops}, fp8={self._fp8_tflops}, "
+                f"hbm_bw={self._hbm_bandwidth_gbps}."
+            )
+        # MLA attention kernels use BF16 in the DSV3 op-precision map.
+        self._attn_tflops = self._fp16_tflops
+        self._attn_bytes_per_elem = 2.0
+        logger.info(
+            "TheoreticalExecutionTimePredictor initialized: precision=%s, "
+            "gemm_peak=%.1f TFLOPS (eff=%.2f), hbm=%.1f GB/s (eff=%.2f), "
+            "device=%s",
+            self._precision,
+            self._gemm_tflops,
+            self._compute_efficiency,
+            self._hbm_bandwidth_gbps,
+            self._bandwidth_efficiency,
+            getattr(replica_config, "device", "?"),
+        )
+
+    # ------------------------------------------------------------------
+    # Roofline helpers
+    # ------------------------------------------------------------------
+
+    def _compute_ms(self, flops: float, tflops: Optional[float] = None) -> float:
+        peak = tflops or self._gemm_tflops
+        effective = peak * self._compute_efficiency
+        if effective <= 0 or flops <= 0:
+            return 0.0
+        return flops / (effective * 1e12) * 1e3
+
+    def _memory_ms(self, num_bytes: float) -> float:
+        if num_bytes <= 0 or self._hbm_bandwidth_gbps <= 0:
+            return 0.0
+        effective = self._hbm_bandwidth_gbps * self._bandwidth_efficiency
+        if effective <= 0:
+            return 0.0
+        return num_bytes / (effective * 1e9 / 8) * 1e3
+
+    def _op_ms(
+        self,
+        flops: float,
+        num_bytes: float,
+        tflops: Optional[float] = None,
+    ) -> float:
+        return max(self._compute_ms(flops, tflops), self._memory_ms(num_bytes))
+
+    @staticmethod
+    def _tokens(batch_or_group: Any) -> int:
+        return max(
+            0,
+            int(
+                getattr(batch_or_group, "total_num_tokens", 0)
+                or getattr(batch_or_group, "num_tokens", 0)
+                or 0
+            ),
+        )
+
+    def _prefill_decode_tokens(self, batch: Batch) -> tuple[int, int]:
+        prefill = max(0, int(getattr(batch, "num_prefill_tokens", 0) or 0))
+        decode = max(0, int(getattr(batch, "num_decode_tokens", 0) or 0))
+        return prefill, decode
+
+    # ------------------------------------------------------------------
+    # Attention (MLA-aware)
+    # ------------------------------------------------------------------
+
+    def predict_attention_layer_time(
+        self,
+        batch: Batch,
+        layer_id: int,
+        cluster_type: ClusterType,
+    ) -> AttentionTime:
+        model = self._model_config
+        if getattr(model, "use_mla", False):
+            return self._predict_mla_attention_time(batch)
+
+        hidden = int(model.embedding_dim)
+        tokens = self._tokens(batch)
+        prefill, decode = self._prefill_decode_tokens(batch)
+        prefill_time = (
+            self._op_ms(
+                2 * prefill * hidden * hidden,
+                prefill * hidden * self._bytes_per_elem,
+            )
+            if prefill > 0
+            else 0.0
+        )
+        decode_time = (
+            self._op_ms(2 * decode * hidden * hidden, decode * hidden * 2.0)
+            if decode > 0
+            else 0.0
+        )
+        norm = self._memory_ms(2 * tokens * hidden * 2.0)
+        return AttentionTime(
+            attention_prefill_execution_time=prefill_time,
+            attention_decode_execution_time=decode_time,
+            attention_rope_execution_time=0.0,
+            attention_kv_cache_save_execution_time=self._memory_ms(
+                tokens * hidden * self._kv_cache_dtype_bytes
+            ),
+            attn_norm_time=norm,
+        )
+
+    def _predict_mla_attention_time(self, batch: Batch) -> AttentionTime:
+        model = self._model_config
+        hidden = int(model.embedding_dim)
+        attn_tp = max(1, int(self._replica_config.attn_tensor_parallel_size))
+        num_local_heads = max(1, int(model.num_q_heads) // attn_tp)
+        kv_rank = int(getattr(model, "kv_lora_rank", 0) or 0)
+        rope = int(getattr(model, "qk_rope_head_dim", 0) or 0)
+        qk_nope = int(getattr(model, "qk_nope_head_dim", 0) or 0)
+        v_dim = int(getattr(model, "v_head_dim", 0) or 0)
+        q_lora = int(getattr(model, "q_lora_rank", 0) or 0)
+        latent = kv_rank + rope
+        tokens = self._tokens(batch)
+        prefill, decode = self._prefill_decode_tokens(batch)
+
+        # kv_a projection (replicated per TP rank, BF16): h -> (kv_lora_rank + rope)
+        kv_up_proj = (
+            self._op_ms(
+                2 * tokens * latent * hidden,
+                (tokens * latent + tokens * hidden) * self._attn_bytes_per_elem,
+                tflops=self._attn_tflops,
+            )
+            if latent > 0 and tokens > 0
+            else 0.0
+        )
+        # Prefill attention kernel (BF16): local heads read the full latent.
+        prefill_seq = max(1, prefill)
+        attn_prefill = (
+            self._op_ms(
+                2 * prefill * prefill_seq * num_local_heads * (qk_nope + rope),
+                prefill * prefill_seq * latent * self._attn_bytes_per_elem,
+                tflops=self._attn_tflops,
+            )
+            if prefill > 0 and latent > 0
+            else 0.0
+        )
+        # Decode q latent projection (q_a replicated + q_b per local heads, BF16).
+        if q_lora > 0:
+            decode_q_flops = (
+                2 * decode * hidden * q_lora
+                + 2 * decode * q_lora * num_local_heads * (qk_nope + rope)
+            )
+        else:
+            decode_q_flops = (
+                2 * decode * hidden * num_local_heads * (qk_nope + rope)
+            )
+        decode_q_bytes = (
+            decode * hidden + decode * num_local_heads * (qk_nope + rope)
+        ) * self._attn_bytes_per_elem
+        decode_q_proj = (
+            self._op_ms(
+                decode_q_flops, decode_q_bytes, tflops=self._attn_tflops
+            )
+            if decode > 0
+            else 0.0
+        )
+        # Decode attention kernel (BF16): per token reads its cached latent.
+        decode_seq = max(1, decode)
+        attn_decode = (
+            self._op_ms(
+                2 * decode * decode_seq * num_local_heads
+                * (qk_nope * kv_rank + rope * rope),
+                decode * decode_seq * latent * self._attn_bytes_per_elem,
+                tflops=self._attn_tflops,
+            )
+            if decode > 0 and latent > 0
+            else 0.0
+        )
+        # v_up projection (BF16): kv_rank -> local heads * v_dim.
+        v_up_proj = (
+            self._op_ms(
+                2 * tokens * num_local_heads * v_dim * kv_rank,
+                (tokens * num_local_heads * v_dim + tokens * kv_rank)
+                * self._attn_bytes_per_elem,
+                tflops=self._attn_tflops,
+            )
+            if tokens > 0 and kv_rank > 0 and v_dim > 0
+            else 0.0
+        )
+        # KV cache save: latent vector per token (BF16 by default).
+        kv_save = (
+            self._memory_ms(tokens * latent * self._kv_cache_dtype_bytes)
+            if latent > 0
+            else 0.0
+        )
+        # o_proj (outside MLA scope, FP8 per the DSV3 precision map).
+        post_proj = (
+            self._op_ms(
+                2 * tokens * hidden * (num_local_heads * v_dim),
+                (tokens * hidden + tokens * num_local_heads * v_dim)
+                * self._bytes_per_elem,
+            )
+            if tokens > 0 and v_dim > 0
+            else 0.0
+        )
+        rope_time = (
+            self._op_ms(
+                2 * tokens * num_local_heads * rope * 4,
+                tokens * num_local_heads * rope * self._attn_bytes_per_elem,
+                tflops=self._attn_tflops,
+            )
+            if tokens > 0 and rope > 0
+            else 0.0
+        )
+        norm = self._memory_ms(2 * tokens * hidden * 2.0)
+
+        return AttentionTime(
+            attention_layer_post_proj_execution_time=post_proj,
+            attention_rope_execution_time=rope_time,
+            attn_norm_time=norm,
+            attn_mla_kv_cache_save_time=kv_save,
+            attn_mla_prefill_kv_up_proj_time=kv_up_proj,
+            attn_mla_prefill_time=attn_prefill,
+            attn_mla_decode_q_latent_proj_time=decode_q_proj,
+            attn_mla_decode_time=attn_decode,
+            attn_mla_v_up_proj_time=v_up_proj,
+        )
+
+    # ------------------------------------------------------------------
+    # MLP / MoE
+    # ------------------------------------------------------------------
+
+    def predict_mlp_layer_time(
+        self,
+        batch: Batch,
+        layer_id: int,
+        cluster_type: ClusterType,
+    ) -> MLPTime:
+        model = self._model_config
+        hidden = int(model.embedding_dim)
+        intermediate = int(
+            getattr(model, "dense_mlp_hidden_dim", 0)
+            or getattr(model, "mlp_hidden_dim", 0)
+            or 0
+        )
+        tokens = self._tokens(batch)
+        if tokens == 0 or intermediate <= 0:
+            return MLPTime(mlp_norm_time=self._memory_ms(0))
+        up_proj = self._op_ms(
+            2 * tokens * hidden * intermediate,
+            (tokens * hidden + tokens * intermediate) * self._bytes_per_elem,
+        )
+        down_proj = self._op_ms(
+            2 * tokens * intermediate * hidden,
+            (tokens * intermediate + tokens * hidden) * self._bytes_per_elem,
+        )
+        act_time = self._op_ms(0, tokens * intermediate * self._bytes_per_elem)
+        norm = self._memory_ms(2 * tokens * hidden * 2.0)
+        return MLPTime(
+            mlp_layer_up_proj_execution_time=up_proj,
+            mlp_layer_down_proj_execution_time=down_proj,
+            mlp_layer_act_execution_time=act_time,
+            mlp_norm_time=norm,
+        )
+
+    def predict_moe_layer_time(
+        self,
+        batch_or_group: "Batch | EPBatchGroup",
+        layer_id: int,
+        cluster_type: ClusterType,
+        per_expert_tokens: Optional[Dict[int, int]] = None,
+    ) -> MoETime:
+        model = self._model_config
+        hidden = int(model.embedding_dim)
+        num_experts = max(1, int(model.num_experts))
+        topk = max(1, int(model.num_experts_per_tok or 1))
+        moe_intermediate = int(model.mlp_hidden_dim)
+        ep_size = max(1, int(self._replica_config.moe_expert_parallel_size))
+        local_experts = max(1, num_experts // ep_size)
+        tokens = self._tokens(batch_or_group)
+
+        # Gating linear (BF16, router replicated): h -> num_experts.
+        gating_linear = (
+            self._op_ms(
+                2 * tokens * hidden * num_experts,
+                (tokens * hidden + tokens * num_experts) * 2.0,
+                tflops=self._fp16_tflops,
+            )
+            if tokens > 0
+            else 0.0
+        )
+        gating_topk = (
+            self._op_ms(0, tokens * num_experts * 2.0, tflops=self._fp16_tflops)
+            if tokens > 0
+            else 0.0
+        )
+
+        # Grouped GEMM (FP8): local experts x routed tokens.
+        if per_expert_tokens:
+            expert_tokens = {
+                int(expert_id): int(count)
+                for expert_id, count in per_expert_tokens.items()
+            }
+            grouped_flops = sum(
+                count * 3 * 2 * moe_intermediate * hidden
+                for count in expert_tokens.values()
+            )
+            grouped_bytes = sum(
+                count
+                * (3 * moe_intermediate * hidden + 3 * moe_intermediate)
+                * self._bytes_per_elem
+                for count in expert_tokens.values()
+            )
+        else:
+            routed_tokens = tokens * topk
+            tokens_per_expert = routed_tokens / num_experts
+            grouped_flops = (
+                local_experts
+                * tokens_per_expert
+                * 3
+                * 2
+                * moe_intermediate
+                * hidden
+            )
+            grouped_bytes = (
+                local_experts
+                * tokens_per_expert
+                * (3 * moe_intermediate * hidden + 3 * moe_intermediate)
+                * self._bytes_per_elem
+            )
+        grouped_gemm = self._op_ms(grouped_flops, grouped_bytes)
+
+        shuffling = self._memory_ms(tokens * hidden * 2.0 * 2) if tokens > 0 else 0.0
+        norm = self._memory_ms(2 * tokens * hidden * 2.0) if tokens > 0 else 0.0
+
+        # Shared expert (replicated per rank, BF16): gate+up and down.
+        share_dim = int(getattr(model, "share_expert_dim", 0) or 0)
+        if tokens > 0 and share_dim > 0:
+            share_up = self._op_ms(
+                2 * 2 * tokens * hidden * share_dim,
+                (2 * tokens * hidden + 2 * tokens * share_dim) * 2.0,
+                tflops=self._fp16_tflops,
+            )
+            share_down = self._op_ms(
+                2 * tokens * share_dim * hidden,
+                (tokens * share_dim + tokens * hidden) * 2.0,
+                tflops=self._fp16_tflops,
+            )
+            share_act = self._op_ms(
+                0, tokens * share_dim * 2.0, tflops=self._fp16_tflops
+            )
+        else:
+            share_up = share_down = share_act = 0.0
+
+        return MoETime(
+            moe_grouped_gemm_time=grouped_gemm,
+            moe_gating_linear_time=gating_linear,
+            moe_gating_routing_topk_time=gating_topk,
+            moe_shuffling_time=shuffling,
+            mlp_norm_time=norm,
+            share_expert_up_proj_time=share_up,
+            share_expert_down_proj_time=share_down,
+            share_expert_act_time=share_act,
+        )
+
+    # ------------------------------------------------------------------
+    # Stage composition
+    # ------------------------------------------------------------------
+
+    def predict_stage_execution_time(
+        self,
+        batch: Batch,
+        stage_id: int,
+        cluster_type: ClusterType,
+        num_layers: int = 1,
+        layer_id: int = 0,
+    ) -> ExecutionTime:
+        num_layers = max(1, int(num_layers))
+        model = self._model_config
+        is_moe_model = bool(getattr(model, "is_moe", False))
+        hidden = int(model.embedding_dim)
+        tokens = self._tokens(batch)
+        prefill, _ = self._prefill_decode_tokens(batch)
+
+        attn_tp = max(1, int(self._replica_config.attn_tensor_parallel_size))
+        moe_tp = max(1, int(self._replica_config.moe_tensor_parallel_size))
+        dp_size = max(1, int(self._replica_config.attn_data_parallel_size))
+
+        fields: dict[str, float] = {name: 0.0 for name in self._EXECUTION_TIME_FIELD_NAMES}
+        layer_is_moe: list[bool] = []
+        for layer_offset in range(num_layers):
+            current_layer_id = layer_id + layer_offset
+            include_moe = (
+                model.is_moe_layer(current_layer_id) if is_moe_model else False
+            )
+            layer_is_moe.append(include_moe)
+
+            attention_time = self.predict_attention_layer_time(
+                batch, current_layer_id, cluster_type
+            )
+            fields["attn_norm_time"] += attention_time.attn_norm_time
+            fields["attention_rope_execution_time"] += (
+                attention_time.attention_rope_execution_time
+            )
+            fields["attention_kv_cache_save_execution_time"] += (
+                attention_time.attention_kv_cache_save_execution_time
+            )
+            fields["attention_prefill_execution_time"] += (
+                attention_time.attention_prefill_execution_time
+            )
+            fields["attention_decode_execution_time"] += (
+                attention_time.attention_decode_execution_time
+            )
+            fields["attention_layer_pre_proj_execution_time"] += (
+                attention_time.attention_layer_pre_proj_execution_time
+            )
+            fields["attention_layer_post_proj_execution_time"] += (
+                attention_time.attention_layer_post_proj_execution_time
+            )
+            fields["attn_mla_kv_cache_save_time"] += (
+                attention_time.attn_mla_kv_cache_save_time
+            )
+            fields["attn_mla_prefill_kv_up_proj_time"] += (
+                attention_time.attn_mla_prefill_kv_up_proj_time
+            )
+            fields["attn_mla_prefill_time"] += attention_time.attn_mla_prefill_time
+            fields["attn_mla_decode_q_latent_proj_time"] += (
+                attention_time.attn_mla_decode_q_latent_proj_time
+            )
+            fields["attn_mla_decode_time"] += attention_time.attn_mla_decode_time
+            fields["attn_mla_v_up_proj_time"] += attention_time.attn_mla_v_up_proj_time
+
+            if include_moe:
+                moe_time = self.predict_moe_layer_time(
+                    batch, current_layer_id, cluster_type
+                )
+                fields["mlp_norm_time"] += moe_time.mlp_norm_time
+                fields["moe_grouped_gemm_time"] += moe_time.moe_grouped_gemm_time
+                fields["moe_gating_linear_time"] += moe_time.moe_gating_linear_time
+                fields["moe_gating_routing_topk_time"] += (
+                    moe_time.moe_gating_routing_topk_time
+                )
+                fields["moe_shuffling_time"] += moe_time.moe_shuffling_time
+                fields["share_expert_up_proj_time"] += moe_time.share_expert_up_proj_time
+                fields["share_expert_down_proj_time"] += (
+                    moe_time.share_expert_down_proj_time
+                )
+                fields["share_expert_act_time"] += moe_time.share_expert_act_time
+            else:
+                mlp_time = self.predict_mlp_layer_time(
+                    batch, current_layer_id, cluster_type
+                )
+                fields["mlp_norm_time"] += mlp_time.mlp_norm_time
+                fields["mlp_layer_up_proj_execution_time"] += (
+                    mlp_time.mlp_layer_up_proj_execution_time
+                )
+                fields["mlp_layer_down_proj_execution_time"] += (
+                    mlp_time.mlp_layer_down_proj_execution_time
+                )
+                fields["mlp_layer_act_execution_time"] += mlp_time.mlp_layer_act_execution_time
+
+            # Per-layer communication.
+            tp_payload = tokens * hidden * self._bytes_per_elem
+            if attn_tp > 1:
+                attn_tp_allreduce = self.predict_allreduce_time(
+                    tp_payload, attn_tp, cluster_type, comm_domain="ATTN_TP"
+                )
+                fields["attn_tensor_parallel_allreduce_time"] += attn_tp_allreduce
+                fields["tensor_parallel_communication_time"] += attn_tp_allreduce
+            if moe_tp > 1:
+                moe_tp_allreduce = self.predict_allreduce_time(
+                    tp_payload, moe_tp, cluster_type, comm_domain="MOE_TP"
+                )
+                fields["moe_tensor_parallel_allreduce_time"] += moe_tp_allreduce
+                fields["tensor_parallel_communication_time"] += moe_tp_allreduce
+            if (
+                include_moe
+                and dp_size > 1
+                and prefill > 0
+                and cluster_type in (ClusterType.MONOLITHIC, ClusterType.PREFILL)
+            ):
+                total_all = tokens * dp_size
+                fields["dp_input_allreduce_time"] += self.predict_allreduce_time(
+                    total_all * (hidden + int(model.num_experts)) * 2,
+                    dp_size,
+                    cluster_type,
+                    comm_domain="DP",
+                )
+                fields["dp_output_allreduce_time"] += self.predict_allreduce_time(
+                    total_all * hidden * 2,
+                    dp_size,
+                    cluster_type,
+                    comm_domain="DP",
+                )
+
+        # Stage-level overheads (once per stage, not per layer).
+        overhead = self._cpu_overhead_ms
+        for field_name in (
+            "schedule_time",
+            "sampler_e2e_time",
+            "prepare_inputs_e2e_time",
+            "process_model_outputs_time",
+            "ray_comm_time",
+        ):
+            fields[field_name] += overhead
+
+        # PP send/recv is skipped on the last pipeline stage (PP=1 here).
+        fields["pipeline_parallel_communication_time"] = 0.0
+        fields["moe_gating_time"] = (
+            fields["moe_gating_linear_time"] + fields["moe_gating_routing_topk_time"]
+        )
+
+        # Mixed-layer aggregation: ExecutionTime._get_block_execution_time() uses
+        # either the MoE or the MLP component based on the model-level flag. For
+        # a stage spanning both dense and MoE layers (e.g. DSV3 first 3 layers
+        # dense), fold dense FFN time into the MoE component so model_time stays
+        # correct; per-layer calls keep semantically clean is_moe flags and the
+        # metrics layer separately augments dense trace spans.
+        dense_mlp_time = (
+            fields["mlp_layer_up_proj_execution_time"]
+            + fields["mlp_layer_down_proj_execution_time"]
+            + fields["mlp_layer_act_execution_time"]
+        )
+        if num_layers > 1 and is_moe_model and dense_mlp_time > 0.0:
+            fields["moe_grouped_gemm_time"] += dense_mlp_time
+
+        effective_is_moe = layer_is_moe[0] if num_layers == 1 else is_moe_model
+        return ExecutionTime(
+            num_layers_per_pipeline_stage=1,
+            is_moe=effective_is_moe,
+            **fields,
+        )
+
+    # ------------------------------------------------------------------
+    # Communication primitives
+    # ------------------------------------------------------------------
+
+    def _fallback_comm_ms(self, data_size_bytes: int, num_devices: int) -> float:
+        bandwidth = self._fallback_network_bandwidth_gbps
+        latency_ms = self._fallback_network_latency_us / 1000.0
+        if bandwidth <= 0 or data_size_bytes <= 0:
+            return latency_ms
+        return latency_ms + data_size_bytes / (bandwidth * 1e9 / 8) * 1e3
+
+    def predict_allreduce_time(
+        self,
+        data_size_bytes: int,
+        num_devices: int,
+        cluster_type: ClusterType,
+        comm_domain: Optional[str] = None,
+    ) -> float:
+        if self._cc_backend is not None:
+            return float(
+                self._cc_backend.predict_allreduce(
+                    data_size_bytes=data_size_bytes,
+                    num_devices=num_devices,
+                    cluster_type=cluster_type,
+                    comm_domain=comm_domain,
+                )
+            )
+        return self._fallback_comm_ms(data_size_bytes, num_devices)
+
+    def predict_allgather_time(
+        self,
+        data_size_bytes: int,
+        num_devices: int,
+        cluster_type: ClusterType,
+        comm_domain: Optional[str] = None,
+    ) -> float:
+        if self._cc_backend is not None:
+            return float(
+                self._cc_backend.predict_allgather(
+                    data_size_bytes=data_size_bytes,
+                    num_devices=num_devices,
+                    cluster_type=cluster_type,
+                    comm_domain=comm_domain,
+                )
+            )
+        return self._fallback_comm_ms(data_size_bytes, num_devices)
+
+    def predict_alltoall_time(
+        self,
+        data_size_bytes: int,
+        num_devices: int,
+        cluster_type: ClusterType,
+        comm_domain: Optional[str] = None,
+    ) -> float:
+        if self._cc_backend is not None:
+            return float(
+                self._cc_backend.predict_all_to_all(
+                    data_size_bytes=data_size_bytes,
+                    num_devices=num_devices,
+                    cluster_type=cluster_type,
+                    comm_domain=comm_domain,
+                )
+            )
+        return self._fallback_comm_ms(data_size_bytes, num_devices)
+
+    def predict_p2p_time(
+        self,
+        data_size_bytes: int,
+        cluster_type: ClusterType,
+        comm_domain: Optional[str] = None,
+    ) -> float:
+        if self._cc_backend is not None:
+            return float(
+                self._cc_backend.predict_send_recv(
+                    data_size_bytes=data_size_bytes,
+                    cluster_type=cluster_type,
+                    comm_domain=comm_domain,
+                )
+            )
+        return self._fallback_comm_ms(data_size_bytes, 2)
+
+    def predict_monolithic_decode_shared_domain_lane_moe_times_ms(
+        self,
+        batch: Batch,
+        layer_id: int,
+    ) -> Dict[int, float]:
+        """Per-EP-lane post-attention MoE compute time for monolithic decode.
+
+        Uses the balanced routing assumption: every EP lane pays the same
+        per-lane MoE compute (norm + gating + shuffling + grouped GEMM +
+        shared expert), which the decode shared-domain sync uses to model
+        readiness skew.
+        """
+        lane_count = max(1, int(self._replica_config.moe_expert_parallel_size))
+        moe_time = self.predict_moe_layer_time(
+            batch, layer_id, ClusterType.MONOLITHIC
+        )
+        lane_time_ms = (
+            moe_time.mlp_norm_time
+            + moe_time.moe_gating_linear_time
+            + moe_time.moe_gating_routing_topk_time
+            + moe_time.moe_shuffling_time
+            + moe_time.moe_grouped_gemm_time
+            + moe_time.share_expert_up_proj_time
+            + moe_time.share_expert_act_time
+            + moe_time.share_expert_down_proj_time
+        )
+        return {lane_id: lane_time_ms for lane_id in range(lane_count)}
+
+    # ------------------------------------------------------------------
+    # Unused legacy abstract methods (kept for BaseExecutionTimePredictor).
+    # ------------------------------------------------------------------
+
+    def _get_attention_layer_pre_proj_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_attention_layer_post_proj_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_attention_rope_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_attention_kv_cache_save_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_attention_decode_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_attention_prefill_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_mlp_layer_up_proj_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_mlp_layer_down_proj_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_mlp_layer_act_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_tensor_parallel_communication_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_pipeline_parallel_communication_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_schedule_time(self, batch: Batch) -> float:
+        return self._cpu_overhead_ms
+
+    def _get_sampler_e2e_time(self, batch: Batch) -> float:
+        return self._cpu_overhead_ms
+
+    def _get_prepare_inputs_e2e_time(self, batch: Batch) -> float:
+        return self._cpu_overhead_ms
+
+    def _get_process_model_outputs_time(self, batch: Batch) -> float:
+        return self._cpu_overhead_ms
+
+    def _get_ray_comm_time(self, batch: Batch) -> float:
+        return self._cpu_overhead_ms
+
+    def _get_mlp_norm_layer_act_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_attn_norm_layer_act_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _get_add_layer_act_execution_time(self, batch: Batch) -> float:
+        return 0.0
+
+    def _initialize_normal_mode(self) -> None:
+        """Theoretical mode needs no training/cache initialization."""
+
+    def _initialize_dummy_mode(self) -> None:
+        """Theoretical mode ignores dummy mode; roofline is always computed."""
