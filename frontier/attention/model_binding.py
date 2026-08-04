@@ -34,6 +34,14 @@ _V4_REQUIRED_FIELDS = (
     "o_groups",
     "o_lora_rank",
 )
+_KIMI_K3_MODEL_TYPE_MARKERS = ("kimi_k3",)
+_KIMI_K3_REQUIRED_FIELDS = (
+    "linear_attn_config",
+    "kv_lora_rank",
+    "qk_nope_head_dim",
+    "v_head_dim",
+    "routed_expert_hidden_size",
+)
 _REQUIRED_MLA_FIELDS = (
     "kv_lora_rank",
     "qk_nope_head_dim",
@@ -81,6 +89,32 @@ def _has_dsa_marker(config: Any) -> bool:
 def _has_v4_marker(config: Any) -> bool:
     model_type = _model_type(config)
     return any(marker in model_type for marker in _V4_MODEL_TYPE_MARKERS)
+
+
+def _has_kimi_k3_marker(config: Any) -> bool:
+    model_type = _model_type(config)
+    return any(marker in model_type for marker in _KIMI_K3_MODEL_TYPE_MARKERS)
+
+
+def _validate_kimi_k3_fields(config: Any) -> None:
+    missing = [
+        field_name
+        for field_name in _KIMI_K3_REQUIRED_FIELDS
+        if _get_attr(config, field_name, None) is None
+    ]
+    if missing:
+        raise ValueError(
+            "Kimi-K3 hybrid attention binding requires fields: "
+            f"{missing}"
+        )
+    linear_attn_config = _get_attr(config, "linear_attn_config", {}) or {}
+    if not linear_attn_config.get("kda_layers") or not linear_attn_config.get(
+        "full_attn_layers"
+    ):
+        raise ValueError(
+            "Kimi-K3 hybrid attention requires linear_attn_config with "
+            "kda_layers and full_attn_layers"
+        )
 
 
 def _validate_v4_fields(config: Any) -> None:
@@ -167,6 +201,15 @@ def bind_attention_family(config: Any) -> AttentionFamilyBinding:
             variant_id="sparse_mla_v4",
             frozen=False,
             reason="deepseek_v4 model_type with compress_ratios/head_dim",
+        )
+
+    if _has_kimi_k3_marker(config):
+        _validate_kimi_k3_fields(config)
+        return AttentionFamilyBinding(
+            family_id="kimi_k3_hybrid_attention",
+            variant_id="kda_mla",
+            frozen=False,
+            reason="kimi_k3 model_type with KDA/MLA layer table",
         )
 
     if bool(_get_attr(config, "use_mla", False)) and bool(

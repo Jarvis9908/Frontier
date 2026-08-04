@@ -300,12 +300,93 @@ SPARSE_MLA_V4_ATTENTION_FAMILY = AttentionFamilySpec(
 )
 
 
+def _kimi_k3_runtime_num_kv_heads(_config) -> int:
+    return 1
+
+
+def _kimi_k3_runtime_head_size(config) -> int:
+    kv_lora_rank = _required_int_attr(config, "kv_lora_rank")
+    if bool(getattr(config, "mla_use_nope", False)):
+        # NoPE Gated MLA stores only the latent (no RoPE cache dimension).
+        return kv_lora_rank
+    return kv_lora_rank + _required_int_attr(config, "qk_rope_head_dim")
+
+
+KIMI_K3_HYBRID_ATTENTION_FAMILY = AttentionFamilySpec(
+    family_id="kimi_k3_hybrid_attention",
+    display_name="Kimi-K3 Hybrid Attention (KDA + Gated MLA)",
+    supported_variants=("kda_mla",),
+    operators=(
+        AttentionOperatorSpec(
+            name="attn_kda_proj",
+            role=AttentionOperatorRole.PROJECTION,
+            phases=_ALL_PHASES,
+            execution_time_attr="attn_kda_proj_time",
+            resource_class=ResourceClass.COMP,
+            projection_ownership=ProjectionOwnership.INSIDE_ATTENTION_PHYSICAL_SCOPE,
+        ),
+        AttentionOperatorSpec(
+            name="attn_kda_conv",
+            role=AttentionOperatorRole.PROJECTION,
+            phases=_ALL_PHASES,
+            execution_time_attr="attn_kda_conv_time",
+            resource_class=ResourceClass.COMP,
+            projection_ownership=ProjectionOwnership.INSIDE_ATTENTION_PHYSICAL_SCOPE,
+        ),
+        AttentionOperatorSpec(
+            name="attn_kda_gate",
+            role=AttentionOperatorRole.PROJECTION,
+            phases=_ALL_PHASES,
+            execution_time_attr="attn_kda_gate_time",
+            resource_class=ResourceClass.COMP,
+            projection_ownership=ProjectionOwnership.INSIDE_ATTENTION_PHYSICAL_SCOPE,
+        ),
+        AttentionOperatorSpec(
+            name="attn_kda_prefill",
+            role=AttentionOperatorRole.PREFILL_KERNEL,
+            phases=_PREFILL_MIXED,
+            execution_time_attr="attn_kda_prefill_time",
+            resource_class=ResourceClass.COMP,
+        ),
+        AttentionOperatorSpec(
+            name="attn_kda_decode",
+            role=AttentionOperatorRole.DECODE_KERNEL,
+            phases=_DECODE_MIXED,
+            execution_time_attr="attn_kda_decode_time",
+            resource_class=ResourceClass.COMP,
+        ),
+        AttentionOperatorSpec(
+            name="attn_kda_state_save",
+            role=AttentionOperatorRole.CACHE_WRITE,
+            phases=_ALL_PHASES,
+            execution_time_attr="attn_kda_state_save_time",
+            resource_class=ResourceClass.MEMORY,
+        ),
+        AttentionOperatorSpec(
+            name="attn_kda_o_proj",
+            role=AttentionOperatorRole.PROJECTION,
+            phases=_ALL_PHASES,
+            execution_time_attr="attn_kda_o_proj_time",
+            resource_class=ResourceClass.COMP,
+            projection_ownership=ProjectionOwnership.INSIDE_ATTENTION_PHYSICAL_SCOPE,
+        ),
+    ),
+    memory_layout=AttentionMemoryLayout.KDA_STATE,
+    dense_compatible=False,
+    requires_runtime_kv_helpers=True,
+    kv_factor=1,
+    runtime_num_kv_heads_resolver=_kimi_k3_runtime_num_kv_heads,
+    runtime_head_size_resolver=_kimi_k3_runtime_head_size,
+)
+
+
 _ATTENTION_OPERATOR_REGISTRY = OperatorRegistry()
 for _family in (
     DENSE_ATTENTION_FAMILY,
     LATENT_MLA_ATTENTION_FAMILY,
     DSA_ATTENTION_FAMILY,
     SPARSE_MLA_V4_ATTENTION_FAMILY,
+    KIMI_K3_HYBRID_ATTENTION_FAMILY,
 ):
     _ATTENTION_OPERATOR_REGISTRY.register(_family)
 

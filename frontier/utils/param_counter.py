@@ -42,10 +42,11 @@ class ParamCounter:
                     f"Tensor parallelism configuration error: embedding_dim ({self._model_config.embedding_dim}) "
                     f"must be evenly divisible by attn_tensor_parallel_size ({self._replica_config.attn_tensor_parallel_size})"
                 )
-                assert self._model_config.embedding_dim % self._model_config.num_q_heads == 0, (
-                    f"Model configuration error: embedding_dim ({self._model_config.embedding_dim}) "
-                    f"must be evenly divisible by num_q_heads ({self._model_config.num_q_heads})"
-                )
+                if getattr(self._model_config, "head_dim", None) is None:
+                    assert self._model_config.embedding_dim % self._model_config.num_q_heads == 0, (
+                        f"Model configuration error: embedding_dim ({self._model_config.embedding_dim}) "
+                        f"must be evenly divisible by num_q_heads ({self._model_config.num_q_heads})"
+                    )
 
         # Validate pipeline parallelism configuration (applies to all cluster types)
         # This should have been caught earlier in ReplicaConfig.__post_init__, but we check again for safety

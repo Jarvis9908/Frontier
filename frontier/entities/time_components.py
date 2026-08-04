@@ -419,6 +419,15 @@ class AttentionTime:
     attn_v4_decode_time: float = 0.0
     attn_v4_o_proj_time: float = 0.0
 
+    # Kimi-K3 KDA (gated delta-rule linear attention) physical operations.
+    attn_kda_proj_time: float = 0.0
+    attn_kda_conv_time: float = 0.0
+    attn_kda_gate_time: float = 0.0
+    attn_kda_prefill_time: float = 0.0
+    attn_kda_decode_time: float = 0.0
+    attn_kda_state_save_time: float = 0.0
+    attn_kda_o_proj_time: float = 0.0
+
     # Normalization
     attn_norm_time: float = 0.0  # Layer norm before attention
 
@@ -451,6 +460,13 @@ class AttentionTime:
             + self.attn_v4_prefill_time
             + self.attn_v4_decode_time
             + self.attn_v4_o_proj_time
+            + self.attn_kda_proj_time
+            + self.attn_kda_conv_time
+            + self.attn_kda_gate_time
+            + self.attn_kda_prefill_time
+            + self.attn_kda_decode_time
+            + self.attn_kda_state_save_time
+            + self.attn_kda_o_proj_time
             + self.attn_norm_time
             # Step2Mini-specific operations (0.0 for non-Step2Mini models)
             + self.attn_inter_norm_time

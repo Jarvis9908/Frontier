@@ -93,6 +93,13 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
         "attn_v4_prefill_time",
         "attn_v4_decode_time",
         "attn_v4_o_proj_time",
+        "attn_kda_proj_time",
+        "attn_kda_conv_time",
+        "attn_kda_gate_time",
+        "attn_kda_prefill_time",
+        "attn_kda_decode_time",
+        "attn_kda_state_save_time",
+        "attn_kda_o_proj_time",
     )
 
     def __init__(
@@ -224,6 +231,8 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
         family_id = model.get_attention_family().family_id
         if family_id == "sparse_mla_v4_attention":
             return self._predict_v4_attention_time(batch, layer_id)
+        if family_id == "kimi_k3_hybrid_attention":
+            return self._predict_kimi_k3_attention_time(batch, layer_id)
         if getattr(model, "use_mla", False):
             return self._predict_mla_attention_time(batch)
 
@@ -401,6 +410,9 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
         num_local_heads = max(1, int(model.num_q_heads) // attn_tp)
         kv_rank = int(getattr(model, "kv_lora_rank", 0) or 0)
         rope = int(getattr(model, "qk_rope_head_dim", 0) or 0)
+        if bool(getattr(model, "mla_use_nope", False)):
+            # Kimi-K3 Gated MLA is NoPE: no rotary KV cache dimension.
+            rope = 0
         qk_nope = int(getattr(model, "qk_nope_head_dim", 0) or 0)
         v_dim = int(getattr(model, "v_head_dim", 0) or 0)
         q_lora = int(getattr(model, "q_lora_rank", 0) or 0)
@@ -479,9 +491,15 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
             else 0.0
         )
         # o_proj (outside MLA scope, FP8 per the DSV3 precision map).
+        o_gate_flops = 0.0
+        if bool(getattr(model, "mla_use_output_gate", False)):
+            o_gate_flops = 2 * tokens * hidden * (
+                num_local_heads * v_dim
+            )
         post_proj = (
             self._op_ms(
-                2 * tokens * hidden * (num_local_heads * v_dim),
+                2 * tokens * hidden * (num_local_heads * v_dim)
+                + o_gate_flops,
                 (tokens * hidden + tokens * num_local_heads * v_dim)
                 * self._bytes_per_elem,
             )
@@ -509,6 +527,117 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
             attn_mla_decode_q_latent_proj_time=decode_q_proj,
             attn_mla_decode_time=attn_decode,
             attn_mla_v_up_proj_time=v_up_proj,
+        )
+
+    def _predict_kimi_k3_attention_time(
+        self, batch: Batch, layer_id: int
+    ) -> AttentionTime:
+        """Kimi-K3 per-layer attention: KDA layers vs Gated MLA layers."""
+        model = self._model_config
+        if model.is_kda_layer(layer_id):
+            return self._predict_kda_attention_time(batch, layer_id)
+        return self._predict_mla_attention_time(batch)
+
+    def _predict_kda_attention_time(
+        self, batch: Batch, layer_id: int
+    ) -> AttentionTime:
+        """Exact KDA recurrent-state roofline for one Kimi-K3 layer.
+
+        State shapes mirror vLLM's MambaStateShapeCalculator.kda_state_shape:
+        recurrent ``(heads, head_dim, head_dim)`` plus conv state
+        ``(3*heads*head_dim, conv_kernel-1)`` per TP rank.
+        """
+        model = self._model_config
+        hidden = int(model.embedding_dim)
+        linear_attn_config = model.linear_attn_config or {}
+        heads = int(linear_attn_config.get("num_heads", 0) or 0)
+        head_dim = int(linear_attn_config.get("head_dim", 0) or 0)
+        conv_kernel = int(linear_attn_config.get("short_conv_kernel_size", 4) or 4)
+        chunk_size = 128
+        attn_tp = max(1, int(self._replica_config.attn_tensor_parallel_size))
+        tokens = self._tokens(batch)
+        prefill, decode = self._prefill_decode_tokens(batch)
+        if tokens == 0 or heads <= 0 or head_dim <= 0:
+            return AttentionTime()
+
+        proj_size = heads * head_dim
+        local_proj = proj_size // attn_tp
+
+        # q/k/v projections (TP-sharded).
+        qkv_flops = 2 * tokens * hidden * (3 * local_proj)
+        qkv_bytes = (tokens * hidden + tokens * 3 * local_proj) * 2.0
+        proj_time = self._op_ms(qkv_flops, qkv_bytes, tflops=self._attn_tflops)
+
+        # Short depthwise convolutions (memory-bound).
+        conv_flops = 2 * tokens * conv_kernel * (3 * local_proj)
+        conv_bytes = tokens * 3 * local_proj * conv_kernel * 2.0
+        conv_time = self._op_ms(conv_flops, conv_bytes, tflops=self._attn_tflops)
+
+        # Forget gate (f_a/f_b) + full-rank output gate (g_a/g_b).
+        gate_flops = 2 * tokens * (hidden * head_dim + head_dim * proj_size // attn_tp)
+        gate_flops += 2 * tokens * (hidden * head_dim + head_dim * proj_size // attn_tp)
+        gate_bytes = (
+            tokens * (2 * hidden + 2 * local_proj) * 2.0
+        )
+        gate_time = self._op_ms(gate_flops, gate_bytes, tflops=self._attn_tflops)
+
+        # Per-head beta projection.
+        beta_flops = 2 * tokens * hidden * heads
+        beta_bytes = (tokens * hidden + tokens * heads) * 2.0
+        beta_time = self._op_ms(beta_flops, beta_bytes, tflops=self._attn_tflops)
+
+        # Chunked prefill: intra-chunk quadratic (C) + inter-chunk state (hd).
+        kda_prefill = (
+            self._op_ms(
+                2
+                * prefill
+                * heads
+                * head_dim
+                * (chunk_size + head_dim)
+                // attn_tp,
+                prefill * local_proj * (chunk_size + head_dim) * 2.0,
+                tflops=self._attn_tflops,
+            )
+            if prefill > 0
+            else 0.0
+        )
+
+        # Recurrent decode: state read + delta-rule update per token.
+        kda_decode = (
+            self._op_ms(
+                2 * decode * heads * head_dim * head_dim * 2 // attn_tp,
+                decode * local_proj * head_dim * 2.0 * 2,
+                tflops=self._attn_tflops,
+            )
+            if decode > 0
+            else 0.0
+        )
+
+        # Recurrent + conv state bytes (full replica, BF16). Written once per
+        # request at prefill; decode per-token state traffic is in kda_decode.
+        state_bytes = (
+            heads * head_dim * head_dim
+            + 3 * heads * head_dim * (conv_kernel - 1)
+        ) * 2.0
+        state_save = self._memory_ms(state_bytes) if prefill > 0 else 0.0
+
+        # Output projection (TP-sharded) + gated o_norm.
+        o_proj_flops = 2 * tokens * proj_size * hidden // attn_tp
+        o_proj_bytes = (tokens * local_proj + tokens * hidden) * 2.0
+        o_proj_time = self._op_ms(
+            o_proj_flops, o_proj_bytes, tflops=self._attn_tflops
+        )
+
+        norm = self._memory_ms(2 * tokens * hidden * 2.0)
+        return AttentionTime(
+            attn_norm_time=norm,
+            attn_kda_proj_time=proj_time + beta_time,
+            attn_kda_conv_time=conv_time,
+            attn_kda_gate_time=gate_time,
+            attn_kda_prefill_time=kda_prefill,
+            attn_kda_decode_time=kda_decode,
+            attn_kda_state_save_time=state_save,
+            attn_kda_o_proj_time=o_proj_time,
         )
 
     # ------------------------------------------------------------------
@@ -560,6 +689,8 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
         num_experts = max(1, int(model.num_experts))
         topk = max(1, int(model.num_experts_per_tok or 1))
         moe_intermediate = int(model.mlp_hidden_dim)
+        latent = int(getattr(model, "routed_expert_hidden_size", 0) or 0)
+        expert_input_dim = latent if latent > 0 else hidden
         ep_size = max(1, int(self._replica_config.moe_expert_parallel_size))
         local_experts = max(1, num_experts // ep_size)
         tokens = self._tokens(batch_or_group)
@@ -597,12 +728,15 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
                 for expert_id, count in per_expert_tokens.items()
             }
             grouped_flops = sum(
-                count * 3 * 2 * moe_intermediate * hidden
+                count * 3 * 2 * moe_intermediate * expert_input_dim
                 for count in expert_tokens.values()
             )
             grouped_bytes = sum(
                 count
-                * (3 * moe_intermediate * hidden + 3 * moe_intermediate)
+                * (
+                    3 * moe_intermediate * expert_input_dim
+                    + 3 * moe_intermediate
+                )
                 * expert_bytes_per_elem
                 for count in expert_tokens.values()
             )
@@ -615,19 +749,48 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
                 * 3
                 * 2
                 * moe_intermediate
-                * hidden
+                * expert_input_dim
             )
             grouped_bytes = (
                 local_experts
                 * tokens_per_expert
-                * (3 * moe_intermediate * hidden + 3 * moe_intermediate)
+                * (
+                    3 * moe_intermediate * expert_input_dim
+                    + 3 * moe_intermediate
+                )
                 * expert_bytes_per_elem
             )
+        # Latent MoE down/up projections (folded into grouped GEMM time for
+        # the numerical model; they are non-expert FP8/BF16 linears).
+        if latent > 0 and tokens > 0:
+            latent_down = self._op_ms(
+                2 * tokens * hidden * latent,
+                (tokens * hidden + tokens * latent) * self._bytes_per_elem,
+            )
+            latent_up = self._op_ms(
+                2 * tokens * latent * hidden,
+                (tokens * latent + tokens * hidden) * self._bytes_per_elem,
+            )
+            grouped_flops += (
+                2 * tokens * hidden * latent + 2 * tokens * latent * hidden
+            )
+            grouped_bytes += (
+                tokens * (hidden + latent) * self._bytes_per_elem * 2
+            )
+            latent_proj_time = latent_down + latent_up
+        else:
+            latent_proj_time = 0.0
         grouped_gemm = self._op_ms(
             grouped_flops, grouped_bytes, tflops=expert_tflops
         )
+        grouped_gemm += latent_proj_time
 
-        shuffling = self._memory_ms(tokens * hidden * 2.0 * 2) if tokens > 0 else 0.0
+        shuffle_width = expert_input_dim if expert_input_dim > 0 else hidden
+        shuffling = (
+            self._memory_ms(tokens * shuffle_width * 2.0 * 2)
+            if tokens > 0
+            else 0.0
+        )
         norm = self._memory_ms(2 * tokens * hidden * 2.0) if tokens > 0 else 0.0
 
         # Shared expert (replicated per rank, BF16): gate+up and down.
@@ -740,6 +903,15 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
             fields["attn_v4_prefill_time"] += attention_time.attn_v4_prefill_time
             fields["attn_v4_decode_time"] += attention_time.attn_v4_decode_time
             fields["attn_v4_o_proj_time"] += attention_time.attn_v4_o_proj_time
+            fields["attn_kda_proj_time"] += attention_time.attn_kda_proj_time
+            fields["attn_kda_conv_time"] += attention_time.attn_kda_conv_time
+            fields["attn_kda_gate_time"] += attention_time.attn_kda_gate_time
+            fields["attn_kda_prefill_time"] += attention_time.attn_kda_prefill_time
+            fields["attn_kda_decode_time"] += attention_time.attn_kda_decode_time
+            fields["attn_kda_state_save_time"] += (
+                attention_time.attn_kda_state_save_time
+            )
+            fields["attn_kda_o_proj_time"] += attention_time.attn_kda_o_proj_time
 
             if include_moe:
                 moe_time = self.predict_moe_layer_time(

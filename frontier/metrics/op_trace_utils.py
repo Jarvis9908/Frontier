@@ -327,20 +327,28 @@ def compute_op_trace_meta(
             qk_head_dim = ctx.require_mla_dim("qk_head_dim")
             v_head_dim = ctx.require_mla_dim("v_head_dim")
             runtime_head_size = ctx.runtime_head_size
+            effective_rope_head_dim = (
+                0
+                if getattr(ctx.model_config, "mla_use_nope", False) is True
+                else qk_rope_head_dim
+            )
+            if effective_rope_head_dim == 0:
+                # NoPE Gated MLA uses only the nope portion at runtime.
+                qk_head_dim = qk_nope_head_dim
 
-            if qk_head_dim != qk_nope_head_dim + qk_rope_head_dim:
+            if qk_head_dim != qk_nope_head_dim + effective_rope_head_dim:
                 raise ValueError(
                     "MLA qk_head_dim must equal qk_nope_head_dim + "
                     f"qk_rope_head_dim: qk_head_dim={qk_head_dim}, "
                     f"qk_nope_head_dim={qk_nope_head_dim}, "
-                    f"qk_rope_head_dim={qk_rope_head_dim}"
+                    f"qk_rope_head_dim={effective_rope_head_dim}"
                 )
-            if runtime_head_size != kv_lora_rank + qk_rope_head_dim:
+            if runtime_head_size != kv_lora_rank + effective_rope_head_dim:
                 raise ValueError(
                     "MLA runtime_head_size must equal kv_lora_rank + "
                     f"qk_rope_head_dim: runtime_head_size={runtime_head_size}, "
                     f"kv_lora_rank={kv_lora_rank}, "
-                    f"qk_rope_head_dim={qk_rope_head_dim}"
+                    f"qk_rope_head_dim={effective_rope_head_dim}"
                 )
 
             q_heads_per_tp = ctx.num_q_heads // ctx.attn_tp

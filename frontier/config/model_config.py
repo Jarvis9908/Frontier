@@ -506,7 +506,10 @@ class BaseModelConfig(BaseFixedConfig):
     def uses_mla(self) -> bool:
         """Return whether this model uses vLLM-style MLA cache semantics."""
         family = self.get_attention_family()
-        return family.memory_layout is AttentionMemoryLayout.LATENT_MLA
+        return family.memory_layout in (
+            AttentionMemoryLayout.LATENT_MLA,
+            AttentionMemoryLayout.KDA_STATE,
+        )
 
     def get_runtime_num_kv_heads(self) -> int:
         """Return runtime KV heads for cache allocation."""
@@ -879,6 +882,8 @@ class BaseModelConfig(BaseFixedConfig):
         linear_attn_config = cfg.get("linear_attn_config")
         if linear_attn_config is not None:
             linear_attn_config = dict(linear_attn_config)
+            if explicit_head_dim is None and linear_attn_config.get("head_dim"):
+                explicit_head_dim = int(linear_attn_config["head_dim"])
 
         # Parse quantization configuration
         quant_config_dict = cfg.get("quantization_config")

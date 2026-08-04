@@ -97,6 +97,13 @@ class ExecutionTime(BaseEntity):
         attn_v4_prefill_time: float = 0.0,
         attn_v4_decode_time: float = 0.0,
         attn_v4_o_proj_time: float = 0.0,
+        attn_kda_proj_time: float = 0.0,
+        attn_kda_conv_time: float = 0.0,
+        attn_kda_gate_time: float = 0.0,
+        attn_kda_prefill_time: float = 0.0,
+        attn_kda_decode_time: float = 0.0,
+        attn_kda_state_save_time: float = 0.0,
+        attn_kda_o_proj_time: float = 0.0,
         attention_operator_times: AttentionOperatorTimes | None = None,
         communication_operator_times: CommunicationOperatorTimes | None = None,
         mlp_operator_times: MLPOperatorTimes | None = None,
@@ -285,6 +292,27 @@ class ExecutionTime(BaseEntity):
         attn_v4_o_proj_time = read_op_time_attr(
             "attn_v4_o_proj_time", attn_v4_o_proj_time
         )
+        attn_kda_proj_time = read_op_time_attr(
+            "attn_kda_proj_time", attn_kda_proj_time
+        )
+        attn_kda_conv_time = read_op_time_attr(
+            "attn_kda_conv_time", attn_kda_conv_time
+        )
+        attn_kda_gate_time = read_op_time_attr(
+            "attn_kda_gate_time", attn_kda_gate_time
+        )
+        attn_kda_prefill_time = read_op_time_attr(
+            "attn_kda_prefill_time", attn_kda_prefill_time
+        )
+        attn_kda_decode_time = read_op_time_attr(
+            "attn_kda_decode_time", attn_kda_decode_time
+        )
+        attn_kda_state_save_time = read_op_time_attr(
+            "attn_kda_state_save_time", attn_kda_state_save_time
+        )
+        attn_kda_o_proj_time = read_op_time_attr(
+            "attn_kda_o_proj_time", attn_kda_o_proj_time
+        )
         expert_parallel_alltoall_time = read_op_time_attr(
             "expert_parallel_alltoall_time",
             0.0,
@@ -330,6 +358,13 @@ class ExecutionTime(BaseEntity):
             attn_v4_prefill_time=attn_v4_prefill_time,
             attn_v4_decode_time=attn_v4_decode_time,
             attn_v4_o_proj_time=attn_v4_o_proj_time,
+            attn_kda_proj_time=attn_kda_proj_time,
+            attn_kda_conv_time=attn_kda_conv_time,
+            attn_kda_gate_time=attn_kda_gate_time,
+            attn_kda_prefill_time=attn_kda_prefill_time,
+            attn_kda_decode_time=attn_kda_decode_time,
+            attn_kda_state_save_time=attn_kda_state_save_time,
+            attn_kda_o_proj_time=attn_kda_o_proj_time,
             attn_norm_time=attn_norm_time,
             operator_times=attention_operator_times,
         )
@@ -419,6 +454,13 @@ class ExecutionTime(BaseEntity):
         self._attn_v4_prefill_time = attn_v4_prefill_time
         self._attn_v4_decode_time = attn_v4_decode_time
         self._attn_v4_o_proj_time = attn_v4_o_proj_time
+        self._attn_kda_proj_time = attn_kda_proj_time
+        self._attn_kda_conv_time = attn_kda_conv_time
+        self._attn_kda_gate_time = attn_kda_gate_time
+        self._attn_kda_prefill_time = attn_kda_prefill_time
+        self._attn_kda_decode_time = attn_kda_decode_time
+        self._attn_kda_state_save_time = attn_kda_state_save_time
+        self._attn_kda_o_proj_time = attn_kda_o_proj_time
         self._attention_layer_pre_proj_execution_time = attention_layer_pre_proj_execution_time
         self._attention_layer_post_proj_execution_time = attention_layer_post_proj_execution_time
         self._mlp_layer_up_proj_execution_time = mlp_layer_up_proj_execution_time
@@ -1221,6 +1263,62 @@ class ExecutionTime(BaseEntity):
         return self._scaled_time_attr_value(
             "attn_v4_o_proj_time",
             self._attention_time.attn_v4_o_proj_time,
+        )
+
+    @property
+    def attn_kda_proj_time(self) -> float:
+        """Kimi-K3 KDA q/k/v projection time (aggregated across layers)."""
+        return self._scaled_time_attr_value(
+            "attn_kda_proj_time",
+            self._attention_time.attn_kda_proj_time,
+        )
+
+    @property
+    def attn_kda_conv_time(self) -> float:
+        """Kimi-K3 KDA short-conv time (aggregated across layers)."""
+        return self._scaled_time_attr_value(
+            "attn_kda_conv_time",
+            self._attention_time.attn_kda_conv_time,
+        )
+
+    @property
+    def attn_kda_gate_time(self) -> float:
+        """Kimi-K3 KDA forget/output gate time (aggregated across layers)."""
+        return self._scaled_time_attr_value(
+            "attn_kda_gate_time",
+            self._attention_time.attn_kda_gate_time,
+        )
+
+    @property
+    def attn_kda_prefill_time(self) -> float:
+        """Kimi-K3 KDA chunked prefill time (aggregated across layers)."""
+        return self._scaled_time_attr_value(
+            "attn_kda_prefill_time",
+            self._attention_time.attn_kda_prefill_time,
+        )
+
+    @property
+    def attn_kda_decode_time(self) -> float:
+        """Kimi-K3 KDA recurrent decode time (aggregated across layers)."""
+        return self._scaled_time_attr_value(
+            "attn_kda_decode_time",
+            self._attention_time.attn_kda_decode_time,
+        )
+
+    @property
+    def attn_kda_state_save_time(self) -> float:
+        """Kimi-K3 KDA recurrent state write time (aggregated across layers)."""
+        return self._scaled_time_attr_value(
+            "attn_kda_state_save_time",
+            self._attention_time.attn_kda_state_save_time,
+        )
+
+    @property
+    def attn_kda_o_proj_time(self) -> float:
+        """Kimi-K3 KDA output projection time (aggregated across layers)."""
+        return self._scaled_time_attr_value(
+            "attn_kda_o_proj_time",
+            self._attention_time.attn_kda_o_proj_time,
         )
 
     @property

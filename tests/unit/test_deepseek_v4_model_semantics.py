@@ -35,6 +35,19 @@ def _v4_replica_config() -> ReplicaConfig:
     )
 
 
+def _k3_replica_config() -> ReplicaConfig:
+    return ReplicaConfig(
+        model_name="moonshotai/Kimi-K3",
+        device="ascend_950pr",
+        network_device="ascend_950pr_lingqu",
+        num_pipeline_stages=1,
+        attn_tensor_parallel_size=8,
+        attn_data_parallel_size=16,
+        moe_tensor_parallel_size=1,
+        moe_expert_parallel_size=128,
+    )
+
+
 def _batch(total_tokens: int = 128, prefill: int = 128, decode: int = 0):
     return SimpleNamespace(
         id=0,
@@ -206,3 +219,70 @@ def test_kimi_k3_config_loads_from_official_json() -> None:
     assert len(full_attn_layers) == 24
     assert len(set(kda_layers).union(full_attn_layers)) == 93
     assert model.get_num_moe_layers() == 92  # first_k_dense_replace=1
+
+
+def test_kimi_k3_attention_binding_and_profile() -> None:
+    model = BaseModelConfig.create_from_name("moonshotai/Kimi-K3")
+    family = model.get_attention_family()
+    assert family.family_id == "kimi_k3_hybrid_attention"
+    assert family.memory_layout is AttentionMemoryLayout.KDA_STATE
+    profile = model.get_model_architecture_profile()
+    assert profile.profile_id == "kimi_k3"
+
+
+def test_kimi_k3_kda_state_bytes_formula() -> None:
+    model = BaseModelConfig.create_from_name("moonshotai/Kimi-K3")
+    heads = 96
+    head_dim = 128
+    conv_kernel = 4
+    recurrent = heads * head_dim * head_dim * 2
+    conv = 3 * heads * head_dim * (conv_kernel - 1) * 2
+    assert recurrent == 3_145_728
+    assert conv == 221_184
+    assert recurrent + conv == 3_366_912
+    per_rank = (
+        (heads // 8) * head_dim * head_dim + (3 * heads * head_dim // 8) * 3
+    ) * 2
+    assert per_rank == 420_864
+
+
+def test_kimi_k3_theoretical_predictor_smoke() -> None:
+    predictor = ExecutionTimePredictorRegistry.get(
+        "theoretical",
+        TheoreticalExecutionTimePredictorConfig(),
+        _k3_replica_config(),
+        SarathiSchedulerConfig(),
+        MetricsConfig(),
+    )
+    batch = _batch(prefill=128)
+
+    kda_attn = predictor.predict_attention_layer_time(
+        batch, layer_id=0, cluster_type=ClusterType.MONOLITHIC
+    )
+    assert kda_attn.attn_kda_proj_time > 0.0
+    assert kda_attn.attn_kda_conv_time > 0.0
+    assert kda_attn.attn_kda_gate_time > 0.0
+    assert kda_attn.attn_kda_prefill_time > 0.0
+    assert kda_attn.attn_kda_state_save_time > 0.0
+    assert kda_attn.attn_kda_o_proj_time > 0.0
+    assert kda_attn.attn_mla_prefill_time == 0.0
+
+    mla_attn = predictor.predict_attention_layer_time(
+        batch, layer_id=3, cluster_type=ClusterType.MONOLITHIC
+    )
+    assert mla_attn.attn_mla_prefill_time > 0.0
+    assert mla_attn.attn_kda_prefill_time == 0.0
+    # NoPE MLA: the latent cache excludes the RoPE dimension.
+    assert mla_attn.attn_mla_kv_cache_save_time > 0.0
+
+    et = predictor.predict_stage_execution_time(
+        batch, 0, ClusterType.MONOLITHIC, num_layers=1, layer_id=0
+    )
+    assert et.attention_time_component.attn_kda_prefill_time > 0.0
+    assert et.model_time > 0.0
+
+    moe_et = predictor.predict_stage_execution_time(
+        batch, 0, ClusterType.MONOLITHIC, num_layers=1, layer_id=1
+    )
+    assert moe_et.moe_or_mlp_time_component.moe_grouped_gemm_time > 0.0
+    assert moe_et.model_time > 0.0

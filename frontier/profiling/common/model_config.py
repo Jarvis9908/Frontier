@@ -444,7 +444,8 @@ class ModelConfig:
                 _infer_share_expert_dim_from_hf_config(json_cfg)
             )
             model_config_dict['share_q_dim'] = json_cfg.get('share_q_dim')
-            model_config_dict['head_dim'] = json_cfg.get('head_dim')
+            if json_cfg.get('head_dim') is not None:
+                model_config_dict['head_dim'] = json_cfg.get('head_dim')
             for field_name in [
                 'use_mla',
                 'use_mfa',

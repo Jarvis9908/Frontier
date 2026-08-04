@@ -40,6 +40,9 @@ class PrecisionType(Enum):
             "half": "fp16",
             "bfloat16": "bf16",
             "fbgemm_fp8": "fp8",
+            "mxfp4": "fp4",
+            "mxfp4-pack-quantized": "fp4",
+            "compressed-tensors": "fp4",
         }
         normalized = alias_map.get(normalized, normalized)
         try:

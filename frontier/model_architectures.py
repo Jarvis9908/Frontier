@@ -75,7 +75,7 @@ class LinearAttentionProfile:
 ArchitectureMatcher = Callable[[Any], bool]
 StructuralPredicate = Callable[[Any], bool]
 StructuralMessage = Callable[["ModelArchitectureProfile", Any], str]
-AttentionShapeLogKind = Literal["mla", "mfa", "sparse_mla_v4"]
+AttentionShapeLogKind = Literal["mla", "mfa", "sparse_mla_v4", "kda_hybrid"]
 
 
 @dataclass(frozen=True)
@@ -298,6 +298,41 @@ class ModelArchitectureProfile:
             match=match or _matches_deepseek_v4,
         )
 
+    @classmethod
+    def kimi_k3(
+        cls,
+        profile_id: str = "kimi_k3",
+        match: ArchitectureMatcher | None = None,
+    ) -> "ModelArchitectureProfile":
+        """Kimi-K3: KDA linear attention + Gated MLA + Latent MoE.
+
+        Attention is a per-layer hybrid: 69 KDA layers (recurrent state) and
+        24 Gated MLA layers (latent block cache). FFN is Latent MoE with
+        expert-parallel all-to-all and MXFP4 expert weights.
+        """
+        return cls(
+            profile_id=profile_id,
+            display_name="Kimi-K3 (KDA + Gated MLA + Latent MoE)",
+            linear_attention=LinearAttentionProfile(
+                sharded_impl=LinearAttentionImplementation.GENERIC,
+                sharded_ops=(
+                    "attn_pre_proj",
+                    "attn_rope",
+                    "attn_post_proj",
+                ),
+            ),
+            expert_parallel_collective=ExpertParallelCollective.ALLTOALL,
+            attention_shape_log_kind="kda_hybrid",
+            always_supports_share_expert=True,
+            counts_share_expert_param_memory=True,
+            structural_requirements=(
+                *_moe_share_expert_requirements(),
+                _requires_attention_family("kimi_k3_hybrid_attention"),
+                _requires_linear_attn_config(),
+            ),
+            match=match or _matches_kimi_k3,
+        )
+
     def validate_structural_requirements(self, config: Any) -> None:
         """Validate profile-owned structural requirements against a config."""
 
@@ -307,6 +342,10 @@ class ModelArchitectureProfile:
             _requires_attention_family("latent_mla_attention").validate(self, config)
         elif self.attention_shape_log_kind == "sparse_mla_v4":
             _requires_attention_family("sparse_mla_v4_attention").validate(
+                self, config
+            )
+        elif self.attention_shape_log_kind == "kda_hybrid":
+            _requires_attention_family("kimi_k3_hybrid_attention").validate(
                 self, config
             )
 
@@ -451,6 +490,29 @@ def _requires_compress_ratios() -> StructuralRequirement:
     )
 
 
+def _requires_linear_attn_config() -> StructuralRequirement:
+    def predicate(config: Any) -> bool:
+        linear_attn_config = getattr(config, "linear_attn_config", None)
+        return bool(
+            linear_attn_config
+            and linear_attn_config.get("kda_layers")
+            and linear_attn_config.get("full_attn_layers")
+        )
+
+    def message(profile: ModelArchitectureProfile, config: Any) -> str:
+        return (
+            f"{profile.display_name} profile {profile.profile_id} requires "
+            "linear_attn_config with kda_layers and full_attn_layers. "
+            f"Model: {_model_identifier(config)}"
+        )
+
+    return StructuralRequirement(
+        name="requires_linear_attn_config",
+        predicate=predicate,
+        message=message,
+    )
+
+
 def _normalized_attr(config: Any, attr_name: str) -> str:
     return str(getattr(config, attr_name, None) or "").lower()
 
@@ -471,6 +533,10 @@ def _matches_deepseek_v3(config: Any) -> bool:
 
 def _matches_deepseek_v4(config: Any) -> bool:
     return _normalized_attr(config, "model_type") == "deepseek_v4"
+
+
+def _matches_kimi_k3(config: Any) -> bool:
+    return _normalized_attr(config, "model_type") == "kimi_k3"
 
 
 class ModelArchitectureRegistry:
@@ -512,6 +578,7 @@ MODEL_ARCHITECTURE_REGISTRY = ModelArchitectureRegistry()
 for _profile in (
     ModelArchitectureProfile.deepseek_v3(),
     ModelArchitectureProfile.deepseek_v4(),
+    ModelArchitectureProfile.kimi_k3(),
     ModelArchitectureProfile.step3_text(),
     ModelArchitectureProfile.step2_mini(),
     ModelArchitectureProfile.generic(),
