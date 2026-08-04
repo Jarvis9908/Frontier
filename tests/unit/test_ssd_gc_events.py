@@ -69,15 +69,26 @@ class _FakeReplicaScheduler:
     def release_ssd_io_slot(self, domain_id, direction):
         self.released_slots.append((domain_id, direction))
 
-    def on_multi_level_cache_store_complete(self, hashes, tier, domain_id, time=None):
-        self.store_complete_calls.append((hashes, tier, domain_id, time))
+    def on_multi_level_cache_store_complete(
+        self, hashes, tier, domain_id, time=None, server_id=-1
+    ):
+        self.store_complete_calls.append(
+            (hashes, tier, domain_id, time, server_id)
+        )
         return []
 
     def on_multi_level_cache_load_segment_start(
-        self, hashes, tier, segment, domain_id=0, layer_id=None, num_layers=1
+        self,
+        hashes,
+        tier,
+        segment,
+        domain_id=0,
+        layer_id=None,
+        num_layers=1,
+        server_id=-1,
     ):
         self.segment_starts.append(
-            (hashes, tier, segment, domain_id, layer_id, num_layers)
+            (hashes, tier, segment, domain_id, layer_id, num_layers, server_id)
         )
 
     def on_multi_level_cache_load_segment_end(self, **kwargs):

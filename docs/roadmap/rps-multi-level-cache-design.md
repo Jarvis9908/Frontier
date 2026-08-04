@@ -1,6 +1,6 @@
 # RPS（远端池化存储）多级 KV Cache 设计规格与实施路线图
 
-> 状态：设计稿（待评审）
+> 状态：已实现（M0–M6 完成，2026-08-04；端到端验收见第 10 节）
 > 适用范围：`co-location`（MONOLITHIC）+ `vllm_v1` replica scheduler +
 > `enable_prefix_caching=True` + `analytical` 多级缓存后端
 > 参考实现：LMCache `RemoteBackend` / L2 adapter / transfer channel（NIXL/RDMA）、
