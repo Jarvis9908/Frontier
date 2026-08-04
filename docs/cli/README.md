@@ -230,6 +230,29 @@ is `num_replicas=1` with `cache_domains_per_replica=<nodes>` and
 `cache_domain_assignment=session_hash`. Each GPU can only access its own
 machine's CPU/SSD pools; cross-domain copies are invisible (no remote tier).
 
+### DeepSeek-V3 x Ascend 950PR theoretical modeling
+
+The `theoretical` execution-time predictor (`--execution_time_predictor_config_type
+theoretical`) computes per-operator roofline times from device SKU specs and
+requires no profiling CSVs:
+
+```text
+t_op = max(FLOPs / (peak_tflops * compute_efficiency),
+           bytes / (hbm_bandwidth * bandwidth_efficiency))
+```
+
+Key flags: `--theoretical_execution_time_predictor_config_compute_efficiency`
+(default 0.35), `--theoretical_execution_time_predictor_config_bandwidth_efficiency`
+(default 0.8), `--theoretical_execution_time_predictor_config_precision`
+(`fp8` default / `bf16`). Device SKUs `ascend_950pr` (128 GB HBM, 1.6 TB/s,
+FP8 1 PFLOPS, BF16 500 TFLOPS) and node SKU `ascend_950pr_lingqu` (8 NPU/node)
+are registered. One-click recipe:
+
+```bash
+bash examples/architecture/co-location/offline/deepseek_v3_ascend_multinode_layerwise.sh
+python -m frontier.trace check  outputs/examples/co-location/offline/deepseek_v3_ascend_multinode_layerwise
+```
+
 ### Workload generation
 
 Synthetic fixed-length workload:
