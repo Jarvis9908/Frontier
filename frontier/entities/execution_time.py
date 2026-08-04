@@ -89,6 +89,14 @@ class ExecutionTime(BaseEntity):
         attn_mla_decode_q_latent_proj_time: float = 0.0,
         attn_mla_decode_time: float = 0.0,
         attn_mla_v_up_proj_time: float = 0.0,
+        attn_v4_mhc_time: float = 0.0,
+        attn_v4_indexer_time: float = 0.0,
+        attn_v4_compressor_time: float = 0.0,
+        attn_v4_swa_kv_cache_save_time: float = 0.0,
+        attn_v4_compressed_kv_cache_save_time: float = 0.0,
+        attn_v4_prefill_time: float = 0.0,
+        attn_v4_decode_time: float = 0.0,
+        attn_v4_o_proj_time: float = 0.0,
         attention_operator_times: AttentionOperatorTimes | None = None,
         communication_operator_times: CommunicationOperatorTimes | None = None,
         mlp_operator_times: MLPOperatorTimes | None = None,
@@ -254,6 +262,29 @@ class ExecutionTime(BaseEntity):
             "attn_mla_v_up_proj_time",
             attn_mla_v_up_proj_time,
         )
+        attn_v4_mhc_time = read_op_time_attr("attn_v4_mhc_time", attn_v4_mhc_time)
+        attn_v4_indexer_time = read_op_time_attr(
+            "attn_v4_indexer_time", attn_v4_indexer_time
+        )
+        attn_v4_compressor_time = read_op_time_attr(
+            "attn_v4_compressor_time", attn_v4_compressor_time
+        )
+        attn_v4_swa_kv_cache_save_time = read_op_time_attr(
+            "attn_v4_swa_kv_cache_save_time", attn_v4_swa_kv_cache_save_time
+        )
+        attn_v4_compressed_kv_cache_save_time = read_op_time_attr(
+            "attn_v4_compressed_kv_cache_save_time",
+            attn_v4_compressed_kv_cache_save_time,
+        )
+        attn_v4_prefill_time = read_op_time_attr(
+            "attn_v4_prefill_time", attn_v4_prefill_time
+        )
+        attn_v4_decode_time = read_op_time_attr(
+            "attn_v4_decode_time", attn_v4_decode_time
+        )
+        attn_v4_o_proj_time = read_op_time_attr(
+            "attn_v4_o_proj_time", attn_v4_o_proj_time
+        )
         expert_parallel_alltoall_time = read_op_time_attr(
             "expert_parallel_alltoall_time",
             0.0,
@@ -289,6 +320,16 @@ class ExecutionTime(BaseEntity):
             attn_mla_decode_q_latent_proj_time=attn_mla_decode_q_latent_proj_time,
             attn_mla_decode_time=attn_mla_decode_time,
             attn_mla_v_up_proj_time=attn_mla_v_up_proj_time,
+            attn_v4_mhc_time=attn_v4_mhc_time,
+            attn_v4_indexer_time=attn_v4_indexer_time,
+            attn_v4_compressor_time=attn_v4_compressor_time,
+            attn_v4_swa_kv_cache_save_time=attn_v4_swa_kv_cache_save_time,
+            attn_v4_compressed_kv_cache_save_time=(
+                attn_v4_compressed_kv_cache_save_time
+            ),
+            attn_v4_prefill_time=attn_v4_prefill_time,
+            attn_v4_decode_time=attn_v4_decode_time,
+            attn_v4_o_proj_time=attn_v4_o_proj_time,
             attn_norm_time=attn_norm_time,
             operator_times=attention_operator_times,
         )
@@ -368,6 +409,16 @@ class ExecutionTime(BaseEntity):
         self._attn_mla_decode_q_latent_proj_time = attn_mla_decode_q_latent_proj_time
         self._attn_mla_decode_time = attn_mla_decode_time
         self._attn_mla_v_up_proj_time = attn_mla_v_up_proj_time
+        self._attn_v4_mhc_time = attn_v4_mhc_time
+        self._attn_v4_indexer_time = attn_v4_indexer_time
+        self._attn_v4_compressor_time = attn_v4_compressor_time
+        self._attn_v4_swa_kv_cache_save_time = attn_v4_swa_kv_cache_save_time
+        self._attn_v4_compressed_kv_cache_save_time = (
+            attn_v4_compressed_kv_cache_save_time
+        )
+        self._attn_v4_prefill_time = attn_v4_prefill_time
+        self._attn_v4_decode_time = attn_v4_decode_time
+        self._attn_v4_o_proj_time = attn_v4_o_proj_time
         self._attention_layer_pre_proj_execution_time = attention_layer_pre_proj_execution_time
         self._attention_layer_post_proj_execution_time = attention_layer_post_proj_execution_time
         self._mlp_layer_up_proj_execution_time = mlp_layer_up_proj_execution_time
@@ -1106,6 +1157,70 @@ class ExecutionTime(BaseEntity):
         return self._scaled_time_attr_value(
             "attn_mla_v_up_proj_time",
             self._attention_time.attn_mla_v_up_proj_time,
+        )
+
+    @property
+    def attn_v4_mhc_time(self) -> float:
+        """DeepSeek-V4 mHC mix time (aggregated across all layers)."""
+        return self._scaled_time_attr_value(
+            "attn_v4_mhc_time",
+            self._attention_time.attn_v4_mhc_time,
+        )
+
+    @property
+    def attn_v4_indexer_time(self) -> float:
+        """DeepSeek-V4 C4 indexer time (aggregated across all layers)."""
+        return self._scaled_time_attr_value(
+            "attn_v4_indexer_time",
+            self._attention_time.attn_v4_indexer_time,
+        )
+
+    @property
+    def attn_v4_compressor_time(self) -> float:
+        """DeepSeek-V4 compressor time (aggregated across all layers)."""
+        return self._scaled_time_attr_value(
+            "attn_v4_compressor_time",
+            self._attention_time.attn_v4_compressor_time,
+        )
+
+    @property
+    def attn_v4_swa_kv_cache_save_time(self) -> float:
+        """DeepSeek-V4 SWA KV write time (aggregated across all layers)."""
+        return self._scaled_time_attr_value(
+            "attn_v4_swa_kv_cache_save_time",
+            self._attention_time.attn_v4_swa_kv_cache_save_time,
+        )
+
+    @property
+    def attn_v4_compressed_kv_cache_save_time(self) -> float:
+        """DeepSeek-V4 compressed KV write time (aggregated across all layers)."""
+        return self._scaled_time_attr_value(
+            "attn_v4_compressed_kv_cache_save_time",
+            self._attention_time.attn_v4_compressed_kv_cache_save_time,
+        )
+
+    @property
+    def attn_v4_prefill_time(self) -> float:
+        """DeepSeek-V4 sparse attention prefill time (aggregated across layers)."""
+        return self._scaled_time_attr_value(
+            "attn_v4_prefill_time",
+            self._attention_time.attn_v4_prefill_time,
+        )
+
+    @property
+    def attn_v4_decode_time(self) -> float:
+        """DeepSeek-V4 sparse attention decode time (aggregated across layers)."""
+        return self._scaled_time_attr_value(
+            "attn_v4_decode_time",
+            self._attention_time.attn_v4_decode_time,
+        )
+
+    @property
+    def attn_v4_o_proj_time(self) -> float:
+        """DeepSeek-V4 grouped output projection time (aggregated across layers)."""
+        return self._scaled_time_attr_value(
+            "attn_v4_o_proj_time",
+            self._attention_time.attn_v4_o_proj_time,
         )
 
     @property

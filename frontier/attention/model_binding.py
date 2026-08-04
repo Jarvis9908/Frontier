@@ -22,6 +22,18 @@ _UNKNOWN_EXOTIC_FIELD_MARKERS = (
     "dual_chunk_attention",
     "attention_chunk_size",
 )
+_V4_MODEL_TYPE_MARKERS = (
+    "deepseek_v4",
+    "deepseek_v4_pro",
+    "deepseek_v4_flash",
+)
+_V4_REQUIRED_FIELDS = (
+    "compress_ratios",
+    "head_dim",
+    "index_topk",
+    "o_groups",
+    "o_lora_rank",
+)
 _REQUIRED_MLA_FIELDS = (
     "kv_lora_rank",
     "qk_nope_head_dim",
@@ -64,6 +76,24 @@ def _has_dsa_marker(config: Any) -> bool:
     if any(marker in model_type for marker in _DSA_MODEL_TYPE_MARKERS):
         return True
     return any(_has_truthy_attr(config, marker) for marker in _DSA_FIELD_MARKERS)
+
+
+def _has_v4_marker(config: Any) -> bool:
+    model_type = _model_type(config)
+    return any(marker in model_type for marker in _V4_MODEL_TYPE_MARKERS)
+
+
+def _validate_v4_fields(config: Any) -> None:
+    missing = [
+        field_name
+        for field_name in _V4_REQUIRED_FIELDS
+        if _get_attr(config, field_name, None) is None
+    ]
+    if missing:
+        raise ValueError(
+            "DeepSeek-V4 sparse-MLA attention binding requires fields: "
+            f"{missing}"
+        )
 
 
 def _unknown_exotic_fields(config: Any) -> list[str]:
@@ -128,6 +158,15 @@ def bind_attention_family(config: Any) -> AttentionFamilyBinding:
             variant_id="dsa",
             frozen=True,
             reason="DSA marker detected; truth backend remains frozen",
+        )
+
+    if _has_v4_marker(config):
+        _validate_v4_fields(config)
+        return AttentionFamilyBinding(
+            family_id="sparse_mla_v4_attention",
+            variant_id="sparse_mla_v4",
+            frozen=False,
+            reason="deepseek_v4 model_type with compress_ratios/head_dim",
         )
 
     if bool(_get_attr(config, "use_mla", False)) and bool(

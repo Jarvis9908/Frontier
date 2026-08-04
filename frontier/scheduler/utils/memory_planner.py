@@ -160,6 +160,9 @@ class MemoryPlanner:
             ).lower()
             if quant_method == "fp8":
                 return 1.0
+            if quant_method == "mxfp4":
+                # MXFP4 E2M1 payload + UE8M0 scale (1 byte / 32 elements).
+                return 0.5 + 1.0 / 32.0
         return 2.0
 
     def get_parameter_memory_per_device_bytes(self) -> int:

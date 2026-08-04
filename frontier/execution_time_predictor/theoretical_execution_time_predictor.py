@@ -85,6 +85,14 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
         "attn_mla_decode_q_latent_proj_time",
         "attn_mla_decode_time",
         "attn_mla_v_up_proj_time",
+        "attn_v4_mhc_time",
+        "attn_v4_indexer_time",
+        "attn_v4_compressor_time",
+        "attn_v4_swa_kv_cache_save_time",
+        "attn_v4_compressed_kv_cache_save_time",
+        "attn_v4_prefill_time",
+        "attn_v4_decode_time",
+        "attn_v4_o_proj_time",
     )
 
     def __init__(
@@ -126,12 +134,17 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
         device = replica_config.device_config
         self._fp16_tflops = float(getattr(device, "fp16_tflops", 0) or 0)
         self._fp8_tflops = float(getattr(device, "fp8_tflops", 0) or 0)
+        self._fp4_tflops = float(getattr(device, "fp4_tflops", 0) or 0)
         self._hbm_bandwidth_gbps = float(
             getattr(device, "hbm_bandwidth_gbps", 0) or 0
         )
         self._use_fp8 = self._precision == "fp8" and self._fp8_tflops > 0
         self._gemm_tflops = self._fp8_tflops if self._use_fp8 else self._fp16_tflops
         self._bytes_per_elem = 1.0 if self._use_fp8 else 2.0
+        # MXFP4 (E2M1 + UE8M0 scale): 0.5 B payload plus 1 scale byte per
+        # 32-element block (configurable default matching Kimi-K3/V4 experts).
+        self._mxfp4_scale_bytes_per_elem = 1.0 / 32.0
+        self._expert_bytes_per_elem = 0.5 + self._mxfp4_scale_bytes_per_elem
         if self._gemm_tflops <= 0 or self._hbm_bandwidth_gbps <= 0:
             raise ValueError(
                 "TheoreticalExecutionTimePredictor requires a device SKU with "
@@ -208,6 +221,9 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
         cluster_type: ClusterType,
     ) -> AttentionTime:
         model = self._model_config
+        family_id = model.get_attention_family().family_id
+        if family_id == "sparse_mla_v4_attention":
+            return self._predict_v4_attention_time(batch, layer_id)
         if getattr(model, "use_mla", False):
             return self._predict_mla_attention_time(batch)
 
@@ -236,6 +252,146 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
                 tokens * hidden * self._kv_cache_dtype_bytes
             ),
             attn_norm_time=norm,
+        )
+
+    def _predict_v4_attention_time(
+        self, batch: Batch, layer_id: int
+    ) -> AttentionTime:
+        """DeepSeek-V4 sparse-MLA layer roofline (per-layer formula set)."""
+        model = self._model_config
+        hidden = int(model.embedding_dim)
+        heads = max(1, int(model.num_q_heads))
+        head_dim = int(model.get_head_dim())
+        q_lora = int(getattr(model, "q_lora_rank", 0) or 0)
+        o_lora = int(getattr(model, "o_lora_rank", 0) or 0)
+        o_groups = max(1, int(getattr(model, "o_groups", 1) or 1))
+        hc_mult = max(1, int(getattr(model, "hc_mult", 1) or 1))
+        window = int(getattr(model, "sliding_window", 128) or 128)
+        index_topk = int(getattr(model, "index_topk", 0) or 0)
+        index_width = int(
+            getattr(model, "index_n_heads", 0) or 0
+        ) * int(getattr(model, "index_head_dim", 0) or 0)
+        ratio = model.get_compress_ratio(layer_id)
+        layer_type = model.get_v4_layer_type(layer_id)
+        attn_tp = max(1, int(self._replica_config.attn_tensor_parallel_size))
+        local_heads = max(1, heads // attn_tp)
+
+        tokens = self._tokens(batch)
+        prefill, decode = self._prefill_decode_tokens(batch)
+        if tokens == 0:
+            return AttentionTime()
+
+        # Effective attention read set per query token: SWA window + topk
+        # compressed entries (C4 uses the indexer topk; C128 uses the same
+        # index_topk until an official per-layer topk field is present).
+        if layer_type == "c4":
+            local_window = 8
+            topk = index_topk
+        elif layer_type == "c128":
+            local_window = window
+            topk = index_topk
+        else:
+            local_window = window
+            topk = 0
+        read_keys = local_window + topk
+
+        # mHC pre/post mix (small GEMMs, FP8).
+        mhc_flops = 2 * tokens * hidden * (hc_mult * hc_mult + 2 * hc_mult)
+        mhc_bytes = (
+            tokens * (hc_mult * hidden + hc_mult * hc_mult + 2 * hc_mult)
+        ) * self._bytes_per_elem
+        mhc_time = self._op_ms(mhc_flops, mhc_bytes)
+
+        # fused wqa/wkv (replicated per rank): H -> q_lora + head_dim.
+        fused_flops = 2 * tokens * hidden * (q_lora + head_dim)
+        fused_bytes = (
+            tokens * (hidden + q_lora + head_dim)
+        ) * self._bytes_per_elem
+        fused_time = self._op_ms(fused_flops, fused_bytes)
+
+        # wq_b (TP-sharded): q_lora -> heads * head_dim.
+        wq_b_flops = 2 * tokens * q_lora * (heads * head_dim // attn_tp)
+        wq_b_bytes = (
+            tokens * (q_lora + local_heads * head_dim)
+        ) * self._bytes_per_elem
+        wq_b_time = self._op_ms(wq_b_flops, wq_b_bytes)
+
+        # Indexer (C4 only): weights_proj + topk selection.
+        if layer_type == "c4" and index_width > 0:
+            indexer_flops = 2 * tokens * hidden * index_width
+            indexer_bytes = (
+                tokens * (hidden + index_width) * self._bytes_per_elem
+                + tokens * index_topk * 4
+            )
+            indexer_time = self._op_ms(indexer_flops, indexer_bytes)
+        else:
+            indexer_time = 0.0
+
+        # Compressor (ratio > 1): fused_wkv_wgate H -> 2*coff*head_dim.
+        if ratio > 1:
+            coff = 2 if ratio == 4 else 1
+            compressor_ge_mms = 2 if ratio == 4 else 1
+            compressor_flops = (
+                2 * tokens * hidden * (2 * coff * head_dim) * compressor_ge_mms
+            )
+            compressor_bytes = (
+                tokens
+                * (hidden + 2 * coff * head_dim)
+                * self._bytes_per_elem
+                * compressor_ge_mms
+            )
+            compressor_time = self._op_ms(compressor_flops, compressor_bytes)
+        else:
+            compressor_time = 0.0
+
+        # KV cache writes: 584 B/token SWA + 584 B per compressed group.
+        swa_save = self._memory_ms(tokens * 584.0)
+        compressed_save = (
+            self._memory_ms((tokens // ratio) * 584.0) if ratio > 1 else 0.0
+        )
+
+        # Sparse attention kernels (BF16 attention path).
+        prefill_seq = max(1, prefill)
+        v4_prefill = (
+            self._op_ms(
+                2 * prefill * prefill_seq * local_heads * head_dim * read_keys,
+                prefill * prefill_seq * read_keys * 584.0,
+                tflops=self._attn_tflops,
+            )
+            if prefill > 0
+            else 0.0
+        )
+        v4_decode = (
+            self._op_ms(
+                2 * decode * local_heads * head_dim * read_keys,
+                decode * read_keys * 584.0,
+                tflops=self._attn_tflops,
+            )
+            if decode > 0
+            else 0.0
+        )
+
+        # Grouped output projection: wo_a (heads*head_dim/groups ->
+        # groups*o_lora) then wo_b (groups*o_lora -> H), TP-sharded.
+        wo_a_flops = 2 * tokens * heads * head_dim * o_lora // attn_tp
+        wo_b_flops = 2 * tokens * (o_groups * o_lora // attn_tp) * hidden
+        o_proj_bytes = (
+            tokens * (local_heads * head_dim + hidden)
+        ) * self._bytes_per_elem
+        o_proj_time = self._op_ms(wo_a_flops + wo_b_flops, o_proj_bytes)
+
+        norm = self._memory_ms(2 * tokens * hidden * 2.0)
+
+        return AttentionTime(
+            attn_norm_time=norm,
+            attn_v4_mhc_time=mhc_time,
+            attn_v4_indexer_time=indexer_time,
+            attn_v4_compressor_time=compressor_time + fused_time + wq_b_time,
+            attn_v4_swa_kv_cache_save_time=swa_save,
+            attn_v4_compressed_kv_cache_save_time=compressed_save,
+            attn_v4_prefill_time=v4_prefill,
+            attn_v4_decode_time=v4_decode,
+            attn_v4_o_proj_time=o_proj_time,
         )
 
     def _predict_mla_attention_time(self, batch: Batch) -> AttentionTime:
@@ -407,6 +563,16 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
         ep_size = max(1, int(self._replica_config.moe_expert_parallel_size))
         local_experts = max(1, num_experts // ep_size)
         tokens = self._tokens(batch_or_group)
+        expert_dtype = str(getattr(model, "expert_dtype", "") or "").lower()
+        use_fp4_experts = expert_dtype == "fp4" and self._fp4_tflops > 0
+        expert_tflops = (
+            self._fp4_tflops if use_fp4_experts else self._gemm_tflops
+        )
+        expert_bytes_per_elem = (
+            self._expert_bytes_per_elem
+            if use_fp4_experts
+            else self._bytes_per_elem
+        )
 
         # Gating linear (BF16, router replicated): h -> num_experts.
         gating_linear = (
@@ -437,7 +603,7 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
             grouped_bytes = sum(
                 count
                 * (3 * moe_intermediate * hidden + 3 * moe_intermediate)
-                * self._bytes_per_elem
+                * expert_bytes_per_elem
                 for count in expert_tokens.values()
             )
         else:
@@ -455,9 +621,11 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
                 local_experts
                 * tokens_per_expert
                 * (3 * moe_intermediate * hidden + 3 * moe_intermediate)
-                * self._bytes_per_elem
+                * expert_bytes_per_elem
             )
-        grouped_gemm = self._op_ms(grouped_flops, grouped_bytes)
+        grouped_gemm = self._op_ms(
+            grouped_flops, grouped_bytes, tflops=expert_tflops
+        )
 
         shuffling = self._memory_ms(tokens * hidden * 2.0 * 2) if tokens > 0 else 0.0
         norm = self._memory_ms(2 * tokens * hidden * 2.0) if tokens > 0 else 0.0
@@ -558,6 +726,20 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
             )
             fields["attn_mla_decode_time"] += attention_time.attn_mla_decode_time
             fields["attn_mla_v_up_proj_time"] += attention_time.attn_mla_v_up_proj_time
+            fields["attn_v4_mhc_time"] += attention_time.attn_v4_mhc_time
+            fields["attn_v4_indexer_time"] += attention_time.attn_v4_indexer_time
+            fields["attn_v4_compressor_time"] += (
+                attention_time.attn_v4_compressor_time
+            )
+            fields["attn_v4_swa_kv_cache_save_time"] += (
+                attention_time.attn_v4_swa_kv_cache_save_time
+            )
+            fields["attn_v4_compressed_kv_cache_save_time"] += (
+                attention_time.attn_v4_compressed_kv_cache_save_time
+            )
+            fields["attn_v4_prefill_time"] += attention_time.attn_v4_prefill_time
+            fields["attn_v4_decode_time"] += attention_time.attn_v4_decode_time
+            fields["attn_v4_o_proj_time"] += attention_time.attn_v4_o_proj_time
 
             if include_moe:
                 moe_time = self.predict_moe_layer_time(

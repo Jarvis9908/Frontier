@@ -75,7 +75,7 @@ class LinearAttentionProfile:
 ArchitectureMatcher = Callable[[Any], bool]
 StructuralPredicate = Callable[[Any], bool]
 StructuralMessage = Callable[["ModelArchitectureProfile", Any], str]
-AttentionShapeLogKind = Literal["mla", "mfa"]
+AttentionShapeLogKind = Literal["mla", "mfa", "sparse_mla_v4"]
 
 
 @dataclass(frozen=True)
@@ -263,6 +263,41 @@ class ModelArchitectureProfile:
             match=match or _matches_deepseek_v3,
         )
 
+    @classmethod
+    def deepseek_v4(
+        cls,
+        profile_id: str = "deepseek_v4",
+        match: ArchitectureMatcher | None = None,
+    ) -> "ModelArchitectureProfile":
+        """DeepSeek-V4-Pro: CSA/HCA sparse MLA + mHC + Mega-MoE.
+
+        Attention is the sparse-MLA family (indexer/compressor/SWA per layer),
+        FFN is shared-expert MoE with expert-parallel all-to-all, and expert
+        weights are MXFP4.
+        """
+        return cls(
+            profile_id=profile_id,
+            display_name="DeepSeek-V4 (Sparse-MLA + mHC + MoE)",
+            linear_attention=LinearAttentionProfile(
+                sharded_impl=LinearAttentionImplementation.GENERIC,
+                sharded_ops=(
+                    "attn_pre_proj",
+                    "attn_rope",
+                    "attn_post_proj",
+                ),
+            ),
+            expert_parallel_collective=ExpertParallelCollective.ALLTOALL,
+            attention_shape_log_kind="sparse_mla_v4",
+            always_supports_share_expert=True,
+            counts_share_expert_param_memory=True,
+            structural_requirements=(
+                *_moe_share_expert_requirements(),
+                _requires_attention_family("sparse_mla_v4_attention"),
+                _requires_compress_ratios(),
+            ),
+            match=match or _matches_deepseek_v4,
+        )
+
     def validate_structural_requirements(self, config: Any) -> None:
         """Validate profile-owned structural requirements against a config."""
 
@@ -270,6 +305,10 @@ class ModelArchitectureProfile:
             requirement.validate(self, config)
         if self.attention_shape_log_kind == "mla":
             _requires_attention_family("latent_mla_attention").validate(self, config)
+        elif self.attention_shape_log_kind == "sparse_mla_v4":
+            _requires_attention_family("sparse_mla_v4_attention").validate(
+                self, config
+            )
 
     def supports_share_expert(self, config: Any) -> bool:
         """Return whether this architecture exposes a shared expert FFN path."""
@@ -393,6 +432,25 @@ def _requires_step3_mfa_attention_contract() -> StructuralRequirement:
     )
 
 
+def _requires_compress_ratios() -> StructuralRequirement:
+    def predicate(config: Any) -> bool:
+        compress_ratios = getattr(config, "compress_ratios", None)
+        return bool(compress_ratios)
+
+    def message(profile: ModelArchitectureProfile, config: Any) -> str:
+        return (
+            f"{profile.display_name} profile {profile.profile_id} requires "
+            "compress_ratios. "
+            f"Model: {_model_identifier(config)}"
+        )
+
+    return StructuralRequirement(
+        name="requires_compress_ratios",
+        predicate=predicate,
+        message=message,
+    )
+
+
 def _normalized_attr(config: Any, attr_name: str) -> str:
     return str(getattr(config, attr_name, None) or "").lower()
 
@@ -409,6 +467,10 @@ def _matches_step3_text(config: Any) -> bool:
 
 def _matches_deepseek_v3(config: Any) -> bool:
     return _normalized_attr(config, "model_type") == "deepseek_v3"
+
+
+def _matches_deepseek_v4(config: Any) -> bool:
+    return _normalized_attr(config, "model_type") == "deepseek_v4"
 
 
 class ModelArchitectureRegistry:
@@ -449,6 +511,7 @@ class ModelArchitectureRegistry:
 MODEL_ARCHITECTURE_REGISTRY = ModelArchitectureRegistry()
 for _profile in (
     ModelArchitectureProfile.deepseek_v3(),
+    ModelArchitectureProfile.deepseek_v4(),
     ModelArchitectureProfile.step3_text(),
     ModelArchitectureProfile.step2_mini(),
     ModelArchitectureProfile.generic(),

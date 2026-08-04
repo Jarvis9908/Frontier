@@ -8,6 +8,7 @@ from frontier.attention.families import (
     DENSE_ATTENTION_FAMILY,
     DSA_ATTENTION_FAMILY,
     LATENT_MLA_ATTENTION_FAMILY,
+    SPARSE_MLA_V4_ATTENTION_FAMILY,
     get_attention_family,
     iter_attention_families,
     iter_execution_enabled_families,
@@ -105,10 +106,12 @@ def test_attention_family_accessors_are_thin_registry_views() -> None:
         DENSE_ATTENTION_FAMILY,
         LATENT_MLA_ATTENTION_FAMILY,
         DSA_ATTENTION_FAMILY,
+        SPARSE_MLA_V4_ATTENTION_FAMILY,
     )
     assert tuple(iter_execution_enabled_families()) == (
         DENSE_ATTENTION_FAMILY,
         LATENT_MLA_ATTENTION_FAMILY,
+        SPARSE_MLA_V4_ATTENTION_FAMILY,
     )
 
 

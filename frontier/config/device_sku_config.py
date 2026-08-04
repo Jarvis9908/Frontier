@@ -13,6 +13,7 @@ class BaseDeviceSKUConfig(BaseFixedConfig):
     total_memory_gb: int
     # Theoretical-device fields: 0/None keep legacy behavior for existing SKUs.
     fp8_tflops: int = 0
+    fp4_tflops: int = 0
     hbm_bandwidth_gbps: float = 0.0
 
 
@@ -106,12 +107,14 @@ class Ascend950PRDeviceSKUConfig(BaseDeviceSKUConfig):
     Confirmed baseline (see docs/roadmap/deepseek-v3-ascend-950pr-simulation-design.md):
     - HBM: 128 GB, 1.6 TB/s (public HiBL 1.0 specs)
     - FP8: 1 PFLOPS (public specs)
+    - FP4: 2 PFLOPS (confirmed project setting)
     - BF16/FP16: 500 TFLOPS (confirmed project setting)
     Compute/bandwidth efficiency factors live in the theoretical predictor config.
     """
 
     fp16_tflops: int = 500
     fp8_tflops: int = 1000
+    fp4_tflops: int = 2000
     total_memory_gb: int = 128
     hbm_bandwidth_gbps: float = 1600.0
 

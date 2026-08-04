@@ -60,7 +60,7 @@ def test_theoretical_predictor_type_registered() -> None:
     )
     assert isinstance(config, TheoreticalExecutionTimePredictorConfig)
     assert config.compute_efficiency == 0.35
-    assert config.bandwidth_efficiency == 0.8
+    assert config.bandwidth_efficiency == 0.7
     assert config.precision == "fp8"
 
 

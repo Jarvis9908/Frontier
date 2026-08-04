@@ -43,6 +43,8 @@ class QuantizationConfig:
         normalized = str(quant_method).strip().lower()
         alias_map = {
             "fbgemm_fp8": "fp8",
+            "compressed-tensors": "mxfp4",
+            "mxfp4-pack-quantized": "mxfp4",
         }
         return alias_map.get(normalized, normalized)
 
@@ -51,7 +53,7 @@ class QuantizationConfig:
         self.quant_method = self._normalize_quant_method(self.quant_method)
 
         # Validate quant_method
-        valid_quant_methods = {None, "fp8"}
+        valid_quant_methods = {None, "fp8", "mxfp4"}
         if self.quant_method not in valid_quant_methods:
             raise ValueError(
                 f"Invalid quant_method '{self.quant_method}'. "
@@ -226,6 +228,8 @@ def _infer_share_expert_dim_from_hf_config(
         # DeepSeek-V2/V3 family: the shared expert FFN width is
         # moe_intermediate_size x n_shared_experts (vLLM DeepseekV2MLP semantics).
         n_shared_experts = cfg.get("n_shared_experts")
+        if n_shared_experts is None:
+            n_shared_experts = cfg.get("num_shared_experts")
         moe_intermediate_size = cfg.get("moe_intermediate_size")
         if (
             n_shared_experts is not None
@@ -344,6 +348,27 @@ class BaseModelConfig(BaseFixedConfig):
     qk_head_dim: Optional[int] = None
     v_head_dim: Optional[int] = None
 
+    # DeepSeek-V4 sparse-MLA fields (model_type == "deepseek_v4").
+    compress_ratios: Optional[List[int]] = None
+    index_topk: int = 0
+    index_n_heads: int = 0
+    index_head_dim: int = 0
+    hc_mult: int = 1
+    o_groups: int = 1
+    o_lora_rank: Optional[int] = None
+    sliding_window: Optional[int] = None
+    num_hash_layers: int = 0
+    expert_dtype: Optional[str] = None
+
+    # Kimi-K3 / hybrid linear-attention fields (model_type == "kimi_k3").
+    routed_expert_hidden_size: Optional[int] = None
+    attn_res_block_size: Optional[int] = None
+    mla_use_nope: bool = False
+    mla_use_output_gate: bool = False
+    latent_moe_use_norm: bool = False
+    linear_attn_config: Optional[Dict[str, Any]] = None
+    num_shared_experts: int = 0
+
     # Default model precision from model config (e.g., torch_dtype in HF config)
     torch_dtype: str = "float16"
 
@@ -387,6 +412,18 @@ class BaseModelConfig(BaseFixedConfig):
 
         if self.use_mla and self.use_mfa:
             raise ValueError("use_mla and use_mfa are mutually exclusive")
+
+        if self.expert_dtype is not None:
+            self.expert_dtype = str(self.expert_dtype).lower()
+
+        if self.compress_ratios is not None:
+            if len(self.compress_ratios) != self.num_layers:
+                raise ValueError(
+                    "compress_ratios must have one entry per layer "
+                    f"(num_layers={self.num_layers}), got {len(self.compress_ratios)}"
+                )
+            if any(int(ratio) < 0 for ratio in self.compress_ratios):
+                raise ValueError("compress_ratios entries must be non-negative")
 
         architecture_profile.validate_structural_requirements(self)
 
@@ -480,6 +517,60 @@ class BaseModelConfig(BaseFixedConfig):
         """Return runtime KV-cache head size."""
         family = self.get_attention_family()
         return family.resolve_runtime_head_size(self)
+
+    def get_compress_ratio(self, layer_id: int) -> int:
+        """Return the DeepSeek-V4 compression ratio for a layer (0 = SWA-only)."""
+        if self.compress_ratios is None:
+            return 0
+        if layer_id < 0 or layer_id >= len(self.compress_ratios):
+            raise ValueError(
+                f"layer_id {layer_id} out of range for compress_ratios "
+                f"(num_layers={len(self.compress_ratios)})"
+            )
+        return int(self.compress_ratios[layer_id])
+
+    def get_v4_layer_type(self, layer_id: int) -> str:
+        """Classify a DeepSeek-V4 layer: 'swa_only', 'c4', or 'c128'."""
+        ratio = self.get_compress_ratio(layer_id)
+        if ratio <= 1:
+            return "swa_only"
+        if ratio == 4:
+            return "c4"
+        if ratio == 128:
+            return "c128"
+        raise ValueError(f"Unsupported DeepSeek-V4 compress_ratio={ratio}")
+
+    def get_v4_kv_cache_bytes_per_block(
+        self, layer_id: int, block_size: int
+    ) -> float:
+        """Persisted KV bytes for one prefix block at one V4 layer.
+
+        vLLM fp8_ds_mla layout: every token stores 584 B raw KV in the SWA
+        paged cache; compressed layers additionally persist one 584 B entry
+        per ``compress_ratio`` tokens in the main paged KV cache.
+        """
+        ratio = self.get_compress_ratio(layer_id)
+        compressed_entries = block_size // ratio if ratio > 1 else 0
+        return 584.0 * (block_size + compressed_entries)
+
+    def get_v4_layer_type_counts(self) -> Dict[str, int]:
+        """Return {layer_type: count} across all DeepSeek-V4 layers."""
+        counts: Dict[str, int] = {"swa_only": 0, "c4": 0, "c128": 0}
+        for layer_id in range(self.num_layers):
+            counts[self.get_v4_layer_type(layer_id)] += 1
+        return counts
+
+    def is_kda_layer(self, layer_id: int) -> bool:
+        """Return whether a Kimi-K3 layer uses KDA linear attention."""
+        linear_attn_config = self.linear_attn_config or {}
+        kda_layers = linear_attn_config.get("kda_layers") or []
+        return (layer_id + 1) in {int(value) for value in kda_layers}
+
+    def is_full_attn_layer(self, layer_id: int) -> bool:
+        """Return whether a Kimi-K3 layer uses Gated MLA attention."""
+        linear_attn_config = self.linear_attn_config or {}
+        full_layers = linear_attn_config.get("full_attn_layers") or []
+        return (layer_id + 1) in {int(value) for value in full_layers}
 
     def get_qk_head_dim(self) -> int:
         """Return the full QK head dimension."""
@@ -616,6 +707,17 @@ class BaseModelConfig(BaseFixedConfig):
         with open(file_path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
 
+        # Kimi-K3 wraps the language backbone in ``text_config``. Flatten the
+        # text config so the generic loader sees the same required fields as
+        # any other language model, while preserving the outer model_type.
+        if str(cfg.get("model_type", "")).lower() == "kimi_k3" and isinstance(
+            cfg.get("text_config"), dict
+        ):
+            text_config = cfg["text_config"]
+            cfg = dict(cfg)
+            cfg.update(text_config)
+            cfg["model_type"] = "kimi_k3"
+
         # Required fields (fail fast)
         required = [
             ("num_hidden_layers", int),
@@ -657,7 +759,7 @@ class BaseModelConfig(BaseFixedConfig):
         activation = cls._map_activation(str(cfg["hidden_act"]))
         norm = cls._infer_norm(cfg)
         post_attn_norm = True if norm == NormType.RMS_NORM else False
-        use_gated_mlp = True if activation == ActivationType.SILU else False
+        use_gated_mlp = activation in (ActivationType.SILU, ActivationType.SITU)
 
         # Heuristics for bias and qkv bias with explicit override when keys exist
         use_bias = bool(cfg.get("use_bias", False))
@@ -743,6 +845,41 @@ class BaseModelConfig(BaseFixedConfig):
         if v_head_dim is not None:
             v_head_dim = int(v_head_dim)
 
+        # DeepSeek-V4 sparse-MLA structural fields.
+        compress_ratios = cfg.get("compress_ratios")
+        if compress_ratios is not None:
+            compress_ratios = [int(value) for value in compress_ratios]
+            # Official configs may append an extra entry for MTP layers
+            # (vLLM reads compress_ratios[layer_id] only for
+            # layer_id < num_hidden_layers). Trim to the transformer layers.
+            compress_ratios = compress_ratios[:num_layers]
+        index_topk = int(cfg.get("index_topk", 0) or 0)
+        index_n_heads = int(cfg.get("index_n_heads", 0) or 0)
+        index_head_dim = int(cfg.get("index_head_dim", 0) or 0)
+        hc_mult = int(cfg.get("hc_mult", 1) or 1)
+        o_groups = int(cfg.get("o_groups", 1) or 1)
+        o_lora_rank = cfg.get("o_lora_rank")
+        if o_lora_rank is not None:
+            o_lora_rank = int(o_lora_rank)
+        sliding_window = cfg.get("sliding_window")
+        if sliding_window is not None:
+            sliding_window = int(sliding_window)
+        num_hash_layers = int(cfg.get("num_hash_layers", 0) or 0)
+        expert_dtype = cfg.get("expert_dtype")
+        if expert_dtype is not None:
+            expert_dtype = str(expert_dtype).lower()
+
+        # Kimi-K3 hybrid linear-attention structural fields.
+        routed_expert_hidden_size = cfg.get("routed_expert_hidden_size")
+        if routed_expert_hidden_size is not None:
+            routed_expert_hidden_size = int(routed_expert_hidden_size)
+        attn_res_block_size = cfg.get("attn_res_block_size")
+        if attn_res_block_size is not None:
+            attn_res_block_size = int(attn_res_block_size)
+        linear_attn_config = cfg.get("linear_attn_config")
+        if linear_attn_config is not None:
+            linear_attn_config = dict(linear_attn_config)
+
         # Parse quantization configuration
         quant_config_dict = cfg.get("quantization_config")
         quantization_config = QuantizationConfig.from_dict(quant_config_dict)
@@ -784,6 +921,25 @@ class BaseModelConfig(BaseFixedConfig):
             qk_rope_head_dim=qk_rope_head_dim,
             qk_head_dim=qk_head_dim,
             v_head_dim=v_head_dim,
+            compress_ratios=compress_ratios,
+            index_topk=index_topk,
+            index_n_heads=index_n_heads,
+            index_head_dim=index_head_dim,
+            hc_mult=hc_mult,
+            o_groups=o_groups,
+            o_lora_rank=o_lora_rank,
+            sliding_window=sliding_window,
+            num_hash_layers=num_hash_layers,
+            expert_dtype=expert_dtype,
+            routed_expert_hidden_size=routed_expert_hidden_size,
+            attn_res_block_size=attn_res_block_size,
+            mla_use_nope=bool(cfg.get("mla_use_nope", False)),
+            mla_use_output_gate=bool(cfg.get("mla_use_output_gate", False)),
+            latent_moe_use_norm=bool(cfg.get("latent_moe_use_norm", False)),
+            linear_attn_config=linear_attn_config,
+            num_shared_experts=int(
+                cfg.get("num_shared_experts", cfg.get("n_shared_experts", 0) or 0)
+            ),
             torch_dtype=torch_dtype,
             quantization_config=quantization_config,
             fused_add_norm_capability=fused_add_norm_capability,
@@ -795,7 +951,12 @@ class BaseModelConfig(BaseFixedConfig):
 
         if is_moe:
             num_experts = moe_expert_count  # already validated
-            num_experts_per_tok = int(cfg.get("num_experts_per_tok", 0))
+            num_experts_per_tok = int(
+                cfg.get(
+                    "num_experts_per_tok",
+                    cfg.get("num_experts_per_token", 0) or 0,
+                )
+            )
             return MoEModelConfig(
                 **base_kwargs,
                 is_moe=True,
@@ -851,6 +1012,8 @@ class BaseModelConfig(BaseFixedConfig):
         a = act.lower()
         if a in {"silu", "swish"}:
             return ActivationType.SILU
+        if a == "situ":
+            return ActivationType.SITU
         if a.startswith("gelu") or a == "gelu":
             return ActivationType.GELU
         raise ValueError(f"Unsupported hidden_act '{act}' in HuggingFace config")

@@ -409,6 +409,16 @@ class AttentionTime:
     attn_mla_decode_time: float = 0.0
     attn_mla_v_up_proj_time: float = 0.0
 
+    # DeepSeek-V4 sparse-MLA physical operations.
+    attn_v4_mhc_time: float = 0.0
+    attn_v4_indexer_time: float = 0.0
+    attn_v4_compressor_time: float = 0.0
+    attn_v4_swa_kv_cache_save_time: float = 0.0
+    attn_v4_compressed_kv_cache_save_time: float = 0.0
+    attn_v4_prefill_time: float = 0.0
+    attn_v4_decode_time: float = 0.0
+    attn_v4_o_proj_time: float = 0.0
+
     # Normalization
     attn_norm_time: float = 0.0  # Layer norm before attention
 
@@ -433,6 +443,14 @@ class AttentionTime:
             + self.attn_mla_decode_q_latent_proj_time
             + self.attn_mla_decode_time
             + self.attn_mla_v_up_proj_time
+            + self.attn_v4_mhc_time
+            + self.attn_v4_indexer_time
+            + self.attn_v4_compressor_time
+            + self.attn_v4_swa_kv_cache_save_time
+            + self.attn_v4_compressed_kv_cache_save_time
+            + self.attn_v4_prefill_time
+            + self.attn_v4_decode_time
+            + self.attn_v4_o_proj_time
             + self.attn_norm_time
             # Step2Mini-specific operations (0.0 for non-Step2Mini models)
             + self.attn_inter_norm_time

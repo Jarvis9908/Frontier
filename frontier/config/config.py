@@ -2948,7 +2948,7 @@ class TheoreticalExecutionTimePredictorConfig(BaseExecutionTimePredictorConfig):
         metadata={"help": "Compute-side efficiency factor (effective = peak * factor)."},
     )
     bandwidth_efficiency: float = field(
-        default=0.8,
+        default=0.7,
         metadata={
             "help": "Bandwidth-side efficiency factor (effective = peak * factor)."
         },

@@ -48,6 +48,14 @@ def _latent_mla_runtime_head_size(config) -> int:
     )
 
 
+def _sparse_mla_v4_runtime_num_kv_heads(_config) -> int:
+    return 1
+
+
+def _sparse_mla_v4_runtime_head_size(config) -> int:
+    return _required_int_attr(config, "head_dim")
+
+
 DENSE_ATTENTION_FAMILY = AttentionFamilySpec(
     family_id="dense_attention",
     display_name="Dense-KV Attention",
@@ -217,11 +225,87 @@ DSA_ATTENTION_FAMILY = AttentionFamilySpec(
 )
 
 
+SPARSE_MLA_V4_ATTENTION_FAMILY = AttentionFamilySpec(
+    family_id="sparse_mla_v4_attention",
+    display_name="DeepSeek-V4 Sparse-MLA (CSA/HCA/SWA)",
+    supported_variants=("sparse_mla_v4",),
+    operators=(
+        AttentionOperatorSpec(
+            name="attn_v4_mhc",
+            role=AttentionOperatorRole.PROJECTION,
+            phases=_ALL_PHASES,
+            execution_time_attr="attn_v4_mhc_time",
+            resource_class=ResourceClass.COMP,
+            projection_ownership=ProjectionOwnership.INSIDE_ATTENTION_PHYSICAL_SCOPE,
+        ),
+        AttentionOperatorSpec(
+            name="attn_v4_indexer",
+            role=AttentionOperatorRole.PROJECTION,
+            phases=_ALL_PHASES,
+            execution_time_attr="attn_v4_indexer_time",
+            resource_class=ResourceClass.COMP,
+            projection_ownership=ProjectionOwnership.INSIDE_ATTENTION_PHYSICAL_SCOPE,
+        ),
+        AttentionOperatorSpec(
+            name="attn_v4_compressor",
+            role=AttentionOperatorRole.PROJECTION,
+            phases=_ALL_PHASES,
+            execution_time_attr="attn_v4_compressor_time",
+            resource_class=ResourceClass.COMP,
+            projection_ownership=ProjectionOwnership.INSIDE_ATTENTION_PHYSICAL_SCOPE,
+        ),
+        AttentionOperatorSpec(
+            name="attn_v4_swa_kv_cache_save",
+            role=AttentionOperatorRole.CACHE_WRITE,
+            phases=_ALL_PHASES,
+            execution_time_attr="attn_v4_swa_kv_cache_save_time",
+            resource_class=ResourceClass.MEMORY,
+        ),
+        AttentionOperatorSpec(
+            name="attn_v4_compressed_kv_cache_save",
+            role=AttentionOperatorRole.CACHE_WRITE,
+            phases=_ALL_PHASES,
+            execution_time_attr="attn_v4_compressed_kv_cache_save_time",
+            resource_class=ResourceClass.MEMORY,
+        ),
+        AttentionOperatorSpec(
+            name="attn_v4_prefill",
+            role=AttentionOperatorRole.PREFILL_KERNEL,
+            phases=_PREFILL_MIXED,
+            execution_time_attr="attn_v4_prefill_time",
+            resource_class=ResourceClass.COMP,
+        ),
+        AttentionOperatorSpec(
+            name="attn_v4_decode",
+            role=AttentionOperatorRole.DECODE_KERNEL,
+            phases=_DECODE_MIXED,
+            execution_time_attr="attn_v4_decode_time",
+            resource_class=ResourceClass.COMP,
+        ),
+        AttentionOperatorSpec(
+            name="attn_v4_o_proj",
+            role=AttentionOperatorRole.PROJECTION,
+            phases=_ALL_PHASES,
+            execution_time_attr="attn_v4_o_proj_time",
+            resource_class=ResourceClass.COMP,
+            projection_ownership=ProjectionOwnership.INSIDE_ATTENTION_PHYSICAL_SCOPE,
+        ),
+    ),
+    memory_layout=AttentionMemoryLayout.SPARSE_MLA_V4,
+    dense_compatible=False,
+    requires_runtime_kv_helpers=True,
+    kv_factor=1,
+    runtime_num_kv_heads_resolver=_sparse_mla_v4_runtime_num_kv_heads,
+    runtime_head_size_resolver=_sparse_mla_v4_runtime_head_size,
+)
+
+
 _ATTENTION_OPERATOR_REGISTRY = OperatorRegistry()
 for _family in (
     DENSE_ATTENTION_FAMILY,
     LATENT_MLA_ATTENTION_FAMILY,
     DSA_ATTENTION_FAMILY,
+    SPARSE_MLA_V4_ATTENTION_FAMILY,
 ):
     _ATTENTION_OPERATOR_REGISTRY.register(_family)
 

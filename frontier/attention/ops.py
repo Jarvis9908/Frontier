@@ -25,6 +25,8 @@ class AttentionMemoryLayout(Enum):
     DENSE_KV = "dense_kv"
     LATENT_MLA = "latent_mla"
     FROZEN_DSA = "frozen_dsa"
+    SPARSE_MLA_V4 = "sparse_mla_v4"
+    KDA_STATE = "kda_state"
 
 
 @dataclass(frozen=True)

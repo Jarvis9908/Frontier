@@ -66,6 +66,23 @@ class ModelConfig:
         qk_rope_head_dim: Optional[int] = None,
         qk_head_dim: Optional[int] = None,
         v_head_dim: Optional[int] = None,
+        compress_ratios: Optional[List[int]] = None,
+        index_topk: int = 0,
+        index_n_heads: int = 0,
+        index_head_dim: int = 0,
+        hc_mult: int = 1,
+        o_groups: int = 1,
+        o_lora_rank: Optional[int] = None,
+        sliding_window: Optional[int] = None,
+        num_hash_layers: int = 0,
+        expert_dtype: Optional[str] = None,
+        routed_expert_hidden_size: Optional[int] = None,
+        attn_res_block_size: Optional[int] = None,
+        mla_use_nope: bool = False,
+        mla_use_output_gate: bool = False,
+        latent_moe_use_norm: bool = False,
+        linear_attn_config: Optional[Dict[str, Any]] = None,
+        num_shared_experts: int = 0,
         # Quantization config for metadata tracking
         quantization_config: Optional[QuantizationConfig] = None,
         # Whether lm_head shares weights with embed_tokens (HF standard field)
@@ -134,6 +151,25 @@ class ModelConfig:
         self.qk_rope_head_dim = qk_rope_head_dim
         self.qk_head_dim = qk_head_dim
         self.v_head_dim = v_head_dim
+        self.compress_ratios = compress_ratios
+        self.index_topk = index_topk
+        self.index_n_heads = index_n_heads
+        self.index_head_dim = index_head_dim
+        self.hc_mult = hc_mult
+        self.o_groups = o_groups
+        self.o_lora_rank = o_lora_rank
+        self.sliding_window = sliding_window
+        self.num_hash_layers = num_hash_layers
+        self.expert_dtype = (
+            str(expert_dtype).lower() if expert_dtype is not None else None
+        )
+        self.routed_expert_hidden_size = routed_expert_hidden_size
+        self.attn_res_block_size = attn_res_block_size
+        self.mla_use_nope = bool(mla_use_nope)
+        self.mla_use_output_gate = bool(mla_use_output_gate)
+        self.latent_moe_use_norm = bool(latent_moe_use_norm)
+        self.linear_attn_config = linear_attn_config
+        self.num_shared_experts = num_shared_experts
 
         # Quantization config for metadata tracking
         if quantization_config is not None and not isinstance(
@@ -155,10 +191,10 @@ class ModelConfig:
             raise ValueError("use_mla and use_mfa are mutually exclusive")
 
         assert self.norm in ["layer_norm", "rms_norm"]
-        assert self.activation in ["gelu", "silu"]
+        assert self.activation in ["gelu", "silu", "situ"]
 
         if self.use_gated_mlp:
-            assert self.activation == "silu"
+            assert self.activation in ("silu", "situ")
         else:
             assert self.activation == "gelu"
 
@@ -226,6 +262,48 @@ class ModelConfig:
         if self._head_dim is not None:
             return self._head_dim
         return self.embedding_dim // self.num_q_heads
+
+    @property
+    def head_dim(self) -> Optional[int]:
+        """Explicit head dimension (None when computed from heads/hidden)."""
+        return self._head_dim
+
+    def get_compress_ratio(self, layer_id: int) -> int:
+        """DeepSeek-V4 per-layer compression ratio (0 = SWA-only)."""
+        if self.compress_ratios is None:
+            return 0
+        return int(self.compress_ratios[layer_id])
+
+    def get_v4_layer_type(self, layer_id: int) -> str:
+        """Classify a DeepSeek-V4 layer: 'swa_only', 'c4', or 'c128'."""
+        ratio = self.get_compress_ratio(layer_id)
+        if ratio <= 1:
+            return "swa_only"
+        if ratio == 4:
+            return "c4"
+        if ratio == 128:
+            return "c128"
+        raise ValueError(f"Unsupported DeepSeek-V4 compress_ratio={ratio}")
+
+    def get_v4_kv_cache_bytes_per_block(
+        self, layer_id: int, block_size: int
+    ) -> float:
+        """Persisted KV bytes for one prefix block at one V4 layer."""
+        ratio = self.get_compress_ratio(layer_id)
+        compressed_entries = block_size // ratio if ratio > 1 else 0
+        return 584.0 * (block_size + compressed_entries)
+
+    def is_kda_layer(self, layer_id: int) -> bool:
+        """Return whether a Kimi-K3 layer uses KDA linear attention."""
+        linear_attn_config = self.linear_attn_config or {}
+        kda_layers = linear_attn_config.get("kda_layers") or []
+        return (layer_id + 1) in {int(value) for value in kda_layers}
+
+    def is_full_attn_layer(self, layer_id: int) -> bool:
+        """Return whether a Kimi-K3 layer uses Gated MLA attention."""
+        linear_attn_config = self.linear_attn_config or {}
+        full_layers = linear_attn_config.get("full_attn_layers") or []
+        return (layer_id + 1) in {int(value) for value in full_layers}
 
     def get_attention_family(self):
         """Return the bound attention family for profiling runtime semantics."""
@@ -376,6 +454,23 @@ class ModelConfig:
                 'qk_rope_head_dim',
                 'qk_head_dim',
                 'v_head_dim',
+                'compress_ratios',
+                'index_topk',
+                'index_n_heads',
+                'index_head_dim',
+                'hc_mult',
+                'o_groups',
+                'o_lora_rank',
+                'sliding_window',
+                'num_hash_layers',
+                'expert_dtype',
+                'routed_expert_hidden_size',
+                'attn_res_block_size',
+                'mla_use_nope',
+                'mla_use_output_gate',
+                'latent_moe_use_norm',
+                'linear_attn_config',
+                'num_shared_experts',
             ]:
                 if field_name in json_cfg:
                     model_config_dict[field_name] = json_cfg[field_name]
