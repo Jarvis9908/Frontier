@@ -84,7 +84,9 @@ def test_moe_waiting_batch_resumes_with_prefill_sync_event() -> None:
     assert len(events) == 1
     event = events[0]
     assert isinstance(event, PrefillSyncEvent)
-    assert event.time == 6.0
+    # The resumed pre-MoE attention compute completes one stage execution
+    # time after the load became ready (6.0 + 0.07).
+    assert event.time == 6.0 + 0.07
     assert event._layer_id == 2
     assert event._sync_stage == "pre_moe"
     assert event._stage_execution_time == 0.07
@@ -124,3 +126,41 @@ def test_moe_registry_keeps_dense_and_moe_entries_separate() -> None:
     assert len(events) == 2
     kinds = sorted(type(e).__name__ for e in events)
     assert kinds == ["PrefillLayerEndEvent", "PrefillSyncEvent"]
+
+
+def test_dense_waiting_batch_resume_adds_layer_execution_time() -> None:
+    """Dense resume must fire at ready_time + C (completion), not ready_time."""
+    scheduler = _make_scheduler()
+    batch = SimpleNamespace(id=7, requests=[SimpleNamespace(id=1)])
+    plan = LayerwiseLoadPlan(
+        request_id=1,
+        cpu_hashes=["h1"],
+        ssd_hashes=[],
+        domain_id=0,
+        num_layers=4,
+        num_new_tokens=16,
+        pipeline_depth=2,
+        next_ssd_load_layer=4,
+        ssd_loaded_upto=3,
+    )
+    scheduler._layerwise_load_plans[1] = plan
+    scheduler.register_layerwise_waiting_batch(
+        batch,
+        layer_id=2,
+        stage_id=0,
+        num_layers=4,
+        layer_execution_time=0.07,
+        residual=0.0,
+        batch_stage=None,
+        is_last_stage=False,
+        cluster_type=ClusterType.MONOLITHIC,
+    )
+    plan.loaded_upto = 2
+    events = scheduler._resume_layerwise_waiting_batches(2, 6.0)
+    assert len(events) == 1
+    event = events[0]
+    assert type(event).__name__ == "PrefillLayerEndEvent"
+    # Load became ready at 6.0; the resumed layer's compute starts then and
+    # completes at 6.0 + layer_execution_time.
+    assert event.time == 6.0 + 0.07
+    assert event._layer_id == 2

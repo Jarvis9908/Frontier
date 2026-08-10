@@ -482,6 +482,39 @@ class VllmV1SchedulerConfig(BaseReplicaSchedulerConfig):
             "help": "Enable chunked prefill admission when waiting prefill requests exceed current token budget."
         },
     )
+    load_policy: str = field(
+        default="wait_only",
+        metadata={
+            "help": (
+                "Lower-tier KV load policy: 'wait_only' always waits for the "
+                "load; 'recompute_oracle' recomputes the full prompt when the "
+                "predicted load (including expected extreme GC stalls) "
+                "exceeds the cached-prefix compute (upper bound); "
+                "'recompute_observable' uses only the current GC busy state "
+                "(gc_free_at) for the prediction; 'layer_abort' aborts "
+                "remaining layer loads mid-transfer when the observed stall "
+                "exceeds the remaining recompute cost (sensitivity)."
+            ),
+            "choices": [
+                "wait_only",
+                "recompute_oracle",
+                "recompute_observable",
+                "layer_abort",
+            ],
+        },
+    )
+    load_policy_margin: float = field(
+        default=10.0,
+        metadata={
+            "help": (
+                "Recompute only when the predicted load time exceeds "
+                "load_policy_margin x the cached-prefix roofline compute "
+                "time. The margin guards against optimistic roofline compute "
+                "estimates that ignore scheduling overhead; sweep as "
+                "sensitivity in the SSD-GC study."
+            )
+        },
+    )
     enable_phase_aware_thinking_profile: bool = field(
         default=False,
         metadata={

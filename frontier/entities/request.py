@@ -159,6 +159,10 @@ class Request(BaseEntity):
         self._multi_level_cache_gc_wait_time: float = 0.0
         self._multi_level_cache_gc_load_wait_time: float = 0.0
         self._multi_level_cache_gc_store_wait_time: float = 0.0
+        # Wait-vs-recompute load policy decision (vllm_v1 load_policy).
+        self._load_policy_decision: Optional[str] = None
+        self._load_policy_predicted_load_ms: float = 0.0
+        self._load_policy_predicted_prefix_compute_ms: float = 0.0
         # Layerwise load metrics (enable_layerwise_load=True).
         self._layerwise_load_total_time: float = 0.0
         self._layerwise_load_serial_time: float = 0.0
@@ -841,6 +845,18 @@ class Request(BaseEntity):
     def multi_level_cache_load_time(self) -> float:
         """Total lower-tier KV cache load time (sync approximation)."""
         return self._multi_level_cache_load_time
+
+    @property
+    def load_policy_decision(self) -> Optional[str]:
+        return self._load_policy_decision
+
+    @property
+    def load_policy_predicted_load_ms(self) -> float:
+        return self._load_policy_predicted_load_ms
+
+    @property
+    def load_policy_predicted_prefix_compute_ms(self) -> float:
+        return self._load_policy_predicted_prefix_compute_ms
 
     @property
     def multi_level_cache_load_start_time(self) -> Optional[float]:

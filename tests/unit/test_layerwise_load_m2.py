@@ -256,7 +256,9 @@ def test_waiting_batch_registry_and_resume() -> None:
     events = scheduler._resume_layerwise_waiting_batches(1, 6.0)
     assert len(events) == 1
     assert isinstance(events[0], PrefillLayerEndEvent)
-    assert events[0].time == 6.0
+    # The layer becomes ready at 6.0; its compute completes one layer
+    # execution time later (PrefillLayerEndEvent fires at completion).
+    assert events[0].time == 6.0 + 0.1
     assert events[0]._layer_id == 1
     assert 42 not in scheduler._layerwise_waiting_batches
 

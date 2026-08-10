@@ -153,6 +153,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._enable_chunked_prefill = bool(
             getattr(self._config, "enable_chunked_prefill", False)
         )
+        self._load_policy = str(
+            getattr(self._config, "load_policy", "wait_only")
+        )
+        self._load_policy_margin = float(
+            getattr(self._config, "load_policy_margin", 10.0)
+        )
         self._enable_phase_aware_thinking_profile = bool(
             getattr(self._config, "enable_phase_aware_thinking_profile", False)
         )
@@ -1730,6 +1736,253 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             return
         self.free(request_id)
 
+    # ------------------------------------------------------------------
+    # Wait-vs-recompute load policy (vllm_v1 load_policy)
+    # ------------------------------------------------------------------
+
+    def _get_execution_time_predictor(self):
+        """Return the first stage execution-time predictor (or None)."""
+        for stage_scheduler in getattr(
+            self, "_replica_stage_schedulers", {}
+        ).values():
+            predictor = getattr(
+                stage_scheduler, "_execution_time_predictor", None
+            )
+            if predictor is not None:
+                return predictor
+        return None
+
+    def _predict_request_prefill_compute_ms(self, prefill_tokens: int) -> float:
+        """Full-prefill compute time (ms) for a single request's tokens."""
+        predictor = self._get_execution_time_predictor()
+        if predictor is None or not hasattr(
+            predictor, "predict_stage_execution_time"
+        ):
+            return 0.0
+        try:
+            from types import SimpleNamespace
+
+            tokens = max(int(prefill_tokens), 1)
+            fake_batch = SimpleNamespace(
+                num_prefill_tokens=tokens,
+                num_decode_tokens=0,
+                num_tokens=tokens,
+                total_num_tokens=tokens,
+            )
+            execution_time = predictor.predict_stage_execution_time(
+                fake_batch,
+                0,
+                self._cluster_type,
+                num_layers=self._get_layerwise_num_layers(),
+            )
+            return float(getattr(execution_time, "total_time", 0.0) or 0.0)
+        except Exception:
+            return 0.0
+
+    def _predict_layerwise_load_time_ms(
+        self,
+        cpu_hashes: List[object],
+        ssd_hashes: List[object],
+        rps_hashes: List[object],
+        bytes_per_block: int,
+        num_layers: int,
+    ) -> float:
+        """Uncontended serial layerwise load time (ms) for the hit blocks."""
+        if self._tier_transfer_predictor is None:
+            return 0.0
+        n = max(int(num_layers), 1)
+        total = 0.0
+        if rps_hashes:
+            if self._rps_io_mode == "rdma":
+                total += n * float(
+                    self._tier_transfer_predictor.get_rps_layer_load_time_ms(
+                        len(rps_hashes),
+                        self._rps_shared_bytes_per_block(bytes_per_block),
+                        n,
+                        1,
+                        1,
+                    )
+                )
+            else:
+                total += n * float(
+                    self._tier_transfer_predictor.get_rps_to_cpu_layer_load_time_ms(
+                        len(rps_hashes),
+                        self._rps_shared_bytes_per_block(bytes_per_block),
+                        n,
+                        1,
+                        1,
+                    )
+                )
+                total += n * float(
+                    self._tier_transfer_predictor.get_load_time_ms(
+                        1,
+                        max(
+                            self._rps_node_bytes_per_block(bytes_per_block)
+                            // n,
+                            1,
+                        ),
+                        1,
+                    )
+                )
+        if ssd_hashes:
+            total += n * float(
+                self._tier_transfer_predictor.get_ssd_to_cpu_layer_load_time_ms(
+                    len(ssd_hashes), bytes_per_block, n, 1
+                )
+            )
+            total += n * float(
+                self._tier_transfer_predictor.get_load_time_ms(
+                    1,
+                    max(int(bytes_per_block) // n, 1) * len(ssd_hashes),
+                    1,
+                )
+            )
+        if cpu_hashes:
+            total += n * float(
+                self._tier_transfer_predictor.get_load_time_ms(
+                    1,
+                    max(int(bytes_per_block) // n, 1) * len(cpu_hashes),
+                    1,
+                )
+            )
+        return total
+
+    def _predict_gc_load_wait_ms(
+        self,
+        request: Request,
+        rps_hashes: List[object],
+        ssd_hashes: List[object],
+        now: float,
+    ) -> float:
+        """Predicted GC delay for the load (ms), per policy variant."""
+        wait_ms = 0.0
+        gc_states: list = []
+        if rps_hashes:
+            gc_state = self.get_rps_gc_state(self._rps_server_id(request))
+            if gc_state is not None:
+                gc_states.append(gc_state)
+        if ssd_hashes:
+            gc_state = self.get_ssd_gc_state(
+                int(getattr(request, "cache_domain_id", 0))
+            )
+            if gc_state is not None:
+                gc_states.append(gc_state)
+        for gc_state in gc_states:
+            if gc_state.is_busy:
+                wait_ms = max(
+                    wait_ms,
+                    max(float(gc_state.gc_free_at) - float(now), 0.0) * 1e3,
+                )
+            if self._load_policy == "recompute_oracle":
+                wait_ms += (
+                    float(gc_state.extreme_probability)
+                    * float(gc_state.extreme_stall_ms)
+                    * self._get_layerwise_num_layers()
+                )
+        return wait_ms
+
+    def _decide_load_policy(
+        self,
+        request: Request,
+        cpu_hashes: List[object],
+        ssd_hashes: List[object],
+        rps_hashes: List[object],
+        prefix_cached_tokens: int,
+        num_new_tokens: int,
+        now: float,
+    ) -> str:
+        """Return 'wait' or 'recompute' and record prediction attrs."""
+        multi_level_cache = self._multi_level_cache_for_domain(
+            int(getattr(request, "cache_domain_id", 0))
+        )
+        bytes_per_block = (
+            multi_level_cache.bytes_per_block
+            if multi_level_cache is not None
+            else 0
+        )
+        num_layers = self._get_layerwise_num_layers()
+        predicted_load_ms = self._predict_layerwise_load_time_ms(
+            cpu_hashes,
+            ssd_hashes,
+            rps_hashes,
+            bytes_per_block,
+            num_layers,
+        )
+        predicted_load_ms += self._predict_gc_load_wait_ms(
+            request, rps_hashes, ssd_hashes, now
+        )
+        predicted_prefix_compute_ms = (
+            self._predict_request_prefill_compute_ms(prefix_cached_tokens)
+        )
+        request._load_policy_predicted_load_ms = float(predicted_load_ms)
+        request._load_policy_predicted_prefix_compute_ms = float(
+            predicted_prefix_compute_ms
+        )
+        if (
+            predicted_load_ms
+            > self._load_policy_margin * predicted_prefix_compute_ms
+        ):
+            request._load_policy_decision = "recompute"
+            return "recompute"
+        request._load_policy_decision = "wait"
+        return "wait"
+
+    def _maybe_abort_layerwise_plan(
+        self,
+        request: Optional[Request],
+        plan,
+        gc_wait_ms: float,
+        end_time: float,
+    ) -> bool:
+        """layer_abort: stop loading when an observed GC stall makes the
+        remaining load more expensive than recomputing the cached prefix.
+
+        The request keeps its ``_load_policy_decision="recompute"`` marker so
+        the next admission treats it as a cold request (full prefill, no
+        load). Only the RPS rdma path is wired for now; staged/SSD branches
+        fall back to waiting.
+        """
+        if getattr(self, "_load_policy", "wait_only") != "layer_abort":
+            return False
+        if request is None or plan is None or plan.aborted:
+            return False
+        if getattr(request, "load_policy_decision", None) == "recompute":
+            return False
+        num_layers = max(int(plan.num_layers), 1)
+        remaining_layers = max(num_layers - 1 - plan.ready_upto(), 0)
+        if remaining_layers <= 0:
+            return False
+        multi_level_cache = self._multi_level_cache_for_domain(plan.domain_id)
+        bytes_per_block = (
+            multi_level_cache.bytes_per_block
+            if multi_level_cache is not None
+            else 0
+        )
+        remaining_load_ms = self._predict_layerwise_load_time_ms(
+            plan.cpu_hashes,
+            plan.ssd_hashes,
+            plan.rps_hashes,
+            bytes_per_block,
+            num_layers,
+        ) * (remaining_layers / num_layers)
+        remaining_load_ms += self._predict_gc_load_wait_ms(
+            request, plan.rps_hashes, plan.ssd_hashes, float(end_time)
+        )
+        remaining_load_ms += float(gc_wait_ms)
+        prefix_compute_ms = self._predict_request_prefill_compute_ms(
+            int(plan.prefix_cached_tokens)
+        )
+        request._load_policy_predicted_load_ms = float(remaining_load_ms)
+        request._load_policy_predicted_prefix_compute_ms = float(
+            prefix_compute_ms
+        )
+        margin = float(getattr(self, "_load_policy_margin", 10.0))
+        if remaining_load_ms > margin * prefix_compute_ms:
+            plan.aborted = True
+            request._load_policy_decision = "recompute"
+            return True
+        return False
+
     def _prepare_prefix_cache_admission(
         self, request: Request
     ) -> Tuple[
@@ -1904,6 +2157,59 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             return False
         self._kv_cache_manager.prefix_cache_stats.hits -= 1
         return True
+
+    def _cleanup_orphaned_pending_loads(self) -> int:
+        """Clear pending-load gates whose owning request/plan no longer exists.
+
+        ``allocate_slots(..., register_pending_load=True)`` adds hashes to
+        ``kv_cache_manager._pending_load_hashes``; they are removed by
+        ``on_load_complete``. If the owning request finishes (or its layerwise
+        plan is abandoned) while a few hashes are still gated, later warm
+        requests for the same prefix see ``HIT_PENDING`` forever
+        (``defer_load=True`` -> no batch -> empty-queue deadlock).
+
+        This helper is invoked only by the sequential empty-queue recovery
+        path (``Simulator._try_recover_empty_queue_scheduler_work``). A pending
+        hash is orphaned when no live plan/request can still complete its
+        load; resetting the gate lets the block be re-loaded (or recomputed)
+        on the next admission.
+        """
+        kv = getattr(self, "_kv_cache_manager", None)
+        if kv is None:
+            return 0
+        pending = set(getattr(kv, "_pending_load_hashes", set()))
+        if not pending:
+            return 0
+
+        live_ids: set = set()
+        for request in list(self._running_requests):
+            live_ids.add(int(request.id))
+        for request in list(self._request_queue):
+            live_ids.add(int(request.id))
+        for request in list(self._waiting_requests):
+            live_ids.add(int(request.id))
+        live_ids.update(
+            int(req_id) for req_id in self._pending_multi_level_load_requests
+        )
+
+        live_plan_hashes: set = set()
+        for req_id, plan in getattr(self, "_layerwise_load_plans", {}).items():
+            if int(req_id) not in live_ids:
+                continue
+            if getattr(plan, "is_complete", True):
+                continue
+            live_plan_hashes.update(getattr(plan, "cpu_hashes", []))
+            live_plan_hashes.update(getattr(plan, "ssd_hashes", []))
+            live_plan_hashes.update(getattr(plan, "rps_hashes", []))
+        for plan in getattr(self, "_pending_multi_level_load_plans", {}).values():
+            live_plan_hashes.update(plan.get("cpu_hashes", []))
+            live_plan_hashes.update(plan.get("ssd_hashes", []))
+            live_plan_hashes.update(plan.get("rps_hashes", []))
+
+        orphaned = [h for h in pending if h not in live_plan_hashes]
+        for block_hash in orphaned:
+            kv.on_load_complete([block_hash], success=False)
+        return len(orphaned)
 
     def _get_request_block_hashes(self, request: Request) -> List[object]:
         return list(request.block_hash_ids or [])
@@ -3700,6 +4006,33 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     bytes_per_block, num_layers, len(hashes)
                 )
                 plan.load_time_s += duration_ms / 1e3
+                if self._maybe_abort_layerwise_plan(
+                    request, plan, gc_wait_ms, end_time
+                ):
+                    # Observed stall exceeds the remaining recompute cost:
+                    # free the request's GPU allocation and cancel the plan.
+                    # The request stays in _request_queue and is re-admitted
+                    # as cold on the next ReplicaScheduleEvent.
+                    self._free_request_resources(request)
+                    _log_frontier_vllm_v1_schedule_decision(
+                        {
+                            "event": "layerwise_load_aborted",
+                            "request_id": request.id,
+                            "layer_id": int(layer_id),
+                            "observed_gc_wait_ms": round(
+                                float(gc_wait_ms), 4
+                            ),
+                        }
+                    )
+                    events.append(
+                        ReplicaScheduleEvent(
+                            end_time,
+                            self._replica_id,
+                            self._cluster_type,
+                            self._dp_id,
+                        )
+                    )
+                    continue
                 if plan.ready_upto() == 0 and plan.first_layer_ready_at == 0.0:
                     plan.first_layer_ready_at = float(end_time)
                     events.append(
@@ -4419,9 +4752,20 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             if entry.get("kind") == "moe":
                 from frontier.events.prefill_sync_event import PrefillSyncEvent
 
+                # Same completion-time semantics as the dense resume: the
+                # pre-MoE attention compute of the resumed layer can only
+                # start when the load became ready (``time``), so the sync
+                # arrival is ``time + stage_execution_time`` (the normal
+                # flow emits PrefillSyncEvent at schedule_time + attention).
                 events.append(
                     PrefillSyncEvent(
-                        time,
+                        time
+                        + float(
+                            entry.get(
+                                "stage_execution_time",
+                                entry["layer_execution_time"],
+                            )
+                        ),
                         self._replica_id,
                         entry["stage_id"],
                         batch,
@@ -4436,9 +4780,15 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     )
                 )
             else:
+                # PrefillLayerEndEvent fires at the layer's *completion*
+                # time. The load became ready at ``time``, so the resumed
+                # layer's compute can only start then; its completion is
+                # ``time + layer_execution_time``. Emitting at ``time``
+                # would drop one layer's compute duration and let the span
+                # overlap the previous layer.
                 events.append(
                     PrefillLayerEndEvent(
-                        time,
+                        time + entry["layer_execution_time"],
                         self._replica_id,
                         entry["stage_id"],
                         batch,
@@ -5824,6 +6174,23 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 break
 
             request = waiting_queue[0]
+            if request in self._running_requests or getattr(
+                request, "_scheduled", False
+            ):
+                # Defensive: a request must not be admitted while it is
+                # already running (e.g., its previous chunk batch is still in
+                # flight or waiting for a layerwise load). Re-admitting it
+                # would double-schedule (Request.on_cache_hit raises) and
+                # corrupt the running set. Skip it this iteration; the
+                # running batch's completion re-queues it if needed.
+                _log_frontier_vllm_v1_schedule_decision(
+                    {
+                        "event": "already_running_skip",
+                        "request_id": request.id,
+                    }
+                )
+                waiting_queue.popleft()
+                continue
             layerwise_plan = self._layerwise_load_plans.get(request.id)
             if layerwise_plan is not None:
                 if (
@@ -5924,7 +6291,12 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             defer_load = False
 
             # Calculate number of new tokens to process
-            if self._is_prefix_caching_enabled() and not request.is_prefill_complete:
+            if (
+                self._is_prefix_caching_enabled()
+                and not request.is_prefill_complete
+                and getattr(request, "load_policy_decision", None)
+                != "recompute"
+            ):
                 self._ensure_request_cache_domain(request)
                 (
                     computed_blocks,
@@ -5950,6 +6322,55 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             num_new_tokens = self._apply_long_prefill_token_threshold(
                 request, num_new_tokens
             )
+            _log_frontier_vllm_v1_schedule_decision(
+                {
+                    "event": "waiting_admission_probe",
+                    "request_id": request.id,
+                    "num_new_tokens": int(num_new_tokens),
+                    "max_allowed": int(max_allowed),
+                    "prefix_cached_tokens": int(prefix_cached_tokens),
+                    "defer_load": bool(defer_load),
+                    "max_model_len": int(self._max_model_len),
+                }
+            )
+            if (
+                self._load_policy
+                in ("recompute_oracle", "recompute_observable")
+                and (cpu_hashes or ssd_hashes or rps_hashes)
+            ):
+                decision = self._decide_load_policy(
+                    request,
+                    cpu_hashes,
+                    ssd_hashes,
+                    rps_hashes,
+                    prefix_cached_tokens,
+                    num_new_tokens,
+                    float(self._current_schedule_time),
+                )
+                _log_frontier_vllm_v1_schedule_decision(
+                    {
+                        "event": "load_policy_decision",
+                        "request_id": request.id,
+                        "decision": decision,
+                        "predicted_load_ms": round(
+                            request.load_policy_predicted_load_ms, 4
+                        ),
+                        "predicted_prefix_compute_ms": round(
+                            request.load_policy_predicted_prefix_compute_ms,
+                            4,
+                        ),
+                    }
+                )
+                if decision == "recompute":
+                    cpu_hashes = []
+                    ssd_hashes = []
+                    rps_hashes = []
+                    cpu_tokens = 0
+                    ssd_tokens = 0
+                    rps_tokens = 0
+                    prefix_cached_tokens = 0
+                    computed_blocks = []
+                    defer_load = False
 
             effective_token_budget = token_budget
             if (
@@ -6101,12 +6522,30 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 break
 
             # Try to allocate (no preemption for waiting requests in Phase 2)
-            if not self._can_allocate_request(
+            can_allocate = self._can_allocate_request(
                 request,
                 num_new_tokens,
                 new_computed_blocks=computed_blocks,
                 num_external_computed_tokens=external_tokens,
-            ):
+            )
+            _log_frontier_vllm_v1_schedule_decision(
+                {
+                    "event": "waiting_can_allocate",
+                    "request_id": request.id,
+                    "can_allocate": bool(can_allocate),
+                    "num_new_tokens": int(num_new_tokens),
+                    "num_allocated_blocks": int(self._num_allocated_blocks),
+                }
+            )
+            if not can_allocate:
+                _log_frontier_vllm_v1_schedule_decision(
+                    {
+                        "event": "waiting_allocation_failed",
+                        "request_id": request.id,
+                        "num_new_tokens": int(num_new_tokens),
+                        "external_tokens": int(external_tokens),
+                    }
+                )
                 # Flow validation: log memory pressure for waiting queue admission
                 available_blocks = int(self._config.num_blocks - self._num_allocated_blocks)
                 logger.info(

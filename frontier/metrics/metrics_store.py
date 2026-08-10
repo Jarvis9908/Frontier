@@ -2969,6 +2969,33 @@ class MetricsStore:
                     )
                     * 1000.0
                 )
+            load_policy = getattr(request, "load_policy_decision", None)
+            if load_policy is not None:
+                request_attrs["load_policy"] = load_policy
+                request_attrs["load_policy_predicted_load_ms"] = round(
+                    float(
+                        getattr(
+                            request,
+                            "load_policy_predicted_load_ms",
+                            0.0,
+                        )
+                        or 0.0
+                    ),
+                    6,
+                )
+                request_attrs[
+                    "load_policy_predicted_prefix_compute_ms"
+                ] = round(
+                    float(
+                        getattr(
+                            request,
+                            "load_policy_predicted_prefix_compute_ms",
+                            0.0,
+                        )
+                        or 0.0
+                    ),
+                    6,
+                )
             self._trace_recorder.record_span(
                 SpanRecord(
                     span_id=build_span_id(

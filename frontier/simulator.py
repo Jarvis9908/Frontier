@@ -609,12 +609,86 @@ class Simulator:
             self._add_event(ClusterScheduleEvent(self._time, ClusterType.DECODE_FFN))
         return True
 
+    def _try_recover_empty_queue_scheduler_work(self) -> bool:
+        """Inject one schedule round for non-empty schedulers when the event
+        queue drains without a wake-up event (sequential mode only).
+
+        Missing-wake-up recovery: some admission branches (e.g. HIT_PENDING
+        deferral, allocation failure, PP terminal-release polls) can leave a
+        request in a scheduler queue without arming the follow-up event.
+        Instead of failing immediately, inject one ClusterScheduleEvent per
+        non-empty cluster request queue and one ReplicaScheduleEvent per
+        non-empty replica scheduler. The caller bounds the number of recovery
+        rounds, so a genuinely stuck state still falls through to the existing
+        non-empty-scheduler error report.
+        """
+        from frontier.events.cluster_schedule_event import ClusterScheduleEvent
+        from frontier.events.replica_schedule_event import ReplicaScheduleEvent
+
+        cluster_schedulers = getattr(self._global_scheduler, "_cluster_schedulers", {})
+        events = []
+        for cluster_type, cluster_scheduler in cluster_schedulers.items():
+            cluster_queue_len = len(
+                getattr(cluster_scheduler, "_request_queue", []) or []
+            )
+            if cluster_queue_len > 0:
+                events.append(ClusterScheduleEvent(self._time, cluster_type))
+                continue
+            dp_replica_schedulers = getattr(
+                cluster_scheduler, "_dp_replica_schedulers", {}
+            )
+            for scheduler_key, replica_scheduler in dp_replica_schedulers.items():
+                if replica_scheduler.is_empty():
+                    continue
+                cleanup = getattr(
+                    replica_scheduler, "_cleanup_orphaned_pending_loads", None
+                )
+                if cleanup is not None:
+                    orphaned = cleanup()
+                    if orphaned:
+                        logger.info(
+                            "Empty-queue scheduler recovery: cleared %d "
+                            "orphaned pending-load hash(es) for %s",
+                            orphaned,
+                            scheduler_key,
+                        )
+                if (
+                    isinstance(scheduler_key, (tuple, list))
+                    and len(scheduler_key) == 2
+                ):
+                    replica_id, dp_id = scheduler_key
+                else:
+                    replica_id = int(
+                        getattr(replica_scheduler, "_replica_id", 0)
+                    )
+                    dp_id = int(getattr(replica_scheduler, "_dp_id", 0))
+                events.append(
+                    ReplicaScheduleEvent(
+                        self._time,
+                        replica_id,
+                        cluster_type,
+                        dp_id,
+                    )
+                )
+        if not events:
+            return False
+        self._add_events(events)
+        logger.info(
+            "Empty-queue scheduler recovery: injected %d schedule event(s) "
+            "at t=%.6f",
+            len(events),
+            self._time,
+        )
+        return True
+
     def _run_sequential(self) -> None:
         """Run simulation in sequential mode (existing behavior)."""
         import time as time_module
 
         event_processing_start = time_module.perf_counter()
 
+        recovery_rounds = 0
+        max_recovery_rounds = 100
         while not self._terminate:
             while self._event_queue and not self._terminate:
                 _, event = heapq.heappop(self._event_queue)
@@ -728,6 +802,12 @@ class Simulator:
             if self._terminate:
                 break
             if self._try_promote_terminal_pdaf_scheduler_work():
+                continue
+            if (
+                recovery_rounds < max_recovery_rounds
+                and self._try_recover_empty_queue_scheduler_work()
+            ):
+                recovery_rounds += 1
                 continue
             break
 

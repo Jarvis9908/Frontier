@@ -43,6 +43,7 @@ class LayerwiseLoadPlan:
     admitted: bool = False
     gds_in_flight_layers: int = 0
     rps_in_flight_layers: int = 0
+    aborted: bool = False
 
     # Hashes that currently have a usable CPU copy for the CPU->GPU chain.
     # Initialized with the statically known CPU-tier hits and extended as
