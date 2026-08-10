@@ -16,6 +16,9 @@ from frontier.config.config import TheoreticalExecutionTimePredictorConfig
 from frontier.execution_time_predictor.execution_time_predictor_registry import (
     ExecutionTimePredictorRegistry,
 )
+from frontier.execution_time_predictor.theoretical_execution_time_predictor import (
+    TheoreticalExecutionTimePredictor,
+)
 from frontier.types import ClusterType, ExecutionTimePredictorType
 
 
@@ -207,3 +210,58 @@ def test_memory_planner_fp8_parameter_accounting() -> None:
         cluster_type=ClusterType.MONOLITHIC,
     )
     assert dense_planner._get_param_bytes_per_element() == 2.0
+
+
+def test_v4_sparse_attention_prefill_scales_linearly_with_tokens() -> None:
+    """V4 sparse-MLA prefill must be O(T) (SWA window + topk read set),
+    not O(T^2): 4x tokens -> ~4x attention time."""
+    model = SimpleNamespace(
+        embedding_dim=7168,
+        num_q_heads=16,
+        sliding_window=128,
+        index_topk=1024,
+        index_n_heads=8,
+        index_head_dim=128,
+        q_lora_rank=1536,
+        o_lora_rank=512,
+        o_groups=8,
+        hc_mult=4,
+        get_head_dim=lambda: 128,
+        get_compress_ratio=lambda layer_id: 4 if layer_id % 2 == 0 else 128,
+        get_v4_layer_type=lambda layer_id: (
+            "c4" if layer_id % 2 == 0 else "c128"
+        ),
+        get_attention_family=lambda: SimpleNamespace(
+            family_id="sparse_mla_v4_attention"
+        ),
+    )
+    predictor = object.__new__(TheoreticalExecutionTimePredictor)
+    predictor._model_config = model
+    predictor._replica_config = SimpleNamespace(
+        attn_tensor_parallel_size=8
+    )
+    predictor._gemm_tflops = 1000.0
+    predictor._attn_tflops = 500.0
+    predictor._compute_efficiency = 0.35
+    predictor._hbm_bandwidth_gbps = 1600.0
+    predictor._bandwidth_efficiency = 0.7
+    predictor._bytes_per_elem = 1.0
+    predictor._attn_bytes_per_elem = 2.0
+    predictor._kv_cache_dtype_bytes = 2.0
+
+    def time_for(tokens: int) -> float:
+        batch = SimpleNamespace(
+            num_prefill_tokens=tokens,
+            num_decode_tokens=0,
+            num_tokens=tokens,
+            total_num_tokens=tokens,
+        )
+        result = predictor.predict_attention_layer_time(
+            batch, 0, ClusterType.MONOLITHIC
+        )
+        return float(result.attn_v4_prefill_time)
+
+    t_small = time_for(4096)
+    t_large = time_for(16384)
+    assert t_small > 0
+    assert 3.0 < t_large / t_small < 5.0

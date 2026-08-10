@@ -191,7 +191,11 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
         effective = self._hbm_bandwidth_gbps * self._bandwidth_efficiency
         if effective <= 0:
             return 0.0
-        return num_bytes / (effective * 1e9 / 8) * 1e3
+        # hbm_bandwidth_gbps is in GB/s (Ascend 950PR HBM = 1.6 TB/s ->
+        # 1600.0 GB/s), so bytes/s = effective * 1e9. The previous /8
+        # treated the field as Gb/s and inflated every memory-bound time
+        # by 8x.
+        return num_bytes / (effective * 1e9) * 1e3
 
     def _op_ms(
         self,
@@ -359,12 +363,14 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
             self._memory_ms((tokens // ratio) * 584.0) if ratio > 1 else 0.0
         )
 
-        # Sparse attention kernels (BF16 attention path).
-        prefill_seq = max(1, prefill)
+        # Sparse attention kernels (BF16 attention path). The per-query
+        # key set is bounded by the SWA window plus compressed entries
+        # (read_keys), so prefill cost is linear in T:
+        # 2 * T * heads * head_dim * (window + topk) / TP (design doc).
         v4_prefill = (
             self._op_ms(
-                2 * prefill * prefill_seq * local_heads * head_dim * read_keys,
-                prefill * prefill_seq * read_keys * 584.0,
+                2 * prefill * local_heads * head_dim * read_keys,
+                prefill * read_keys * 584.0,
                 tflops=self._attn_tflops,
             )
             if prefill > 0
@@ -704,6 +710,17 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
             if use_fp4_experts
             else self._bytes_per_elem
         )
+        # Grouped-GEMM byte accounting: an expert's weight matrix is read once
+        # per layer and reused across every token routed to that expert in the
+        # batch, so weight bytes must NOT be multiplied by tokens_per_expert
+        # (the old per-token weight streaming model overestimates prefill MoE
+        # time by 1-2 orders of magnitude once a batch has >1 token per expert).
+        weight_bytes_per_expert = (
+            3 * moe_intermediate * expert_input_dim
+        ) * expert_bytes_per_elem
+        activation_bytes_per_routed_token = (
+            expert_input_dim + 3 * moe_intermediate
+        ) * expert_bytes_per_elem
 
         # Gating linear (BF16, router replicated): h -> num_experts.
         gating_linear = (
@@ -733,13 +750,9 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
             )
             grouped_bytes = sum(
                 count
-                * (
-                    3 * moe_intermediate * expert_input_dim
-                    + 3 * moe_intermediate
-                )
-                * expert_bytes_per_elem
+                * activation_bytes_per_routed_token
                 for count in expert_tokens.values()
-            )
+            ) + len(expert_tokens) * weight_bytes_per_expert
         else:
             routed_tokens = tokens * topk
             tokens_per_expert = routed_tokens / num_experts
@@ -751,14 +764,16 @@ class TheoreticalExecutionTimePredictor(BaseExecutionTimePredictor):
                 * moe_intermediate
                 * expert_input_dim
             )
+            # Small decode batches (tokens_per_expert < 1) keep the expected
+            # per-expert hit accounting; larger batches read each local
+            # expert's weights exactly once (weight reuse inside the batch).
+            weight_read_fraction = min(1.0, tokens_per_expert)
+            routed_tokens_local = local_experts * tokens_per_expert
             grouped_bytes = (
                 local_experts
-                * tokens_per_expert
-                * (
-                    3 * moe_intermediate * expert_input_dim
-                    + 3 * moe_intermediate
-                )
-                * expert_bytes_per_elem
+                * weight_read_fraction
+                * weight_bytes_per_expert
+                + routed_tokens_local * activation_bytes_per_routed_token
             )
         # Latent MoE down/up projections (folded into grouped GEMM time for
         # the numerical model; they are non-expert FP8/BF16 linears).
