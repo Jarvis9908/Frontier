@@ -131,6 +131,8 @@ class SsdGcState:
         self._priority_policy = str(config.gc_priority_policy)
         self._degraded_ratio = float(config.gc_degraded_bandwidth_ratio)
         self._stall_mode = str(config.gc_stall_mode)
+        self._extreme_stall_ms = float(config.gc_extreme_stall_ms)
+        self._extreme_probability = float(config.gc_extreme_probability)
         self._parameter_source = str(config.gc_parameter_source)
         self._theory: Optional[SsdGcTheoryParams] = None
         if self._parameter_source == "theory":
@@ -171,6 +173,8 @@ class SsdGcState:
         self._io_queue: Deque[_QueuedIo] = deque()
         self._seq = 0
         self._consecutive_count = 0
+        self._extreme_io_count = 0
+        self._extreme_total_ms = 0.0
         interval = max(float(config.gc_interval_sec), 0.0)
         self._next_periodic_time = (
             float(config.gc_phase_offset) * interval
@@ -213,6 +217,12 @@ class SsdGcState:
 
     def _sample_stall_ms(self) -> float:
         """Draw one GC stall (ms) synchronously at fire time."""
+        if self._stall_mode == "mixture":
+            # Normal passes use the fixed overhead as the short component.
+            # The capacity-derived copy base is not meaningful for the
+            # per-I/O extreme model at realistic SSD-pool capacities (it
+            # would produce multi-million-second passes), so it is not used.
+            return float(self._config.gc_fixed_overhead_ms)
         if self._stall_mode == "lognormal":
             mu = (
                 self._theory.lognormal_mu
@@ -248,6 +258,26 @@ class SsdGcState:
             self._rng.lognormal(0.0, self._config.gc_lognormal_sigma)
         )
         return base_ms * jitter
+
+    def _sample_extreme_stall_ms(self, direction: str) -> float:
+        """Per-I/O extreme (long-tail) stall for mixture mode (loads only).
+
+        With probability ``gc_extreme_probability``, a single load I/O is
+        served with an additional total stall of ``gc_extreme_stall_ms``
+        (SSD p99.95 long-tail semantics). GC pass frequency stays controlled
+        by the trigger mode; the two mechanisms are independent.
+        """
+        if (
+            not self._enable
+            or self._stall_mode != "mixture"
+            or direction != "read"
+        ):
+            return 0.0
+        if self._rng.random() >= self._extreme_probability:
+            return 0.0
+        self._extreme_io_count += 1
+        self._extreme_total_ms += self._extreme_stall_ms
+        return self._extreme_stall_ms
 
     def _probe_usage(self) -> Optional[float]:
         """Current cache-domain SSD occupancy ratio, or None if unavailable."""
@@ -303,6 +333,11 @@ class SsdGcState:
         return self._gc_busy
 
     @property
+    def gc_free_at(self) -> float:
+        """Simulation time at which the current GC pass ends (or -inf)."""
+        return float(self._gc_free_at)
+
+    @property
     def domain_id(self) -> int:
         return self._domain_id
 
@@ -337,6 +372,14 @@ class SsdGcState:
     @property
     def stall_mode(self) -> str:
         return self._stall_mode
+
+    @property
+    def extreme_stall_ms(self) -> float:
+        return float(self._extreme_stall_ms)
+
+    @property
+    def extreme_probability(self) -> float:
+        return float(self._extreme_probability)
 
     @property
     def degraded_ratio(self) -> float:
@@ -380,13 +423,28 @@ class SsdGcState:
           the ``build_end`` closure is released by :meth:`on_gc_end`;
         - busy + degraded_bandwidth:
           ``(False, emit_at + duration/r, wait_ms, fired_pass)``.
+
+        In ``mixture`` stall mode a per-I/O extreme stall is sampled for
+        load directions before the service policy is applied; when it hits,
+        ``gc_extreme_stall_ms`` is added to the served duration and reported
+        as GC wait.
         """
         base = float(duration_ms)
+        extreme_ms = self._sample_extreme_stall_ms(direction)
+        service_ms = base + extreme_ms
         fired = None
         if self._enable and not self._gc_busy:
             fired = self._maybe_fire_gc(float(emit_at), chained=False)
         if not self._enable or not self._gc_busy:
-            return False, float(emit_at) + base * 1e-3, 0.0, fired
+            gc_wait_ms = extreme_ms
+            if extreme_ms > 0:
+                if direction == "read":
+                    self._blocked_load_count += 1
+                    self._extra_load_ms += extreme_ms
+                else:
+                    self._blocked_store_count += 1
+                    self._extra_store_ms += extreme_ms
+            return False, float(emit_at) + service_ms * 1e-3, gc_wait_ms, fired
 
         if self._policy == "full_block":
             if self._priority_policy == "reads_first":
@@ -402,7 +460,7 @@ class SsdGcState:
                     seq=self._seq,
                     direction=direction,
                     emit_at=float(emit_at),
-                    duration_ms=base,
+                    duration_ms=service_ms,
                     build_end=build_end,
                 )
             )
@@ -411,11 +469,13 @@ class SsdGcState:
             )
             if direction == "read":
                 self._blocked_load_count += 1
+                if extreme_ms > 0:
+                    self._extra_load_ms += extreme_ms
             else:
                 self._blocked_store_count += 1
             return True, None, 0.0, fired
 
-        effective = self._effective_duration_ms(base)
+        effective = self._effective_duration_ms(service_ms)
         end_time = float(emit_at) + effective * 1e-3
         gc_wait_ms = max(effective - base, 0.0)
         if gc_wait_ms > 0:
@@ -576,6 +636,8 @@ class SsdGcState:
             "ssd_gc_blocked_store_count": self._blocked_store_count,
             "ssd_gc_extra_load_ms": round(self._extra_load_ms, 6),
             "ssd_gc_extra_store_ms": round(self._extra_store_ms, 6),
+            "ssd_gc_extreme_io_count": self._extreme_io_count,
+            "ssd_gc_extreme_total_ms": round(self._extreme_total_ms, 6),
         }
         audit: Dict[str, object] = {
             "gc_parameter_source": self._parameter_source,
@@ -583,6 +645,15 @@ class SsdGcState:
             "gc_service_policy": self._policy,
             "gc_stall_mode": self._stall_mode,
         }
+        if self._stall_mode == "mixture":
+            audit.update(
+                {
+                    "gc_extreme_stall_ms": round(self._extreme_stall_ms, 6),
+                    "gc_extreme_probability": round(
+                        self._extreme_probability, 9
+                    ),
+                }
+            )
         if self._theory is not None:
             audit.update(
                 {

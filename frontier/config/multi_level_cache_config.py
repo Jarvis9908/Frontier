@@ -390,9 +390,12 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
             "help": (
                 "GC stall sampling: 'structured_jitter' derives a base stall "
                 "from valid bytes / copy bandwidth plus a lognormal jitter "
-                "centered at 1; 'lognormal' samples the lognormal directly."
+                "centered at 1; 'lognormal' samples the lognormal directly; "
+                "'mixture' keeps normal passes on the structured base and, "
+                "with probability gc_extreme_probability, serves a single "
+                "load I/O with total stall gc_extreme_stall_ms."
             ),
-            "choices": ["structured_jitter", "lognormal"],
+            "choices": ["structured_jitter", "lognormal", "mixture"],
         },
     )
     gc_copy_bandwidth_gbps: float = field(
@@ -429,6 +432,30 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
             "help": (
                 "Lognormal GC stall sigma in log-space ms; tail-thickness knob. "
                 "Inert while enable_ssd_gc=False."
+            )
+        },
+    )
+    gc_extreme_stall_ms: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Extreme (long-tail) stall magnitude M in ms for "
+                "gc_stall_mode='mixture': with probability "
+                "gc_extreme_probability, a single load I/O is served with "
+                "total stall M (includes the normal stall). Inert unless "
+                "gc_stall_mode='mixture'."
+            )
+        },
+    )
+    gc_extreme_probability: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Probability p in (0, 1) that a single load I/O encounters "
+                "the extreme stall M under gc_stall_mode='mixture' (SSD "
+                "p99.95 long-tail semantics). GC pass frequency is "
+                "controlled separately by gc_trigger_mode. Inert unless "
+                "gc_stall_mode='mixture'."
             )
         },
     )
@@ -798,10 +825,14 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
                 "gc_priority_policy must be one of ('reads_first', 'fifo'), "
                 f"got {self.gc_priority_policy!r}"
             )
-        if self.gc_stall_mode not in ("structured_jitter", "lognormal"):
+        if self.gc_stall_mode not in (
+            "structured_jitter",
+            "lognormal",
+            "mixture",
+        ):
             raise ValueError(
                 "gc_stall_mode must be one of ('structured_jitter', "
-                f"'lognormal'), got {self.gc_stall_mode!r}"
+                f"'lognormal', 'mixture'), got {self.gc_stall_mode!r}"
             )
         if self.gc_stall_mode == "structured_jitter" and (
             self.gc_copy_bandwidth_gbps <= 0
@@ -813,6 +844,21 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
         _require_non_negative(self.gc_copy_bandwidth_gbps, "gc_copy_bandwidth_gbps")
         _require_non_negative(self.gc_fixed_overhead_ms, "gc_fixed_overhead_ms")
         _require_non_negative(self.gc_valid_ratio, "gc_valid_ratio")
+        _require_non_negative(self.gc_extreme_stall_ms, "gc_extreme_stall_ms")
+        _require_non_negative(
+            self.gc_extreme_probability, "gc_extreme_probability"
+        )
+        if self.gc_stall_mode == "mixture":
+            if self.gc_extreme_stall_ms <= 0:
+                raise ValueError(
+                    "gc_stall_mode='mixture' requires "
+                    "gc_extreme_stall_ms > 0"
+                )
+            if not 0.0 < self.gc_extreme_probability < 1.0:
+                raise ValueError(
+                    "gc_stall_mode='mixture' requires "
+                    "0 < gc_extreme_probability < 1"
+                )
         if self.gc_lognormal_sigma <= 0:
             raise ValueError(
                 "gc_lognormal_sigma must be > 0, "

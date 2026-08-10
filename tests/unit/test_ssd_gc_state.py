@@ -363,3 +363,184 @@ def test_stats_aggregate() -> None:
     assert stats["ssd_io_queue_depth_peak"] == 1
     assert stats["ssd_gc_blocked_load_count"] == 1
     assert stats["ssd_gc_stall_p50_ms"] is not None
+
+
+# ----------------------------------------------------------------------
+# Mixture (per-I/O extreme long-tail) stall mode
+# ----------------------------------------------------------------------
+
+
+def test_config_validates_mixture_mode() -> None:
+    with pytest.raises(ValueError, match="gc_extreme_stall_ms"):
+        _gc_config(gc_stall_mode="mixture")
+    with pytest.raises(ValueError, match="gc_extreme_stall_ms"):
+        _gc_config(
+            gc_stall_mode="mixture",
+            gc_extreme_stall_ms=0.0,
+            gc_extreme_probability=5e-4,
+        )
+    with pytest.raises(ValueError, match="gc_extreme_probability"):
+        _gc_config(
+            gc_stall_mode="mixture",
+            gc_extreme_stall_ms=100.0,
+            gc_extreme_probability=0.0,
+        )
+    with pytest.raises(ValueError, match="gc_extreme_probability"):
+        _gc_config(
+            gc_stall_mode="mixture",
+            gc_extreme_stall_ms=100.0,
+            gc_extreme_probability=1.0,
+        )
+    config = _gc_config(
+        gc_stall_mode="mixture",
+        gc_extreme_stall_ms=100.0,
+        gc_extreme_probability=5e-4,
+    )
+    assert config.gc_extreme_stall_ms == 100.0
+    assert config.gc_extreme_probability == 5e-4
+
+
+def test_mixture_idle_extreme_stall_applies_to_loads_only() -> None:
+    state = _state(
+        gc_stall_mode="mixture",
+        gc_extreme_stall_ms=100.0,
+        gc_extreme_probability=1.0 - 1e-9,
+        gc_lognormal_sigma=1e-6,
+        gc_random_seed=7,
+    )
+    queued, end_time, gc_wait, fired = state.plan_io(
+        direction="read",
+        emit_at=1.0,
+        duration_ms=10.0,
+        build_end=lambda t: None,
+    )
+    assert queued is False
+    assert end_time == pytest.approx(1.0 + (10.0 + 100.0) * 1e-3)
+    assert gc_wait == pytest.approx(100.0)
+    assert fired is None
+
+    # Stores keep normal service under the per-I/O load-tail semantics.
+    queued, end_time, gc_wait, fired = state.plan_io(
+        direction="write",
+        emit_at=2.0,
+        duration_ms=10.0,
+        build_end=lambda t: None,
+    )
+    assert queued is False
+    assert end_time == pytest.approx(2.01)
+    assert gc_wait == 0.0
+
+
+def test_mixture_tiny_probability_keeps_normal_service() -> None:
+    state = _state(
+        gc_stall_mode="mixture",
+        gc_extreme_stall_ms=100.0,
+        gc_extreme_probability=1e-12,
+        gc_lognormal_sigma=1e-6,
+        gc_random_seed=7,
+    )
+    queued, end_time, gc_wait, fired = state.plan_io(
+        direction="read",
+        emit_at=1.0,
+        duration_ms=10.0,
+        build_end=lambda t: None,
+    )
+    assert queued is False
+    assert end_time == pytest.approx(1.01)
+    assert gc_wait == 0.0
+    assert fired is None
+
+
+def test_mixture_full_block_queued_extreme_release() -> None:
+    state = _state(
+        gc_service_policy="full_block",
+        gc_trigger_write_gb=1e-6,
+        gc_stall_mode="mixture",
+        gc_extreme_stall_ms=40.0,
+        gc_extreme_probability=1.0 - 1e-9,
+        gc_lognormal_sigma=1e-6,
+        gc_random_seed=7,
+    )
+    state.on_ssd_write_completed(0.0, state.gc_threshold_bytes)
+    ends: list[float] = []
+    queued, end_time, gc_wait, fired = state.plan_io(
+        direction="read",
+        emit_at=0.01,
+        duration_ms=5.0,
+        build_end=lambda t: ends.append(t) or t,
+    )
+    assert queued is True
+    assert end_time is None
+    assert fired is None
+    gc_end = state._gc_free_at
+    released, chained = state.on_gc_end(gc_end)
+    assert chained is None
+    expected_end = max(0.01, gc_end) + (5.0 + 40.0) * 1e-3
+    assert len(released) == 1
+    assert released[0] == pytest.approx(expected_end)
+    assert ends == [pytest.approx(expected_end)]
+
+
+def test_mixture_stats_and_audit() -> None:
+    state = _state(
+        gc_stall_mode="mixture",
+        gc_extreme_stall_ms=50.0,
+        gc_extreme_probability=1.0 - 1e-9,
+        gc_lognormal_sigma=1e-6,
+        gc_random_seed=7,
+    )
+    state.plan_io(
+        direction="read",
+        emit_at=0.0,
+        duration_ms=1.0,
+        build_end=lambda t: None,
+    )
+    stats = state.make_stats()
+    assert stats["ssd_gc_extreme_io_count"] == 1
+    assert stats["ssd_gc_extreme_total_ms"] == pytest.approx(50.0)
+    assert stats["ssd_gc_blocked_load_count"] == 1
+    assert stats["ssd_gc_extra_load_ms"] == pytest.approx(50.0)
+    audit = stats["ssd_gc_audit"]
+    assert audit["gc_stall_mode"] == "mixture"
+    assert audit["gc_extreme_stall_ms"] == pytest.approx(50.0)
+    assert audit["gc_extreme_probability"] == pytest.approx(
+        1.0 - 1e-9, abs=1e-9
+    )
+
+
+def test_mixture_statistical_rate() -> None:
+    """Observed extreme rate over many reads tracks p (fixed-seed, wide band)."""
+    state = _state(
+        gc_stall_mode="mixture",
+        gc_extreme_stall_ms=100.0,
+        gc_extreme_probability=5e-4,
+        gc_lognormal_sigma=1e-6,
+        gc_random_seed=7,
+    )
+    n = 20000
+    count = 0
+    for i in range(n):
+        _, _, gc_wait, _ = state.plan_io(
+            direction="read",
+            emit_at=float(i) * 1e-6,
+            duration_ms=0.1,
+            build_end=lambda t: None,
+        )
+        if gc_wait > 0:
+            count += 1
+    # Expected n * p = 10; wide band guards against RNG-version drift.
+    assert 3 <= count <= 30
+
+
+def test_mixture_normal_pass_uses_fixed_overhead() -> None:
+    state = _state(
+        gc_stall_mode="mixture",
+        gc_extreme_stall_ms=100.0,
+        gc_extreme_probability=1e-12,
+        gc_fixed_overhead_ms=10.0,
+        gc_trigger_write_gb=1e-6,
+        gc_lognormal_sigma=1e-6,
+        gc_random_seed=7,
+    )
+    stall = _fire_once(state, 0.0, state.gc_threshold_bytes)
+    assert stall == pytest.approx(10.0)

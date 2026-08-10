@@ -1392,6 +1392,8 @@ class Simulator:
                         "ssd_gc_blocked_store_count",
                         "ssd_gc_extra_load_ms",
                         "ssd_gc_extra_store_ms",
+                        "ssd_gc_extreme_io_count",
+                        "ssd_gc_extreme_total_ms",
                     ):
                         aggregated_gc[key] = float(
                             aggregated_gc.get(key, 0) or 0
@@ -1472,6 +1474,8 @@ class Simulator:
                                 "ssd_gc_blocked_store_count",
                                 "ssd_gc_extra_load_ms",
                                 "ssd_gc_extra_store_ms",
+                                "ssd_gc_extreme_io_count",
+                                "ssd_gc_extreme_total_ms",
                             ):
                                 agg_gc[key] = float(
                                     agg_gc.get(key, 0) or 0
