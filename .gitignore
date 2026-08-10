@@ -238,6 +238,7 @@ paper/2026-ISCA/figures
 *.swp
 
 .tmp/
+tmp/
 
 # collective-sim runtime artifact accidentally written to repo root
 idmap.txt
