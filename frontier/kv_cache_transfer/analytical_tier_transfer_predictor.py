@@ -295,6 +295,88 @@ class AnalyticalTierTransferPredictor:
             * float(self._config.l1_switch_efficiency)
         )
 
+    def _rps_chunk_spec(self, size_bytes: int) -> tuple[int, int]:
+        """Return the aligned RPS chunk size and chunk count.
+
+        RPS RDMA transfers use the registered buffer pool as the default
+        chunk size.  The analytical layerwise experiment charges the fixed
+        SSD and network latency once for every such chunk, while charging the
+        payload bytes only once over each shared link.
+        """
+        size_bytes = max(int(size_bytes), 0)
+        if size_bytes <= 0:
+            return 1, 0
+        alignment = max(int(self._config.rps_alignment_bytes), 1)
+        chunk_mb = float(self._config.rps_chunk_size_mb)
+        if chunk_mb <= 0:
+            chunk_mb = float(self._config.rps_buffer_pool_mb)
+        chunk_bytes = max(int(chunk_mb * 1024 * 1024), alignment)
+        chunk_bytes = int(chunk_bytes // alignment * alignment)
+        if chunk_bytes <= 0:
+            chunk_bytes = alignment
+        aligned_size = int(math.ceil(size_bytes / alignment) * alignment)
+        return chunk_bytes, int(math.ceil(aligned_size / chunk_bytes))
+
+    def get_rps_layer_transfer_time_ms(
+        self,
+        size_bytes: int,
+        pool_concurrency: int = 1,
+        switch_concurrency: int = 1,
+        *,
+        fixed_latency_ms: float | None = None,
+        extra_latency_ms: float = 0.0,
+        per_chunk_fixed_latency: bool = False,
+    ) -> float:
+        """Analytical RPS RDMA duration for one layer's exact payload.
+
+        With ``per_chunk_fixed_latency=True`` this implements the experiment
+        model directly:
+
+        ``K * (ssd_latency + network_latency) + D/B_pool + D/B_switch``.
+
+        ``extra_latency_ms`` is a layer-level GC tail delta, not a second
+        charge per chunk.  This is intentional: the four CSV arms describe a
+        layer-level tail event while the normal fixed overhead is per RDMA
+        chunk.
+        """
+        size_bytes = max(int(size_bytes), 0)
+        fixed = (
+            float(self._config.rps_per_ssd_read_latency_ms)
+            if fixed_latency_ms is None
+            else max(float(fixed_latency_ms), 0.0)
+        )
+        if size_bytes <= 0:
+            return fixed + float(self._config.rps_network_latency_ms)
+
+        if not per_chunk_fixed_latency:
+            return self.get_rps_net_time_ms(
+                size_bytes,
+                False,
+                pool_concurrency,
+                switch_concurrency,
+            ) + max(float(extra_latency_ms), 0.0)
+
+        _, num_chunks = self._rps_chunk_spec(size_bytes)
+        pool_data_ms = self.get_transfer_time_ms(
+            size_bytes,
+            self._rps_pool_bandwidth_gbps(False),
+            0.0,
+            pool_concurrency,
+        )
+        switch_data_ms = self.get_transfer_time_ms(
+            size_bytes,
+            self._rps_switch_bandwidth_gbps(),
+            0.0,
+            switch_concurrency,
+        )
+        fixed_per_chunk_ms = fixed + float(self._config.rps_network_latency_ms)
+        return (
+            float(num_chunks) * fixed_per_chunk_ms
+            + pool_data_ms
+            + switch_data_ms
+            + max(float(extra_latency_ms), 0.0)
+        )
+
     def get_rps_pool_time_ms(
         self,
         size_bytes: int,

@@ -691,6 +691,62 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
             )
         },
     )
+    # ------------------------------------------------------------------
+    # Analytical layerwise LOAD / RECOMPUTE experiment controls.
+    #
+    # These fields are deliberately separate from the legacy ``enable_rps_gc``
+    # service model.  The experiment model uses a deterministic per-request /
+    # per-layer Bernoulli sequence and applies the GC arm as one tail delta on
+    # top of the normal per-RDMA-chunk fixed latency.
+    # ------------------------------------------------------------------
+    rps_analytic_gc_enabled: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Enable the analytical per-layer RPS GC sequence used by the "
+                "layerwise LOAD/RECOMPUTE experiment."
+            )
+        },
+    )
+    rps_analytic_gc_probability: float = field(
+        default=0.0,
+        metadata={
+            "help": "True-GC probability for each request/layer in the analytical experiment.",
+        },
+    )
+    rps_analytic_gc_latency_ms: float = field(
+        default=0.065,
+        metadata={
+            "help": "SSD tail latency arm in milliseconds (the normal arm is rps_per_ssd_read_latency_ms).",
+        },
+    )
+    rps_analytic_predictor_recall: float = field(
+        default=0.68,
+        metadata={
+            "help": "Probability that the analytical predictor recognizes a true GC layer.",
+        },
+    )
+    rps_analytic_gc_seed: int = field(
+        default=0,
+        metadata={
+            "help": "Seed for the deterministic true-GC request/layer sequence.",
+        },
+    )
+    rps_analytic_predictor_seed: int = field(
+        default=0,
+        metadata={
+            "help": "Independent seed for the analytical predictor recognition sequence.",
+        },
+    )
+    rps_analytic_fixed_latency_per_chunk: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Charge the normal RPS fixed latency once per registered RDMA "
+                "chunk in the analytical layerwise path."
+            )
+        },
+    )
 
     def __post_init__(self) -> None:
         _require_non_negative(self.cpu_capacity_gb, "cpu_capacity_gb")
@@ -963,6 +1019,24 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
             )
         _require_positive(self.rps_buffer_pool_mb, "rps_buffer_pool_mb")
         _require_non_negative(self.rps_chunk_size_mb, "rps_chunk_size_mb")
+        _require_non_negative(
+            self.rps_analytic_gc_probability,
+            "rps_analytic_gc_probability",
+        )
+        if self.rps_analytic_gc_probability > 1.0:
+            raise ValueError(
+                "rps_analytic_gc_probability must be in [0, 1], "
+                f"got {self.rps_analytic_gc_probability}"
+            )
+        _require_non_negative(
+            self.rps_analytic_gc_latency_ms,
+            "rps_analytic_gc_latency_ms",
+        )
+        if not 0.0 <= self.rps_analytic_predictor_recall <= 1.0:
+            raise ValueError(
+                "rps_analytic_predictor_recall must be in [0, 1], "
+                f"got {self.rps_analytic_predictor_recall}"
+            )
         if (
             self.rps_alignment_bytes < 512
             or (self.rps_alignment_bytes & (self.rps_alignment_bytes - 1)) != 0

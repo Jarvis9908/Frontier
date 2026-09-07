@@ -7,6 +7,7 @@ import pytest
 
 from frontier.config.multi_level_cache_config import AnalyticalMultiLevelCacheConfig
 from frontier.kv_cache.base_kv_cache_manager import KVCacheManager
+from frontier.kv_cache.rps_pool import RpsPoolState
 from frontier.kv_cache.tiered_cache_manager import KVCacheTier, TieredCacheManager
 
 
@@ -89,6 +90,40 @@ def test_gpu_then_cpu_contiguous_prefix() -> None:
     assert result.cpu_hashes == [22]
     assert result.cpu_tokens == 16
     assert result.pending_tokens == 0
+
+
+def test_force_rps_prefix_lookup_bypasses_gpu_and_lower_local_tiers() -> None:
+    manager = _make_manager(num_cpu_blocks=8, num_ssd_blocks=8)
+    _seed_gpu_block(manager, 11)
+    _seed_gpu_block(manager, 22)
+
+    config = AnalyticalMultiLevelCacheConfig(
+        cpu_capacity_gb=0.0,
+        ssd_capacity_gb=0.0,
+        rps_ssds_per_server=92,
+    )
+    pool = RpsPoolState(
+        config=config,
+        num_rps_blocks=8,
+        bytes_per_block=100,
+        num_servers=1,
+    )
+    server = pool.server(0)
+    assert server is not None
+    server.complete_store(
+        server.begin_store([11, 22], KVCacheTier.RPS), KVCacheTier.RPS
+    )
+    manager._rps_pool = pool
+
+    request = _make_request(1, [11, 22, 33], num_prefill_tokens=48)
+    request.force_rps_prefix_lookup = True
+    result = manager.lookup_prefix_blocks(request)
+
+    assert result.gpu_blocks == []
+    assert result.cpu_hashes == []
+    assert result.ssd_hashes == []
+    assert result.rps_hashes == [11, 22]
+    assert result.rps_tokens == 32
 
 
 def test_cpu_hit_after_gpu_miss_is_not_contiguous() -> None:

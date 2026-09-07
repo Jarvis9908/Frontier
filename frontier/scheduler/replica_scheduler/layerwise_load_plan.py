@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import Dict, List
 
 
 @dataclass
@@ -45,6 +45,15 @@ class LayerwiseLoadPlan:
     rps_in_flight_layers: int = 0
     aborted: bool = False
 
+    # Analytical one-layer-ahead policy state.  A layer marked RECOMPUTE is
+    # logically ready once its preceding layer has completed; the scheduler
+    # charges ``recompute_ms`` before the normal layer compute starts.  Keeping
+    # this state on the plan lets the existing layerwise readiness gate remain
+    # the single source of truth for both LOAD and RECOMPUTE paths.
+    layer_decisions: Dict[int, str] = field(default_factory=dict)
+    recompute_ms: Dict[int, float] = field(default_factory=dict)
+    last_actual_window_ms: float = 0.0
+
     # Hashes that currently have a usable CPU copy for the CPU->GPU chain.
     # Initialized with the statically known CPU-tier hits and extended as
     # SSD->CPU promotions complete (SSD below-hits have no static cpu_hashes).
@@ -75,10 +84,23 @@ class LayerwiseLoadPlan:
         RPS rdma-only plans gate on ``rps_loaded_upto`` (direct read chain).
         """
         if self.is_gds and not self.cpu_hashes:
-            return self.ssd_loaded_upto
-        if self.is_rps_rdma and not self.cpu_hashes:
-            return self.rps_loaded_upto
-        return self.loaded_upto
+            loaded_upto = self.ssd_loaded_upto
+        elif self.is_rps_rdma and not self.cpu_hashes:
+            loaded_upto = self.rps_loaded_upto
+        else:
+            loaded_upto = self.loaded_upto
+
+        # A source load counter is contiguous for the normal pipeline, while
+        # RECOMPUTE layers create holes in that counter.  Advance through the
+        # union of source-loaded layers and logically-ready recompute layers.
+        # This also handles a later LOAD after one or more skipped layers.
+        ready = -1
+        for layer_id in range(max(int(self.num_layers), 1)):
+            if layer_id <= loaded_upto or layer_id in self.recompute_ms:
+                ready = layer_id
+                continue
+            break
+        return ready
 
     def __post_init__(self) -> None:
         # CPU-tier hits always stage through host memory (CPU->GPU chain)

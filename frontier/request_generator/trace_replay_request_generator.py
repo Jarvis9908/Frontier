@@ -50,6 +50,23 @@ def _parse_optional_float(value) -> float | None:
     return float(value)
 
 
+def _parse_optional_bool(value) -> bool:
+    if _is_missing_value(value):
+        return False
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip().lower()
+        if not stripped:
+            return False
+        if stripped in {"1", "true", "yes", "y", "on"}:
+            return True
+        if stripped in {"0", "false", "no", "n", "off"}:
+            return False
+        raise ValueError(f"Unsupported boolean value: {value!r}")
+    return bool(int(value))
+
+
 def _parse_thinking_round_plans(value) -> list[RequestRoundPlan] | None:
     if _is_missing_value(value):
         return None
@@ -194,6 +211,9 @@ class TraceReplayRequestGenerator(BaseRequestGenerator):
             elif isinstance(cohort, str):
                 cohort = cohort.strip() or None
             block_hash_ids = _parse_block_hash_ids(row.get("block_hash_ids"))
+            force_rps_prefix_lookup = _parse_optional_bool(
+                row.get("force_rps_prefix_lookup")
+            )
             row_thinking_depth = _parse_optional_int(row.get("thinking_depth"))
             row_tool_call_latency = _parse_optional_float(row.get("tool_call_latency"))
             row_thinking_round_plans = _parse_thinking_round_plans(
@@ -213,6 +233,7 @@ class TraceReplayRequestGenerator(BaseRequestGenerator):
                     block_hash_ids=block_hash_ids,
                     session_id=session_id,
                     cohort=cohort,
+                    force_rps_prefix_lookup=force_rps_prefix_lookup,
                 )
                 requests.append(request)
                 continue
@@ -248,6 +269,7 @@ class TraceReplayRequestGenerator(BaseRequestGenerator):
                 thinking_depth=thinking_depth,
                 tool_call_latency=row_tool_call_latency,
                 thinking_round_plans=row_thinking_round_plans,
+                force_rps_prefix_lookup=force_rps_prefix_lookup,
             )
 
             requests.append(request)

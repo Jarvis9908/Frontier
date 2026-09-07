@@ -91,8 +91,15 @@ class KVCacheManager:
 
         block_hashes = self._get_request_block_hashes(request)
         computed_blocks: list[KVCacheBlock] = []
+        force_rps_prefix_lookup = bool(
+            getattr(request, "force_rps_prefix_lookup", False)
+        )
         for block_hash in block_hashes:
-            cached_block = self.block_pool.get_cached_block(block_hash)
+            cached_block = (
+                None
+                if force_rps_prefix_lookup
+                else self.block_pool.get_cached_block(block_hash)
+            )
             if cached_block is None:
                 break
             computed_blocks.append(cached_block)
@@ -103,10 +110,15 @@ class KVCacheManager:
         return computed_blocks, len(computed_blocks) * self.block_size
 
     def lookup_prefix_blocks(self, request: Request) -> PrefixLookupResult:
-        """Multi-tier prefix lookup: GPU pool first, then CPU tier.
+        """Multi-tier prefix lookup: GPU pool first, then lower tiers.
 
         Returns contiguous GPU blocks followed by contiguous CPU hashes; the
         scan stops at the first hash that is missing in every tier.
+
+        A request carrying ``force_rps_prefix_lookup`` is an experiment-only
+        source-selection override: GPU lookup is skipped so an already
+        populated lower-tier copy (normally RPS in the SSD study) is used.
+        This does not change GPU capacity or eviction behavior.
         """
         if not self.enable_caching:
             return PrefixLookupResult()
@@ -117,9 +129,16 @@ class KVCacheManager:
         ssd_hashes: list = []
         rps_hashes: list = []
         pending_tokens = 0
+        force_rps_prefix_lookup = bool(
+            getattr(request, "force_rps_prefix_lookup", False)
+        )
 
         for block_hash in block_hashes:
-            cached_block = self.block_pool.get_cached_block(block_hash)
+            cached_block = (
+                None
+                if force_rps_prefix_lookup
+                else self.block_pool.get_cached_block(block_hash)
+            )
             if cached_block is not None:
                 if block_hash in self._pending_load_hashes:
                     pending_tokens += self.block_size
@@ -131,24 +150,25 @@ class KVCacheManager:
             if multi_level_cache is not None:
                 from frontier.kv_cache.tiered_cache_manager import KVCacheTier
 
-                cpu_result = multi_level_cache.lookup_tier(
-                    block_hash, KVCacheTier.CPU
-                )
-                if cpu_result == TierLookupResult.HIT:
-                    cpu_hashes.append(block_hash)
-                    continue
-                if cpu_result == TierLookupResult.HIT_PENDING:
-                    pending_tokens += self.block_size
-                    break
-                ssd_result = multi_level_cache.lookup_tier(
-                    block_hash, KVCacheTier.SSD
-                )
-                if ssd_result == TierLookupResult.HIT:
-                    ssd_hashes.append(block_hash)
-                    continue
-                if ssd_result == TierLookupResult.HIT_PENDING:
-                    pending_tokens += self.block_size
-                    break
+                if not force_rps_prefix_lookup:
+                    cpu_result = multi_level_cache.lookup_tier(
+                        block_hash, KVCacheTier.CPU
+                    )
+                    if cpu_result == TierLookupResult.HIT:
+                        cpu_hashes.append(block_hash)
+                        continue
+                    if cpu_result == TierLookupResult.HIT_PENDING:
+                        pending_tokens += self.block_size
+                        break
+                    ssd_result = multi_level_cache.lookup_tier(
+                        block_hash, KVCacheTier.SSD
+                    )
+                    if ssd_result == TierLookupResult.HIT:
+                        ssd_hashes.append(block_hash)
+                        continue
+                    if ssd_result == TierLookupResult.HIT_PENDING:
+                        pending_tokens += self.block_size
+                        break
                 rps_result = TierLookupResult.MISS
                 if self._rps_pool is not None:
                     server_id = self._rps_pool.resolve_server_id(request)

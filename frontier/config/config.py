@@ -493,13 +493,16 @@ class VllmV1SchedulerConfig(BaseReplicaSchedulerConfig):
                 "'recompute_observable' uses only the current GC busy state "
                 "(gc_free_at) for the prediction; 'layer_abort' aborts "
                 "remaining layer loads mid-transfer when the observed stall "
-                "exceeds the remaining recompute cost (sensitivity)."
+                "exceeds the remaining recompute cost (sensitivity); "
+                "'layerwise_analytic_recompute' applies the per-layer, "
+                "one-layer-ahead analytical LOAD/RECOMPUTE policy."
             ),
             "choices": [
                 "wait_only",
                 "recompute_oracle",
                 "recompute_observable",
                 "layer_abort",
+                "layerwise_analytic_recompute",
             ],
         },
     )

@@ -48,6 +48,7 @@ class Request(BaseEntity):
         thinking_depth: int = 1,
         tool_call_latency: float = 0.001,
         thinking_round_plans: Optional[Sequence[RequestRoundPlan]] = None,
+        force_rps_prefix_lookup: bool = False,
     ):
         resolved_round_plans = self._resolve_thinking_round_plans(
             num_prefill_tokens=num_prefill_tokens,
@@ -72,6 +73,11 @@ class Request(BaseEntity):
         )
         self._session_id = session_id
         self._cohort = cohort
+        # Experiment-only cache-source control.  When enabled, the prefix
+        # lookup path deliberately skips GPU blocks and probes lower tiers.
+        # It is used by controlled RPS residency experiments and is not a
+        # general cache-eviction policy.
+        self._force_rps_prefix_lookup = bool(force_rps_prefix_lookup)
         self._num_prefill_tokens_cached = 0
 
         # Multi-round scheduling support for pingpong-pipeline mode
@@ -506,6 +512,16 @@ class Request(BaseEntity):
     @property
     def session_id(self) -> Optional[int]:
         return self._session_id
+
+    @property
+    def force_rps_prefix_lookup(self) -> bool:
+        """Whether this request must source its cached prefix from RPS.
+
+        This request-scoped flag is intentionally orthogonal to GPU capacity:
+        it lets an experiment measure RPS layerwise load/recompute after a
+        warm-up has populated RPS without fabricating HBM evictions.
+        """
+        return self._force_rps_prefix_lookup
 
     @property
     def cohort(self) -> Optional[str]:
@@ -1900,6 +1916,7 @@ class Request(BaseEntity):
             "num_prefill_tokens_cached": self._num_prefill_tokens_cached,
             "block_hash_ids": self._block_hash_ids,
             "session_id": self._session_id,
+            "force_rps_prefix_lookup": self._force_rps_prefix_lookup,
             "cohort": self._cohort,
             "scheduled": self._scheduled,
             "preempted": self._preempted,

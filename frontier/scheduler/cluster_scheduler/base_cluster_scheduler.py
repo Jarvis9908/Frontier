@@ -1834,6 +1834,7 @@ class BaseClusterScheduler(ABC):
                     next_layer_execution_time.get_single_layer_attention_time() * 1e-3
                 )
                 total_time_to_next_sync = attention_time
+                previous_window_ms = execution_time.get_single_layer_block_time()
 
                 for dp_id, batch in dp_batches.items():
                     if batch.is_idle:
@@ -1842,11 +1843,24 @@ class BaseClusterScheduler(ABC):
                             f"(replica={replica_id}, dp_id={dp_id}, layer={layer_id})"
                         )
                         continue
-                    # Layerwise load gate: the next layer's pre_moe sync waits
-                    # until that layer's KV has been loaded for this DP lane.
+                    # A decision for layer l is made when layer l-1 starts.
+                    # Here the post_moe boundary is the start of the next
+                    # layer's attention window, so the one-layer-ahead target
+                    # is next_layer_id + 1 (not next_layer_id). The latter
+                    # would start the load one full layer too late and create
+                    # an artificial bubble even when LOAD is selected.
                     replica_scheduler = self.get_dp_replica_scheduler(
                         replica_id, dp_id
                     )
+                    recompute_delay = 0.0
+                    if hasattr(
+                        replica_scheduler, "layerwise_recompute_delay_s"
+                    ):
+                        recompute_delay = (
+                            replica_scheduler.layerwise_recompute_delay_s(
+                                batch, next_layer_id
+                            )
+                        )
                     if (
                         hasattr(replica_scheduler, "is_layerwise_layer_ready")
                         and not replica_scheduler.is_layerwise_layer_ready(
@@ -1869,11 +1883,44 @@ class BaseClusterScheduler(ABC):
                                 cluster_type=self._cluster_type,
                                 kind="moe",
                                 stage_execution_time=total_time_to_next_sync,
+                                previous_window_ms=(
+                                    next_layer_execution_time.get_single_layer_block_time()
+                                    + recompute_delay * 1e3
+                                ),
                             )
                         continue
+                    if hasattr(
+                        replica_scheduler, "prepare_layerwise_next_load"
+                    ):
+                        analytic_enabled = bool(
+                            getattr(
+                                replica_scheduler,
+                                "analytic_layerwise_enabled",
+                                lambda: False,
+                            )()
+                        )
+                        lookahead_layer_id = (
+                            next_layer_id + 1
+                            if analytic_enabled
+                            else next_layer_id
+                        )
+                        lookahead_window_ms = (
+                            next_layer_execution_time.get_single_layer_block_time()
+                            + recompute_delay * 1e3
+                            if analytic_enabled
+                            else previous_window_ms
+                        )
+                        events.extend(
+                            replica_scheduler.prepare_layerwise_next_load(
+                                batch,
+                                layer_id=lookahead_layer_id,
+                                previous_window_ms=lookahead_window_ms,
+                                time=time + recompute_delay,
+                            )
+                        )
                     events.append(
                         PrefillSyncEvent(
-                            time + total_time_to_next_sync,
+                            time + recompute_delay + total_time_to_next_sync,
                             replica_id,
                             stage_id,
                             batch,

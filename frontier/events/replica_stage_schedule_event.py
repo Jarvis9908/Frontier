@@ -270,6 +270,13 @@ class ReplicaStageScheduleEvent(BaseEvent):
                         raise ValueError(f"Invalid attention_time_ms: {attention_time_ms}")
 
                     attention_time = attention_time_ms * 1e-3
+                    # The first sync is emitted after the attention portion,
+                    # but C_0 is the full layer-0 GPU window. Keep the event
+                    # timing in attention units while feeding the analytical
+                    # policy the full block time.
+                    layer_window_time = (
+                        execution_time.get_single_layer_block_time() * 1e-3
+                    )
 
                     debug_logger.info(
                         f"[EXEC_TIME_OK_{self._cluster_type.name}] batch_id={batch.id}, attention_time_ms={attention_time_ms:.6f}, "
@@ -306,12 +313,30 @@ class ReplicaStageScheduleEvent(BaseEvent):
                                 cluster_type=self._cluster_type,
                                 kind="moe",
                                 stage_execution_time=attention_time,
+                                previous_window_ms=layer_window_time * 1e3,
                             )
                         return []
-                    # Schedule first sync point (pre_moe) after first layer's attention computation
-                    return [
+                    # Schedule first sync point (pre_moe) after first layer's
+                    # attention computation.  The analytical layerwise policy
+                    # also starts layer-1 RPS prefetch at layer-0 compute
+                    # start, preserving the one-layer-ahead overlap window.
+                    layer_start = self.time
+                    next_load_events = []
+                    if hasattr(
+                        replica_scheduler, "schedule_layerwise_compute_start"
+                    ):
+                        layer_start, next_load_events = (
+                            replica_scheduler.schedule_layerwise_compute_start(
+                                batch,
+                                layer_id=0,
+                                start_time=self.time,
+                                layer_execution_time=attention_time,
+                                previous_window_ms=layer_window_time * 1e3,
+                            )
+                        )
+                    return next_load_events + [
                         PrefillSyncEvent(
-                            self.time + attention_time,
+                            layer_start + attention_time,
                             self._replica_id,
                             self._stage_id,
                             batch,
@@ -784,9 +809,20 @@ class ReplicaStageScheduleEvent(BaseEvent):
                         cluster_type=self._cluster_type,
                     )
                 return []
-            return [
+            layer_start = self.time
+            next_load_events = []
+            if hasattr(replica_scheduler, "schedule_layerwise_compute_start"):
+                layer_start, next_load_events = (
+                    replica_scheduler.schedule_layerwise_compute_start(
+                        batch,
+                        layer_id=0,
+                        start_time=self.time,
+                        layer_execution_time=single_layer_time,
+                    )
+                )
+            return next_load_events + [
                 PrefillLayerEndEvent(
-                    self.time + single_layer_time,
+                    layer_start + single_layer_time,
                     self._replica_id,
                     self._stage_id,
                     batch,

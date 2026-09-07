@@ -17,6 +17,7 @@ Reference:
 """
 
 from collections import deque
+import hashlib
 import json
 import logging
 from math import ceil
@@ -159,6 +160,16 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         self._load_policy_margin = float(
             getattr(self._config, "load_policy_margin", 10.0)
         )
+        self._layerwise_recompute_enabled = (
+            self._load_policy == "layerwise_analytic_recompute"
+        )
+        self._rps_analytic_gc_enabled = False
+        self._rps_analytic_gc_probability = 0.0
+        self._rps_analytic_gc_latency_ms = 0.065
+        self._rps_analytic_predictor_recall = 0.68
+        self._rps_analytic_gc_seed = 0
+        self._rps_analytic_predictor_seed = 0
+        self._rps_analytic_fixed_latency_per_chunk = False
         self._enable_phase_aware_thinking_profile = bool(
             getattr(self._config, "enable_phase_aware_thinking_profile", False)
         )
@@ -578,6 +589,9 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                             0.0,
                         )
                     )
+            self._configure_analytic_layerwise_policy(
+                multi_level_cache_config
+            )
             self._kv_cache_manager = ReplicaKVCacheManager(
                 block_size=int(self._config.block_size),
                 num_gpu_blocks=int(self._config.num_blocks),
@@ -646,6 +660,505 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
     def _rps_node_bytes_per_block(self, bytes_per_block: int) -> int:
         ranks = int(getattr(self, "_rps_ranks_per_node", 1) or 1)
         return int(bytes_per_block) * ranks
+
+    def _configure_analytic_layerwise_policy(self, cache_config) -> None:
+        """Load the optional analytical GC/policy controls from cache config.
+
+        The top-level ``load_policy`` selects whether the per-layer decision
+        is active.  The cache config owns the latency-arm and deterministic
+        random-stream parameters so wait-only and optimized runs can share
+        the same true-GC sequence.
+        """
+        if cache_config is None:
+            return
+        self._rps_analytic_gc_enabled = bool(
+            getattr(cache_config, "rps_analytic_gc_enabled", False)
+        )
+        self._rps_analytic_gc_probability = float(
+            getattr(cache_config, "rps_analytic_gc_probability", 0.0)
+        )
+        self._rps_analytic_gc_latency_ms = float(
+            getattr(cache_config, "rps_analytic_gc_latency_ms", 0.065)
+        )
+        self._rps_analytic_predictor_recall = float(
+            getattr(cache_config, "rps_analytic_predictor_recall", 0.68)
+        )
+        self._rps_analytic_gc_seed = int(
+            getattr(cache_config, "rps_analytic_gc_seed", 0)
+        )
+        self._rps_analytic_predictor_seed = int(
+            getattr(cache_config, "rps_analytic_predictor_seed", 0)
+        )
+        self._rps_analytic_fixed_latency_per_chunk = bool(
+            getattr(cache_config, "rps_analytic_fixed_latency_per_chunk", False)
+        )
+
+    @staticmethod
+    def _analytic_unit_interval(seed: int, request_id: int, layer_id: int, stream: str) -> float:
+        """Stable [0, 1) value independent of Python's hash randomization."""
+        payload = f"{stream}:{int(seed)}:{int(request_id)}:{int(layer_id)}".encode(
+            "utf-8"
+        )
+        digest = hashlib.blake2b(payload, digest_size=8).digest()
+        return int.from_bytes(digest, "big") / float(1 << 64)
+
+    def _analytic_true_gc(self, request_id: int, layer_id: int) -> bool:
+        if not bool(getattr(self, "_rps_analytic_gc_enabled", False)):
+            return False
+        probability = float(self._rps_analytic_gc_probability)
+        if probability <= 0.0:
+            return False
+        if probability >= 1.0:
+            return True
+        return self._analytic_unit_interval(
+            self._rps_analytic_gc_seed,
+            request_id,
+            layer_id,
+            "true_gc",
+        ) < probability
+
+    def _analytic_predicted_gc(
+        self, request_id: int, layer_id: int, actual_gc: bool
+    ) -> bool:
+        if not actual_gc:
+            return False
+        return self._analytic_unit_interval(
+            self._rps_analytic_predictor_seed,
+            request_id,
+            layer_id,
+            "predictor",
+        ) < self._rps_analytic_predictor_recall
+
+    def _model_layer_bytes_per_block(
+        self, layer_id: int, num_layers: int, bytes_per_block: int
+    ) -> int:
+        """Return exact per-rank cached bytes for one prefix block/layer.
+
+        V4 and K3 already expose the same heterogeneous cache layout used by
+        ``MemoryPlanner``.  Generic models retain the historical uniform
+        division so this feature remains backward compatible outside the two
+        experiment models.
+        """
+        layer_id = max(int(layer_id), 0)
+        num_layers = max(int(num_layers), 1)
+        model = getattr(
+            getattr(self, "_memory_planner", None), "_replica_config", None
+        )
+        model = getattr(model, "model_config", None)
+        if model is None:
+            base = max(int(bytes_per_block) // num_layers, 1)
+            if layer_id >= num_layers - 1:
+                return max(int(bytes_per_block) - base * (num_layers - 1), 1)
+            return base
+
+        try:
+            family_id = model.get_attention_family().family_id
+        except Exception:
+            family_id = ""
+
+        if family_id == "sparse_mla_v4_attention":
+            return max(
+                int(model.get_v4_kv_cache_bytes_per_block(layer_id, int(self._config.block_size))),
+                1,
+            )
+
+        if family_id == "kimi_k3_hybrid_attention":
+            if bool(model.is_kda_layer(layer_id)):
+                linear = model.linear_attn_config or {}
+                heads = int(linear.get("num_heads", 0) or 0)
+                head_dim = int(linear.get("head_dim", 0) or 0)
+                conv_kernel = int(linear.get("short_conv_kernel_size", 4) or 4)
+                attn_tp = max(
+                    1,
+                    int(
+                        getattr(
+                            getattr(self, "_replica_config", None),
+                            "attn_tensor_parallel_size",
+                            1,
+                        )
+                        or 1
+                    ),
+                )
+                local_heads = max(1, heads // attn_tp)
+                state_bytes = (
+                    local_heads * head_dim * head_dim
+                    + (3 * heads * head_dim // attn_tp) * (conv_kernel - 1)
+                ) * 2
+                return max(int(state_bytes), 1)
+            kv_rank = int(getattr(model, "kv_lora_rank", 0) or 0)
+            return max(int(2 * kv_rank * int(self._config.block_size)), 1)
+
+        base = max(int(bytes_per_block) // num_layers, 1)
+        if layer_id >= num_layers - 1:
+            return max(int(bytes_per_block) - base * (num_layers - 1), 1)
+        return base
+
+    def _rps_shared_layer_bytes_for_layer(
+        self,
+        bytes_per_block: int,
+        num_layers: int,
+        num_blocks: int,
+        layer_id: int,
+    ) -> int:
+        per_layer = self._model_layer_bytes_per_block(
+            layer_id, num_layers, bytes_per_block
+        )
+        attn_tp = int(getattr(self, "_rps_attn_tp", 1) or 1)
+        return max(per_layer * int(num_blocks) * attn_tp, 1)
+
+    def _layer_recompute_cost_ms(self, prefix_cached_tokens: int, layer_id: int) -> float:
+        """Return R_l from only the allowlisted KV-producing roofline ops."""
+        tokens = max(int(prefix_cached_tokens), 0)
+        if tokens <= 0:
+            return 0.0
+        predictor = self._get_execution_time_predictor()
+        if predictor is None or not hasattr(predictor, "predict_attention_layer_time"):
+            return 0.0
+        try:
+            from types import SimpleNamespace
+
+            fake_batch = SimpleNamespace(
+                num_prefill_tokens=tokens,
+                num_decode_tokens=0,
+                num_tokens=tokens,
+                total_num_tokens=tokens,
+            )
+            attention = predictor.predict_attention_layer_time(
+                fake_batch,
+                int(layer_id),
+                self._cluster_type,
+            )
+            model = getattr(
+                getattr(self, "_memory_planner", None), "_replica_config", None
+            )
+            model = getattr(model, "model_config", None)
+            family_id = ""
+            if model is not None:
+                try:
+                    family_id = model.get_attention_family().family_id
+                except Exception:
+                    family_id = ""
+
+            def value(name: str) -> float:
+                return max(float(getattr(attention, name, 0.0) or 0.0), 0.0)
+
+            if family_id == "sparse_mla_v4_attention":
+                names = (
+                    "attn_v4_compressor_time",
+                    "attn_v4_swa_kv_cache_save_time",
+                    "attn_v4_compressed_kv_cache_save_time",
+                )
+            elif family_id == "kimi_k3_hybrid_attention":
+                if model is not None and bool(model.is_kda_layer(int(layer_id))):
+                    names = (
+                        "attn_kda_proj_time",
+                        "attn_kda_conv_time",
+                        "attn_kda_gate_time",
+                        "attn_kda_prefill_time",
+                        "attn_kda_state_save_time",
+                    )
+                else:
+                    names = (
+                        "attn_mla_prefill_kv_up_proj_time",
+                        "attn_mla_kv_cache_save_time",
+                    )
+            else:
+                names = ("attention_kv_cache_save_execution_time",)
+            return sum(value(name) for name in names)
+        except Exception:
+            # The experiment models use the theoretical predictor.  A zero
+            # fallback keeps older predictor configurations on wait-only
+            # semantics instead of making scheduler admission fail.
+            return 0.0
+
+    def _analytic_layer_latency_ms(
+        self,
+        *,
+        request_id: int,
+        layer_id: int,
+        size_bytes: int,
+        actual_gc: bool,
+        predicted_gc: bool,
+        server_id: int = -1,
+    ) -> Dict[str, Any]:
+        predictor = self._tier_transfer_predictor
+        pool = self._rps_pool
+        if predictor is None or pool is None:
+            return {
+                "predicted_i_ms": 0.0,
+                "actual_i_ms": 0.0,
+                "pool_concurrency": 0,
+                "switch_concurrency": 0,
+                "chunk_count": 0,
+            }
+        if server_id < 0:
+            request = self._find_request_by_id(request_id)
+            if request is not None:
+                server_id = self._rps_server_id(request)
+            else:
+                server_id = 0
+        server_ledger = pool.server_ledger(server_id)
+        pool_concurrency = (
+            server_ledger.concurrency("rps_read") + 1
+            if server_ledger is not None
+            else 1
+        )
+        switch_concurrency = pool.switch_ledger.concurrency("rps_switch_read") + 1
+        cache_config = getattr(self, "_multi_level_cache_config", None)
+        per_chunk = bool(
+            getattr(self, "_rps_analytic_fixed_latency_per_chunk", False)
+            or getattr(cache_config, "rps_analytic_fixed_latency_per_chunk", False)
+        )
+        normal_latency_ms = float(
+            getattr(cache_config, "rps_per_ssd_read_latency_ms", 0.065)
+            if cache_config is not None
+            else 0.065
+        )
+        extra_ms = max(self._rps_analytic_gc_latency_ms - normal_latency_ms, 0.0)
+        predicted_i_ms = predictor.get_rps_layer_transfer_time_ms(
+            size_bytes,
+            pool_concurrency,
+            switch_concurrency,
+            fixed_latency_ms=normal_latency_ms,
+            extra_latency_ms=extra_ms if predicted_gc else 0.0,
+            per_chunk_fixed_latency=per_chunk,
+        )
+        actual_i_ms = predictor.get_rps_layer_transfer_time_ms(
+            size_bytes,
+            pool_concurrency,
+            switch_concurrency,
+            fixed_latency_ms=normal_latency_ms,
+            extra_latency_ms=extra_ms if actual_gc else 0.0,
+            per_chunk_fixed_latency=per_chunk,
+        )
+        chunk_count = predictor._rps_chunk_spec(size_bytes)[1]
+        return {
+            "predicted_i_ms": float(predicted_i_ms),
+            "actual_i_ms": float(actual_i_ms),
+            "pool_concurrency": int(pool_concurrency),
+            "switch_concurrency": int(switch_concurrency),
+            "chunk_count": int(chunk_count),
+        }
+
+    def _start_analytic_rps_layer_load(
+        self, plan, layer_id: int, time: float
+    ) -> Optional[Any]:
+        """Start one exact-byte RPS layer read for the analytic path."""
+        from frontier.events.kv_cache_load_start_event import KVCacheLoadStartEvent
+        from frontier.kv_cache.tiered_cache_manager import KVCacheTier
+
+        pool = self._rps_pool
+        if pool is None or self._tier_transfer_predictor is None:
+            return None
+        tier_cache = self._multi_level_cache_for_domain(plan.domain_id)
+        if tier_cache is None:
+            return None
+        if layer_id < 0 or layer_id >= int(plan.num_layers):
+            return None
+        if int(layer_id) != int(plan.next_rps_load_layer):
+            return None
+        if not plan.rps_hashes:
+            return None
+        # With load_pipeline_depth=1, a layer may start only after the
+        # preceding source layer is actually ready (or was explicitly marked
+        # RECOMPUTE).  The decision can be recorded earlier, while the RPS
+        # buffer is occupied, but that must never allow a later LOAD to jump
+        # over the deferred layer.
+        contiguous_next = int(plan.ready_upto()) + 1
+        if int(layer_id) != contiguous_next:
+            _log_frontier_vllm_v1_schedule_decision(
+                {
+                    "event": "layerwise_analytic_load_deferred",
+                    "request_id": int(plan.request_id),
+                    "layer_id": int(layer_id),
+                    "reason": "non_contiguous_ready",
+                    "ready_upto": int(plan.ready_upto()),
+                    "next_rps_load_layer": int(plan.next_rps_load_layer),
+                }
+            )
+            return None
+
+        bytes_per_block = tier_cache.bytes_per_block
+        layer_bytes = self._rps_shared_layer_bytes_for_layer(
+            bytes_per_block,
+            plan.num_layers,
+            len(plan.rps_hashes),
+            layer_id,
+        )
+        budget = self._rps_budget_for_domain(plan.domain_id)
+        if budget is not None and not budget.try_reserve(layer_bytes):
+            return None
+
+        actual_gc = self._analytic_true_gc(plan.request_id, layer_id)
+        predicted_gc = self._analytic_predicted_gc(
+            plan.request_id, layer_id, actual_gc
+        )
+        timing = self._analytic_layer_latency_ms(
+            request_id=plan.request_id,
+            layer_id=layer_id,
+            size_bytes=layer_bytes,
+            actual_gc=actual_gc,
+            predicted_gc=predicted_gc,
+            server_id=int(plan.server_id),
+        )
+        server_ledger = pool.server_ledger(plan.server_id)
+        if server_ledger is None:
+            if budget is not None:
+                budget.release(layer_bytes)
+            return None
+        server_ledger.begin("rps_read")
+        pool.switch_ledger.begin("rps_switch_read")
+        plan.rps_in_flight_layers += 1
+        plan.next_rps_load_layer = max(
+            int(plan.next_rps_load_layer), int(layer_id) + 1
+        )
+        _log_frontier_vllm_v1_schedule_decision(
+            {
+                "event": "layerwise_analytic_load_start",
+                "request_id": int(plan.request_id),
+                "layer_id": int(layer_id),
+                "size_bytes": int(layer_bytes),
+                "chunk_count": int(timing["chunk_count"]),
+                "actual_gc": bool(actual_gc),
+                "transfer_time_ms": round(float(timing["actual_i_ms"]), 6),
+                "pool_concurrency": int(timing["pool_concurrency"]),
+                "switch_concurrency": int(timing["switch_concurrency"]),
+            }
+        )
+        return KVCacheLoadStartEvent(
+            time,
+            self._replica_id,
+            self._dp_id,
+            self._cluster_type,
+            KVCacheTier.RPS,
+            "rps_to_gpu",
+            list(plan.rps_hashes),
+            layer_bytes,
+            float(timing["actual_i_ms"]),
+            [plan.request_id],
+            True,
+            plan.domain_id,
+            int(layer_id),
+            plan.num_layers,
+            server_id=plan.server_id,
+        )
+
+    def prepare_layerwise_next_load(
+        self,
+        batch,
+        *,
+        layer_id: int,
+        previous_window_ms: float,
+        time: float,
+    ) -> List[Any]:
+        """Make and enact the one-layer-ahead LOAD/RECOMPUTE decisions.
+
+        The method is called when the current layer's normal GPU compute
+        starts.  It records the decision for the next layer and, for LOAD,
+        emits its RPS read at that same timestamp.  RECOMPUTE emits no I/O;
+        the caller obtains the extra serial GPU delay through
+        ``layerwise_recompute_delay_s``.
+        """
+        if not bool(getattr(self, "_layerwise_recompute_enabled", False)):
+            return []
+        events: List[Any] = []
+        for request in getattr(batch, "requests", []):
+            plan = self._layerwise_load_plans.get(request.id)
+            if plan is None or not plan.is_rps_rdma:
+                continue
+            next_layer = int(layer_id)
+            if next_layer <= 0 or next_layer >= int(plan.num_layers):
+                continue
+            if next_layer in plan.layer_decisions:
+                continue
+            multi_level_cache = self._multi_level_cache_for_domain(
+                plan.domain_id
+            )
+            if multi_level_cache is None:
+                continue
+            layer_bytes = self._rps_shared_layer_bytes_for_layer(
+                multi_level_cache.bytes_per_block,
+                plan.num_layers,
+                len(plan.rps_hashes),
+                next_layer,
+            )
+            actual_gc = self._analytic_true_gc(plan.request_id, next_layer)
+            predicted_gc = self._analytic_predicted_gc(
+                plan.request_id, next_layer, actual_gc
+            )
+            timing = self._analytic_layer_latency_ms(
+                request_id=plan.request_id,
+                layer_id=next_layer,
+                size_bytes=layer_bytes,
+                actual_gc=actual_gc,
+                predicted_gc=predicted_gc,
+                server_id=int(plan.server_id),
+            )
+            recompute_ms = self._layer_recompute_cost_ms(
+                plan.prefix_cached_tokens, next_layer
+            )
+            c_prev_ms = max(
+                float(previous_window_ms), float(plan.last_actual_window_ms), 0.0
+            )
+            decision = (
+                "recompute"
+                if float(timing["predicted_i_ms"]) >= c_prev_ms + recompute_ms
+                else "load"
+            )
+            plan.layer_decisions[next_layer] = decision
+            plan.last_actual_window_ms = c_prev_ms
+            if decision == "recompute":
+                plan.recompute_ms[next_layer] = float(recompute_ms)
+            else:
+                load_event = self._start_analytic_rps_layer_load(
+                    plan, next_layer, time
+                )
+                if load_event is not None:
+                    events.append(load_event)
+            _log_frontier_vllm_v1_schedule_decision(
+                {
+                    "event": "layerwise_analytic_decision",
+                    "request_id": int(plan.request_id),
+                    "layer_id": int(next_layer),
+                    "decision": decision,
+                    "d_l_bytes": int(layer_bytes),
+                    "cached_prefix_tokens": int(plan.prefix_cached_tokens),
+                    "c_prev_actual_ms": round(float(c_prev_ms), 6),
+                    "c_prev_theoretical_ms": round(
+                        max(float(previous_window_ms), 0.0), 6
+                    ),
+                    "r_l_ms": round(float(recompute_ms), 6),
+                    "i_hat_ms": round(float(timing["predicted_i_ms"]), 6),
+                    "i_actual_ms": round(float(timing["actual_i_ms"]), 6),
+                    "actual_gc": bool(actual_gc),
+                    "predicted_gc": bool(predicted_gc),
+                    "chunk_count": int(timing["chunk_count"]),
+                    "pool_concurrency": int(timing["pool_concurrency"]),
+                    "switch_concurrency": int(timing["switch_concurrency"]),
+                    "decision_time_s": round(float(time), 9),
+                }
+            )
+        return events
+
+    def layerwise_recompute_delay_s(self, batch, layer_id: int) -> float:
+        """Return the serial R_l delay for the current batch/layer."""
+        if not bool(getattr(self, "_layerwise_recompute_enabled", False)):
+            return 0.0
+        return max(
+            (
+                float(
+                    self._layerwise_load_plans[request.id].recompute_ms.get(
+                        int(layer_id), 0.0
+                    )
+                )
+                for request in getattr(batch, "requests", [])
+                if request.id in self._layerwise_load_plans
+            ),
+            default=0.0,
+        ) * 1e-3
+
+    def analytic_layerwise_enabled(self) -> bool:
+        return bool(getattr(self, "_layerwise_recompute_enabled", False))
 
     def _rps_shared_layer_bytes(
         self, bytes_per_block: int, num_layers: int, num_blocks: int
@@ -3447,11 +3960,46 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 if self._rps_pool is None:
                     continue
                 if (
+                    bool(getattr(self, "_rps_analytic_gc_enabled", False))
+                    and plan.next_rps_load_layer == 0
+                ):
+                    plan.layer_decisions[0] = "load"
+                    analytic_event = self._start_analytic_rps_layer_load(
+                        plan, 0, time
+                    )
+                    if analytic_event is not None:
+                        events.append(analytic_event)
+                    continue
+                if (
                     plan.next_rps_load_layer < plan.num_layers
                     and plan.next_rps_load_layer
                     <= plan.rps_loaded_upto + 1
                 ):
                     layer_id = plan.next_rps_load_layer
+                    if bool(
+                        getattr(self, "_rps_analytic_gc_enabled", False)
+                    ):
+                        # Analytical loads must remain strictly contiguous.
+                        # A one-layer-ahead decision can be recorded before
+                        # the previous load releases the RDMA buffer budget;
+                        # retry the same next layer on the following schedule
+                        # boundary instead of advancing past a hole.
+                        if plan.layer_decisions.get(layer_id) != "recompute":
+                            # A one-layer-ahead plan must not turn an
+                            # undecided layer into an implicit LOAD.  Layer 0
+                            # is installed as the mandatory initial load at
+                            # admission; every later layer must first receive
+                            # an explicit analytic decision at the preceding
+                            # compute boundary.
+                            if plan.layer_decisions.get(layer_id) == "load":
+                                analytic_event = (
+                                    self._start_analytic_rps_layer_load(
+                                        plan, layer_id, time
+                                    )
+                                )
+                                if analytic_event is not None:
+                                    events.append(analytic_event)
+                        continue
                     per_layer_bytes = self._rps_shared_layer_bytes(
                         bytes_per_block,
                         plan.num_layers,
@@ -3962,6 +4510,19 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         if segment == "rps_to_gpu":
             pool = self._rps_pool
             rps_manager = pool.server(server_id) if pool is not None else None
+            first_plan = self._layerwise_load_plans.get(request_ids[0]) if request_ids else None
+            layer_bytes = (
+                self._rps_shared_layer_bytes_for_layer(
+                    bytes_per_block,
+                    num_layers,
+                    len(hashes),
+                    layer_id,
+                )
+                if bool(getattr(self, "_rps_analytic_gc_enabled", False))
+                else self._rps_shared_layer_bytes(
+                    bytes_per_block, num_layers, len(hashes)
+                )
+            )
             if rps_manager is not None:
                 rps_manager.on_rps_load_complete(
                     hashes, layer_id=layer_id, num_layers=num_layers
@@ -3973,16 +4534,11 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 pool.switch_ledger.end("rps_switch_read")
                 budget = self._rps_budget_for_domain(domain_id)
                 if budget is not None:
-                    budget.release(
-                        self._rps_shared_layer_bytes(
-                            bytes_per_block, num_layers, len(hashes)
-                        )
+                    budget.release(layer_bytes)
+                if first_plan is not None:
+                    first_plan.rps_in_flight_layers = max(
+                        0, int(first_plan.rps_in_flight_layers) - 1
                     )
-                    rps_plan = self._layerwise_load_plans.get(request_ids[0])
-                    if rps_plan is not None:
-                        rps_plan.rps_in_flight_layers = max(
-                            0, int(rps_plan.rps_in_flight_layers) - 1
-                        )
             for request_id in request_ids:
                 request = self._find_request_by_id(request_id)
                 if request is not None:
@@ -3990,9 +4546,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         duration_ms / 1e3,
                         float(start_time),
                         len(hashes),
-                        self._rps_shared_layer_bytes(
-                            bytes_per_block, num_layers, len(hashes)
-                        ),
+                        layer_bytes,
                     )
                     if gc_wait_ms > 0:
                         request.on_multi_level_cache_gc_wait(
@@ -4002,9 +4556,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 if plan is None:
                     continue
                 plan.rps_loaded_upto = max(plan.rps_loaded_upto, layer_id)
-                plan.load_bytes += self._rps_shared_layer_bytes(
-                    bytes_per_block, num_layers, len(hashes)
-                )
+                plan.load_bytes += layer_bytes
                 plan.load_time_s += duration_ms / 1e3
                 if self._maybe_abort_layerwise_plan(
                     request, plan, gc_wait_ms, end_time
@@ -4043,12 +4595,51 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                             self._dp_id,
                         )
                     )
-                if not plan.is_complete:
+                analytic_recompute_enabled = bool(
+                    getattr(self, "_layerwise_recompute_enabled", False)
+                )
+                if analytic_recompute_enabled and not plan.is_complete:
+                    # The mandatory layer-0 load only unlocks prefill.  The
+                    # one-layer-ahead policy owns all later LOAD starts from
+                    # compute boundaries, so keep the plan alive instead of
+                    # treating layer 0 as a complete load chain.
+                    next_layer = int(plan.next_rps_load_layer)
+                    next_decision = plan.layer_decisions.get(next_layer)
+                    if (
+                        next_layer < int(plan.num_layers)
+                        and next_decision == "load"
+                    ):
+                        analytic_event = self._start_analytic_rps_layer_load(
+                            plan, next_layer, end_time
+                        )
+                        if analytic_event is not None:
+                            events.append(analytic_event)
+                        else:
+                            # A competing plan may still own the RPS buffer.
+                            # Retry at the next scheduler boundary, never by
+                            # advancing this plan past the deferred layer.
+                            events.append(
+                                ReplicaScheduleEvent(
+                                    end_time,
+                                    self._replica_id,
+                                    self._cluster_type,
+                                    self._dp_id,
+                                )
+                            )
+                    continue
+                if not plan.is_complete and not analytic_recompute_enabled:
                     next_layer = plan.next_rps_load_layer
                     if (
                         next_layer < plan.num_layers
                         and next_layer <= plan.rps_loaded_upto + 1
                     ):
+                        if bool(getattr(self, "_rps_analytic_gc_enabled", False)):
+                            analytic_event = self._start_analytic_rps_layer_load(
+                                plan, next_layer, end_time
+                            )
+                            if analytic_event is not None:
+                                events.append(analytic_event)
+                            continue
                         next_per_layer = self._rps_shared_layer_bytes(
                             bytes_per_block,
                             plan.num_layers,
@@ -4691,6 +5282,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
         cluster_type: ClusterType,
         kind: str = "dense",
         stage_execution_time: float = 0.0,
+        previous_window_ms: float = 0.0,
     ) -> None:
         """Record a paused prefill compute chain waiting for ``layer_id``."""
         self._layerwise_waiting_batches[batch.id] = {
@@ -4705,7 +5297,46 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             "cluster_type": cluster_type,
             "kind": kind,
             "stage_execution_time": float(stage_execution_time),
+            "previous_window_ms": float(previous_window_ms),
         }
+
+    def schedule_layerwise_compute_start(
+        self,
+        batch,
+        *,
+        layer_id: int,
+        start_time: float,
+        layer_execution_time: float,
+        previous_window_ms: float = 0.0,
+    ) -> Tuple[float, List[Any]]:
+        """Apply current-layer recompute delay and start next-layer prefetch.
+
+        ``start_time`` is the time at which the current layer becomes
+        logically runnable (after any preceding load).  RECOMPUTE is charged
+        serially before normal layer compute.  The next layer's RPS decision
+        and LOAD are issued at the normal compute start, giving the requested
+        one-layer-ahead overlap window.
+        """
+        if not bool(getattr(self, "_layerwise_recompute_enabled", False)):
+            return float(start_time), []
+        recompute_delay_s = self.layerwise_recompute_delay_s(batch, layer_id)
+        normal_compute_start = float(start_time) + recompute_delay_s
+        current_window_ms = recompute_delay_s * 1e3 + max(
+            float(layer_execution_time), 0.0
+        ) * 1e3
+        for request in getattr(batch, "requests", []):
+            plan = self._layerwise_load_plans.get(request.id)
+            if plan is not None:
+                plan.last_actual_window_ms = max(
+                    float(previous_window_ms), current_window_ms, 0.0
+                )
+        next_events = self.prepare_layerwise_next_load(
+            batch,
+            layer_id=int(layer_id) + 1,
+            previous_window_ms=current_window_ms,
+            time=normal_compute_start,
+        )
+        return normal_compute_start, next_events
 
     def is_layerwise_layer_ready(self, batch, layer_id: int) -> bool:
         """True when every plan-carrying request in ``batch`` has loaded at
@@ -4749,6 +5380,16 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             if not self.is_layerwise_layer_ready(batch, layer_id):
                 continue
             self._layerwise_waiting_batches.pop(batch_id, None)
+            layer_start, next_load_events = self.schedule_layerwise_compute_start(
+                batch,
+                layer_id=int(layer_id),
+                start_time=float(time),
+                layer_execution_time=float(entry["layer_execution_time"]),
+                previous_window_ms=float(
+                    entry.get("previous_window_ms", 0.0)
+                ),
+            )
+            events.extend(next_load_events)
             if entry.get("kind") == "moe":
                 from frontier.events.prefill_sync_event import PrefillSyncEvent
 
@@ -4759,7 +5400,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 # flow emits PrefillSyncEvent at schedule_time + attention).
                 events.append(
                     PrefillSyncEvent(
-                        time
+                        layer_start
                         + float(
                             entry.get(
                                 "stage_execution_time",
@@ -4788,7 +5429,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 # overlap the previous layer.
                 events.append(
                     PrefillLayerEndEvent(
-                        time + entry["layer_execution_time"],
+                        layer_start + entry["layer_execution_time"],
                         self._replica_id,
                         entry["stage_id"],
                         batch,

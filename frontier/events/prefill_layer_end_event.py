@@ -141,9 +141,23 @@ class PrefillLayerEndEvent(BaseEvent):
             next_layer_time = replica_scheduler.scale_layerwise_compute_time(
                 self._batch, next_layer_time
             )
-        return [
+        layer_start = self.time
+        next_load_events = []
+        if (
+            replica_scheduler is not None
+            and hasattr(replica_scheduler, "schedule_layerwise_compute_start")
+        ):
+            layer_start, next_load_events = (
+                replica_scheduler.schedule_layerwise_compute_start(
+                    self._batch,
+                    layer_id=next_layer_id,
+                    start_time=self.time,
+                    layer_execution_time=next_layer_time,
+                )
+            )
+        return next_load_events + [
             PrefillLayerEndEvent(
-                self.time + next_layer_time,
+                layer_start + next_layer_time,
                 self._replica_id,
                 self._stage_id,
                 self._batch,
