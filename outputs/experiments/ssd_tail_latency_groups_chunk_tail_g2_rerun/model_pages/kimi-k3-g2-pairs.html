@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G2 · Kimi-K3 · pair comparisons</title>
+<style>
+  :root { color-scheme: light; font-family: Arial, sans-serif; color: #1f2937; background: #ffffff; }
+  body { margin: 24px auto; max-width: 1120px; line-height: 1.45; }
+  h1 { margin: 0 0 4px; font-size: 25px; }
+  h2 { margin: 24px 0 10px; font-size: 20px; border-bottom: 1px solid #d1d5db; padding-bottom: 5px; }
+  h3 { margin: 18px 0 4px; font-size: 16px; font-weight: 600; }
+  .subtitle, .ratio-note { color: #4b5563; font-size: 13px; }
+  .conditions-table, .arm-table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: 13px; }
+  th, td { border-bottom: 1px solid #d1d5db; padding: 6px 8px; vertical-align: top; text-align: left; }
+  th { font-weight: 600; }
+  .conditions-table th:first-child, .conditions-table td:first-child { width: 150px; }
+  .arm-table th:first-child, .arm-table td:first-child { width: 150px; }
+  .phase { margin-top: 22px; }
+  .pair { margin: 0 0 22px; }
+  iframe { display: block; width: 100%; height: 760px; border: 0; overflow: hidden; }
+  @media (max-width: 700px) {
+    body { margin: 14px; }
+    h1 { font-size: 21px; }
+    iframe { height: 820px; }
+  }
+</style>
+<body>
+<h1>G2 · Kimi-K3 · wait-only / analytic pair comparisons</h1>
+<p class="subtitle">模型并行：TP8 × DP16 × EP128 · 每个 tail 档位一组 wait-only 与 analytic 对比</p>
+
+<section class="conditions" aria-labelledby="g2-conditions-title">
+  <h2 id="g2-conditions-title">G2 条件：transition_tail</h2>
+  <table class="conditions-table">
+    <thead><tr><th>实验因素</th><th>设置</th></tr></thead>
+    <tbody>
+      <tr><td>Tail 方式</td><td>forced scalar latency；不按模型分层，只按 I/O tail 从小到大分档</td></tr>
+      <tr><td>Tail 注入粒度</td><td>每个注册的 RDMA chunk 注入一次；chunk/buffer = 256 MiB</td></tr>
+      <tr><td>模型并行</td><td>本页模型配置见标题；V4: TP8 × DP8 × EP64，K3: TP8 × DP16 × EP128</td></tr>
+      <tr><td>KV 来源</td><td>RPS-only、forced RPS prefix source；CPU/本地 SSD 容量为 0</td></tr>
+      <tr><td>加载策略</td><td>layerwise analytic LOAD/RECOMPUTE，one-layer-ahead，load pipeline depth = 1</td></tr>
+      <tr><td>预测失败</td><td>predictor recall = 0.68；失败时不进入 LOAD/RECOMPUTE 判断，强制 wait-only LOAD；实际 tail 仍计入物理加载时延</td></tr>
+      <tr><td>输入长度</td><td>32K、64K、128K、256K、512K、1M</td></tr>
+      <tr><td>实验阶段</td><td>Controlled（2 请求）与 online stress（31 请求）均保留</td></tr>
+    </tbody>
+  </table>
+  <table class="arm-table">
+    <thead><tr><th>Tail 档位</th><th>G2 设置</th></tr></thead>
+    <tbody><tr><td>avg</td><td>0.065 ms/chunk normal latency; p_gc=0</td></tr><tr><td>p999</td><td>8 ms/chunk tail; p_gc=1</td></tr><tr><td>p9999</td><td>16 ms/chunk tail; p_gc=1</td></tr><tr><td>p99999</td><td>32 ms/chunk tail; p_gc=1</td></tr></tbody>
+  </table>
+  <p class="ratio-note">每张 pair 图：实线 = analytic TTFT；点划线 = 同档位 wait-only（总是 LOAD）；虚线 = analytic / wait-only × 100%。100% 表示无变化，低于 100% 表示 analytic 更快。</p>
+</section>
+
+<section class="phase" aria-labelledby="controlled-title">
+<h2 id="controlled-title">Controlled</h2>
+
+<article class="pair" aria-labelledby="controlled-k3-avg-title">
+  <h3 id="controlled-k3-avg-title">avg · 0.065 ms/chunk normal latency; p_gc=0</h3>
+  <iframe src="../pair_comparisons/controlled/k3_avg.html" title="Kimi-K3 avg Controlled pair chart" loading="lazy"></iframe>
+</article>
+
+
+<article class="pair" aria-labelledby="controlled-k3-p999-title">
+  <h3 id="controlled-k3-p999-title">p999 · 8 ms/chunk tail; p_gc=1</h3>
+  <iframe src="../pair_comparisons/controlled/k3_p999.html" title="Kimi-K3 p999 Controlled pair chart" loading="lazy"></iframe>
+</article>
+
+
+<article class="pair" aria-labelledby="controlled-k3-p9999-title">
+  <h3 id="controlled-k3-p9999-title">p9999 · 16 ms/chunk tail; p_gc=1</h3>
+  <iframe src="../pair_comparisons/controlled/k3_p9999.html" title="Kimi-K3 p9999 Controlled pair chart" loading="lazy"></iframe>
+</article>
+
+
+<article class="pair" aria-labelledby="controlled-k3-p99999-title">
+  <h3 id="controlled-k3-p99999-title">p99999 · 32 ms/chunk tail; p_gc=1</h3>
+  <iframe src="../pair_comparisons/controlled/k3_p99999.html" title="Kimi-K3 p99999 Controlled pair chart" loading="lazy"></iframe>
+</article>
+
+</section><section class="phase" aria-labelledby="online_stress-title">
+<h2 id="online_stress-title">Online stress</h2>
+
+<article class="pair" aria-labelledby="online_stress-k3-avg-title">
+  <h3 id="online_stress-k3-avg-title">avg · 0.065 ms/chunk normal latency; p_gc=0</h3>
+  <iframe src="../pair_comparisons/online_stress/k3_avg.html" title="Kimi-K3 avg Online stress pair chart" loading="lazy"></iframe>
+</article>
+
+
+<article class="pair" aria-labelledby="online_stress-k3-p999-title">
+  <h3 id="online_stress-k3-p999-title">p999 · 8 ms/chunk tail; p_gc=1</h3>
+  <iframe src="../pair_comparisons/online_stress/k3_p999.html" title="Kimi-K3 p999 Online stress pair chart" loading="lazy"></iframe>
+</article>
+
+
+<article class="pair" aria-labelledby="online_stress-k3-p9999-title">
+  <h3 id="online_stress-k3-p9999-title">p9999 · 16 ms/chunk tail; p_gc=1</h3>
+  <iframe src="../pair_comparisons/online_stress/k3_p9999.html" title="Kimi-K3 p9999 Online stress pair chart" loading="lazy"></iframe>
+</article>
+
+
+<article class="pair" aria-labelledby="online_stress-k3-p99999-title">
+  <h3 id="online_stress-k3-p99999-title">p99999 · 32 ms/chunk tail; p_gc=1</h3>
+  <iframe src="../pair_comparisons/online_stress/k3_p99999.html" title="Kimi-K3 p99999 Online stress pair chart" loading="lazy"></iframe>
+</article>
+
+</section>
+</body>
+</html>

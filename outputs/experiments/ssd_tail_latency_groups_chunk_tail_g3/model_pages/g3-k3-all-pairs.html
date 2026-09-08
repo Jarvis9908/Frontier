@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G3 · Kimi-K3 · all paired comparisons</title>
+<style>
+  :root { color-scheme: light; font-family: Inter, Segoe UI, Arial, sans-serif; color: #172033; background: #f6f8fb; }
+  body { margin: 0; padding: 28px; max-width: 1900px; margin-inline: auto; }
+  h1 { margin: 0 0 6px; font-size: 28px; }
+  h2 { margin: 28px 0 12px; font-size: 21px; }
+  h3 { margin: 0 0 8px; font-size: 18px; color: #172033; }
+  h4 { margin: 0 0 4px; font-size: 14px; color: #4b5563; }
+  p { line-height: 1.45; }
+  .subtitle { margin: 0 0 18px; color: #526071; }
+  .conditions { background: #ffffff; border: 1px solid #dbe2ea; border-left: 5px solid #7c3aed; border-radius: 10px; padding: 16px 20px; box-shadow: 0 2px 8px rgba(15, 23, 42, .04); }
+  .conditions ul { margin: 8px 0 0; padding-left: 22px; }
+  .conditions li { margin: 5px 0; }
+  .formula { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; background: #f1f5f9; padding: 2px 5px; border-radius: 4px; }
+  .legend-note { margin: 14px 0 0; padding: 10px 14px; background: #eef2ff; border-radius: 8px; color: #334155; }
+  .arm-card { margin-top: 18px; background: #ffffff; border: 1px solid #dbe2ea; border-radius: 10px; padding: 14px; box-shadow: 0 2px 8px rgba(15, 23, 42, .04); }
+  .phase-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .phase-chart { min-width: 0; border: 1px solid #e5e7eb; border-radius: 8px; padding: 8px; background: #fcfdff; }
+  svg.pair-chart { display: block; width: 100%; height: auto; overflow: visible; }
+  text { fill: #1f2937; font-size: 12px; }
+  .title { font-size: 19px; font-weight: 600; }
+  .axis-title { font-size: 12px; }
+  .grid { stroke: #d1d5db; stroke-opacity: .7; stroke-width: 1; }
+  .axis { stroke: #374151; stroke-width: 1; }
+  .reference { stroke: #6b7280; stroke-dasharray: 2 4; stroke-width: 1; opacity: .75; }
+  .reference-label { fill: #6b7280; font-size: 11px; }
+  .wait { fill: none; stroke: #6b7280; stroke-width: 2.4; stroke-dasharray: 3 4; }
+  .analytic { fill: none; stroke-width: 2.8; }
+  .ratio { fill: none; stroke-width: 2.5; stroke-dasharray: 8 5; }
+  .wait-point { fill: #6b7280; stroke: #ffffff; stroke-width: 1.5; }
+  .analytic-point, .ratio-point { stroke: #ffffff; stroke-width: 1.5; }
+  .legend { stroke-width: 2.5; }
+  .legend.wait { stroke-dasharray: 3 4; }
+  .legend.ratio { stroke-dasharray: 8 5; }
+  .legend-label { dominant-baseline: middle; }
+  .source { margin: 2px 4px 0; font-size: 12px; text-align: right; }
+  .source a, a { color: #2563eb; }
+  table { border-collapse: collapse; width: 100%; background: #ffffff; border: 1px solid #dbe2ea; font-variant-numeric: tabular-nums; }
+  th, td { border-bottom: 1px solid #e5e7eb; padding: 8px 10px; text-align: right; }
+  th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+  th { font-weight: 650; background: #f8fafc; }
+  .footnote { color: #64748b; font-size: 13px; }
+  @media (max-width: 1050px) { .phase-grid { grid-template-columns: 1fr; } }
+  .arm-card[data-arm="avg"] .analytic, .arm-card[data-arm="avg"] .ratio { stroke: #2563eb; }
+  .arm-card[data-arm="avg"] .analytic-point, .arm-card[data-arm="avg"] .ratio-point { fill: #2563eb; }
+  .arm-card[data-arm="p999"] .analytic, .arm-card[data-arm="p999"] .ratio { stroke: #dc2626; }
+  .arm-card[data-arm="p999"] .analytic-point, .arm-card[data-arm="p999"] .ratio-point { fill: #dc2626; }
+  .arm-card[data-arm="p9999"] .analytic, .arm-card[data-arm="p9999"] .ratio { stroke: #d97706; }
+  .arm-card[data-arm="p9999"] .analytic-point, .arm-card[data-arm="p9999"] .ratio-point { fill: #d97706; }
+  .arm-card[data-arm="p99999"] .analytic, .arm-card[data-arm="p99999"] .ratio { stroke: #7c3aed; }
+  .arm-card[data-arm="p99999"] .analytic-point, .arm-card[data-arm="p99999"] .ratio-point { fill: #7c3aed; }
+</style>
+<body>
+<h1>G3 · Kimi-K3</h1>
+<p class="subtitle">按模型汇总的全部 wait-only / analytic paired charts：4 档 tail × controlled / online stress。</p>
+
+<section class="conditions">
+  <strong>G3 实验条件</strong>
+  <ul>
+    <li>tail 分组：<b>high_tail</b>，模式为 <b>forced_scalar_latency</b>；tail 按每个注册 RDMA chunk 注入，不是每层只注入一次。</li>
+    <li>四档 tail：avg = <b>0.065 ms/chunk</b>；p999 = <b>32 ms/chunk</b>；p9999 = <b>64 ms/chunk</b>；p99999 = <b>128 ms/chunk</b>。</li>
+    <li>RPS chunk/buffer = <b>256 MiB</b>；predictor recall = <b>0.68</b>。</li>
+    <li>预测成功才进入 LOAD / RECOMPUTE 比较；预测失败强制走 LOAD，不进入比较，但实际产生的 tail 仍计入该请求时延。</li>
+    <li>Controlled: 2 requests；Online stress: 31 requests, target utilization 0.25。</li>
+    <li>实验完成度：<b>384/384</b> runs 成功；missing load start = <b>0</b>。</li>
+  </ul>
+  <p class="legend-note">图例：灰色点划线 = wait-only（总是 LOAD）；实线 = analytic；彩色虚线 = 正数比例 <span class="formula">analytic TTFT / wait-only TTFT × 100%</span>。比例 100% 表示不变，低于 100% 表示 analytic 更快，高于 100% 表示退化。</p>
+</section>
+
+<h2>四档 tail 对比图</h2>
+<section class="arm-card" data-arm="avg"><h3>avg (0.065 ms/chunk)</h3><div class="phase-grid"><div class="phase-chart"><h4>Controlled</h4><svg class="pair-chart" viewBox="0 0 980 520" role="img" aria-labelledby="title-k3-avg-controlled desc-k3-avg-controlled">
+<title id="title-k3-avg-controlled">G3 Kimi-K3 avg (0.065 ms/chunk) wait-only versus analytic</title>
+<desc id="desc-k3-avg-controlled">Paired wait-only and analytic TTFT results for six input lengths, with a positive analytic to wait-only ratio.</desc>
+<text class="title" x="490.0" y="28" text-anchor="middle">G3 · Kimi-K3 · avg (0.065 ms/chunk)</text>
+<text class="axis-title" data-axis="y" x="23" y="230" text-anchor="middle" transform="rotate(-90 23 230)">TTFT (ms)</text>
+<text class="axis-title" data-axis="y-right" x="950" y="230" text-anchor="middle" transform="rotate(90 950 230)">analytic / wait-only (%)</text>
+<line class="grid" x1="92" y1="390.00" x2="865" y2="390.00"></line>
+<text x="82" y="394.00" text-anchor="end">0.0</text>
+<line class="grid" x1="92" y1="310.00" x2="865" y2="310.00"></line>
+<text x="82" y="314.00" text-anchor="end">20.0K</text>
+<line class="grid" x1="92" y1="230.00" x2="865" y2="230.00"></line>
+<text x="82" y="234.00" text-anchor="end">40.0K</text>
+<line class="grid" x1="92" y1="150.00" x2="865" y2="150.00"></line>
+<text x="82" y="154.00" text-anchor="end">60.0K</text>
+<line class="grid" x1="92" y1="70.00" x2="865" y2="70.00"></line>
+<text x="82" y="74.00" text-anchor="end">80.0K</text>
+<text x="875" y="394.00" text-anchor="start">99.9%</text>
+<text x="875" y="314.00" text-anchor="start">100.0%</text>
+<text x="875" y="234.00" text-anchor="start">100.0%</text>
+<text x="875" y="154.00" text-anchor="start">100.0%</text>
+<text x="875" y="74.00" text-anchor="start">100.1%</text>
+<line class="axis" x1="92" y1="390" x2="865" y2="390"></line>
+<line class="axis" x1="92" y1="70" x2="92" y2="390"></line>
+<line class="axis" x1="865" y1="70" x2="865" y2="390"></line>
+<line class="reference" x1="92" y1="230.00" x2="865" y2="230.00"></line>
+<text class="reference-label" x="860" y="224.00" text-anchor="end">100% unchanged</text>
+<text x="92.00" y="414" text-anchor="middle">32K</text>
+<text x="246.60" y="414" text-anchor="middle">64K</text>
+<text x="401.20" y="414" text-anchor="middle">128K</text>
+<text x="555.80" y="414" text-anchor="middle">256K</text>
+<text x="710.40" y="414" text-anchor="middle">512K</text>
+<text x="865.00" y="414" text-anchor="middle">1M</text>
+<path class="wait" d="M 92.00 384.63 L 246.60 377.16 L 401.20 356.87 L 555.80 321.80 L 710.40 245.57 L 865.00 99.06"></path>
+<path class="analytic" d="M 92.00 384.63 L 246.60 377.16 L 401.20 356.87 L 555.80 321.80 L 710.40 245.57 L 865.00 99.06"></path>
+<path class="ratio" d="M 92.00 230.00 L 246.60 230.00 L 401.20 230.00 L 555.80 230.00 L 710.40 230.00 L 865.00 230.00"></path>
+<circle class="wait-point" cx="92.00" cy="384.63" r="4" data-tooltip="32K: wait-only 1343.18 ms; analytic 1343.18 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="analytic-point" cx="92.00" cy="384.63" r="4" data-tooltip="32K: wait-only 1343.18 ms; analytic 1343.18 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="ratio-point" cx="92.00" cy="230.00" r="4" data-tooltip="32K: wait-only 1343.18 ms; analytic 1343.18 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="wait-point" cx="246.60" cy="377.16" r="4" data-tooltip="64K: wait-only 3209.45 ms; analytic 3209.45 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="analytic-point" cx="246.60" cy="377.16" r="4" data-tooltip="64K: wait-only 3209.45 ms; analytic 3209.45 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="ratio-point" cx="246.60" cy="230.00" r="4" data-tooltip="64K: wait-only 3209.45 ms; analytic 3209.45 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="wait-point" cx="401.20" cy="356.87" r="4" data-tooltip="128K: wait-only 8282.06 ms; analytic 8282.06 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="analytic-point" cx="401.20" cy="356.87" r="4" data-tooltip="128K: wait-only 8282.06 ms; analytic 8282.06 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="ratio-point" cx="401.20" cy="230.00" r="4" data-tooltip="128K: wait-only 8282.06 ms; analytic 8282.06 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="wait-point" cx="555.80" cy="321.80" r="4" data-tooltip="256K: wait-only 17050.18 ms; analytic 17050.18 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="analytic-point" cx="555.80" cy="321.80" r="4" data-tooltip="256K: wait-only 17050.18 ms; analytic 17050.18 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="ratio-point" cx="555.80" cy="230.00" r="4" data-tooltip="256K: wait-only 17050.18 ms; analytic 17050.18 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="wait-point" cx="710.40" cy="245.57" r="4" data-tooltip="512K: wait-only 36106.52 ms; analytic 36106.52 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="analytic-point" cx="710.40" cy="245.57" r="4" data-tooltip="512K: wait-only 36106.52 ms; analytic 36106.52 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="ratio-point" cx="710.40" cy="230.00" r="4" data-tooltip="512K: wait-only 36106.52 ms; analytic 36106.52 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="wait-point" cx="865.00" cy="99.06" r="4" data-tooltip="1M: wait-only 72736.03 ms; analytic 72736.03 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="analytic-point" cx="865.00" cy="99.06" r="4" data-tooltip="1M: wait-only 72736.03 ms; analytic 72736.03 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="ratio-point" cx="865.00" cy="230.00" r="4" data-tooltip="1M: wait-only 72736.03 ms; analytic 72736.03 ms; ratio analytic/wait-only 100.00%"></circle>
+<line class="legend wait" x1="92" y1="465" x2="120" y2="465"></line>
+<text class="legend-label" x="128" y="469">wait-only (always LOAD)</text>
+<line class="legend analytic" x1="302" y1="465" x2="330" y2="465"></line>
+<text class="legend-label" x="338" y="469">analytic</text>
+<line class="legend ratio" x1="447" y1="465" x2="475" y2="465"></line>
+<text class="legend-label" x="483" y="469">positive pair ratio</text>
+<text class="axis-title" data-axis="x" x="490.0" y="502" text-anchor="middle">Input length</text>
+</svg><p class="source"><a href="../pair_comparisons/controlled/k3_avg.html">Open standalone pair chart</a></p></div><div class="phase-chart"><h4>Online stress</h4><svg class="pair-chart" viewBox="0 0 980 520" role="img" aria-labelledby="title-k3-avg-online_stress desc-k3-avg-online_stress">
+<title id="title-k3-avg-online_stress">G3 Kimi-K3 avg (0.065 ms/chunk) wait-only versus analytic</title>
+<desc id="desc-k3-avg-online_stress">Paired wait-only and analytic TTFT results for six input lengths, with a positive analytic to wait-only ratio.</desc>
+<text class="title" x="490.0" y="28" text-anchor="middle">G3 · Kimi-K3 · avg (0.065 ms/chunk)</text>
+<text class="axis-title" data-axis="y" x="23" y="230" text-anchor="middle" transform="rotate(-90 23 230)">TTFT (ms)</text>
+<text class="axis-title" data-axis="y-right" x="950" y="230" text-anchor="middle" transform="rotate(90 950 230)">analytic / wait-only (%)</text>
+<line class="grid" x1="92" y1="390.00" x2="865" y2="390.00"></line>
+<text x="82" y="394.00" text-anchor="end">0.0</text>
+<line class="grid" x1="92" y1="283.33" x2="865" y2="283.33"></line>
+<text x="82" y="287.33" text-anchor="end">50.0K</text>
+<line class="grid" x1="92" y1="176.67" x2="865" y2="176.67"></line>
+<text x="82" y="180.67" text-anchor="end">100.0K</text>
+<line class="grid" x1="92" y1="70.00" x2="865" y2="70.00"></line>
+<text x="82" y="74.00" text-anchor="end">150.0K</text>
+<text x="875" y="394.00" text-anchor="start">99.2%</text>
+<text x="875" y="330.00" text-anchor="start">99.4%</text>
+<text x="875" y="266.00" text-anchor="start">99.6%</text>
+<text x="875" y="202.00" text-anchor="start">99.8%</text>
+<text x="875" y="138.00" text-anchor="start">100.0%</text>
+<text x="875" y="74.00" text-anchor="start">100.2%</text>
+<line class="axis" x1="92" y1="390" x2="865" y2="390"></line>
+<line class="axis" x1="92" y1="70" x2="92" y2="390"></line>
+<line class="axis" x1="865" y1="70" x2="865" y2="390"></line>
+<line class="reference" x1="92" y1="134.00" x2="865" y2="134.00"></line>
+<text class="reference-label" x="860" y="128.00" text-anchor="end">100% unchanged</text>
+<text x="92.00" y="414" text-anchor="middle">32K</text>
+<text x="246.60" y="414" text-anchor="middle">64K</text>
+<text x="401.20" y="414" text-anchor="middle">128K</text>
+<text x="555.80" y="414" text-anchor="middle">256K</text>
+<text x="710.40" y="414" text-anchor="middle">512K</text>
+<text x="865.00" y="414" text-anchor="middle">1M</text>
+<path class="wait" d="M 92.00 382.68 L 246.60 375.79 L 401.20 361.27 L 555.80 332.26 L 710.40 272.38 L 865.00 154.21"></path>
+<path class="analytic" d="M 92.00 382.67 L 246.60 375.78 L 401.20 361.45 L 555.80 332.26 L 710.40 272.39 L 865.00 154.22"></path>
+<path class="ratio" d="M 92.00 119.64 L 246.60 121.38 L 401.20 343.91 L 555.80 135.88 L 710.40 134.79 L 865.00 134.78"></path>
+<circle class="wait-point" cx="92.00" cy="382.68" r="4" data-tooltip="32K: wait-only 3432.06 ms; analytic 3433.60 ms; ratio analytic/wait-only 100.04%"></circle>
+<circle class="analytic-point" cx="92.00" cy="382.67" r="4" data-tooltip="32K: wait-only 3432.06 ms; analytic 3433.60 ms; ratio analytic/wait-only 100.04%"></circle>
+<circle class="ratio-point" cx="92.00" cy="119.64" r="4" data-tooltip="32K: wait-only 3432.06 ms; analytic 3433.60 ms; ratio analytic/wait-only 100.04%"></circle>
+<circle class="wait-point" cx="246.60" cy="375.79" r="4" data-tooltip="64K: wait-only 6660.91 ms; analytic 6663.54 ms; ratio analytic/wait-only 100.04%"></circle>
+<circle class="analytic-point" cx="246.60" cy="375.78" r="4" data-tooltip="64K: wait-only 6660.91 ms; analytic 6663.54 ms; ratio analytic/wait-only 100.04%"></circle>
+<circle class="ratio-point" cx="246.60" cy="121.38" r="4" data-tooltip="64K: wait-only 6660.91 ms; analytic 6663.54 ms; ratio analytic/wait-only 100.04%"></circle>
+<circle class="wait-point" cx="401.20" cy="361.27" r="4" data-tooltip="128K: wait-only 13469.31 ms; analytic 13380.95 ms; ratio analytic/wait-only 99.34%"></circle>
+<circle class="analytic-point" cx="401.20" cy="361.45" r="4" data-tooltip="128K: wait-only 13469.31 ms; analytic 13380.95 ms; ratio analytic/wait-only 99.34%"></circle>
+<circle class="ratio-point" cx="401.20" cy="343.91" r="4" data-tooltip="128K: wait-only 13469.31 ms; analytic 13380.95 ms; ratio analytic/wait-only 99.34%"></circle>
+<circle class="wait-point" cx="555.80" cy="332.26" r="4" data-tooltip="256K: wait-only 27066.52 ms; analytic 27064.93 ms; ratio analytic/wait-only 99.99%"></circle>
+<circle class="analytic-point" cx="555.80" cy="332.26" r="4" data-tooltip="256K: wait-only 27066.52 ms; analytic 27064.93 ms; ratio analytic/wait-only 99.99%"></circle>
+<circle class="ratio-point" cx="555.80" cy="135.88" r="4" data-tooltip="256K: wait-only 27066.52 ms; analytic 27064.93 ms; ratio analytic/wait-only 99.99%"></circle>
+<circle class="wait-point" cx="710.40" cy="272.38" r="4" data-tooltip="512K: wait-only 55132.43 ms; analytic 55131.06 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="analytic-point" cx="710.40" cy="272.39" r="4" data-tooltip="512K: wait-only 55132.43 ms; analytic 55131.06 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="ratio-point" cx="710.40" cy="134.79" r="4" data-tooltip="512K: wait-only 55132.43 ms; analytic 55131.06 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="wait-point" cx="865.00" cy="154.21" r="4" data-tooltip="1M: wait-only 110524.44 ms; analytic 110521.73 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="analytic-point" cx="865.00" cy="154.22" r="4" data-tooltip="1M: wait-only 110524.44 ms; analytic 110521.73 ms; ratio analytic/wait-only 100.00%"></circle>
+<circle class="ratio-point" cx="865.00" cy="134.78" r="4" data-tooltip="1M: wait-only 110524.44 ms; analytic 110521.73 ms; ratio analytic/wait-only 100.00%"></circle>
+<line class="legend wait" x1="92" y1="465" x2="120" y2="465"></line>
+<text class="legend-label" x="128" y="469">wait-only (always LOAD)</text>
+<line class="legend analytic" x1="302" y1="465" x2="330" y2="465"></line>
+<text class="legend-label" x="338" y="469">analytic</text>
+<line class="legend ratio" x1="447" y1="465" x2="475" y2="465"></line>
+<text class="legend-label" x="483" y="469">positive pair ratio</text>
+<text class="axis-title" data-axis="x" x="490.0" y="502" text-anchor="middle">Input length</text>
+</svg><p class="source"><a href="../pair_comparisons/online_stress/k3_avg.html">Open standalone pair chart</a></p></div></div></section><section class="arm-card" data-arm="p999"><h3>p999 (32 ms/chunk)</h3><div class="phase-grid"><div class="phase-chart"><h4>Controlled</h4><svg class="pair-chart" viewBox="0 0 980 520" role="img" aria-labelledby="title-k3-p999-controlled desc-k3-p999-controlled">
+<title id="title-k3-p999-controlled">G3 Kimi-K3 p999 (32 ms/chunk) wait-only versus analytic</title>
+<desc id="desc-k3-p999-controlled">Paired wait-only and analytic TTFT results for six input lengths, with a positive analytic to wait-only ratio.</desc>
+<text class="title" x="490.0" y="28" text-anchor="middle">G3 · Kimi-K3 · p999 (32 ms/chunk)</text>
+<text class="axis-title" data-axis="y" x="23" y="230" text-anchor="middle" transform="rotate(-90 23 230)">TTFT (ms)</text>
+<text class="axis-title" data-axis="y-right" x="950" y="230" text-anchor="middle" transform="rotate(90 950 230)">analytic / wait-only (%)</text>
+<line class="grid" x1="92" y1="390.00" x2="865" y2="390.00"></line>
+<text x="82" y="394.00" text-anchor="end">0.0</text>
+<line class="grid" x1="92" y1="326.00" x2="865" y2="326.00"></line>
+<text x="82" y="330.00" text-anchor="end">100.0K</text>
+<line class="grid" x1="92" y1="262.00" x2="865" y2="262.00"></line>
+<text x="82" y="266.00" text-anchor="end">200.0K</text>
+<line class="grid" x1="92" y1="198.00" x2="865" y2="198.00"></line>
+<text x="82" y="202.00" text-anchor="end">300.0K</text>
+<line class="grid" x1="92" y1="134.00" x2="865" y2="134.00"></line>
+<text x="82" y="138.00" text-anchor="end">400.0K</text>
+<line class="grid" x1="92" y1="70.00" x2="865" y2="70.00"></line>
+<text x="82" y="74.00" text-anchor="end">500.0K</text>
+<text x="875" y="394.00" text-anchor="start">60.0%</text>
+<text x="875" y="330.00" text-anchor="start">80.0%</text>
+<text x="875" y="266.00" text-anchor="start">100.0%</text>
+<text x="875" y="202.00" text-anchor="start">120.0%</text>
+<text x="875" y="138.00" text-anchor="start">140.0%</text>
+<text x="875" y="74.00" text-anchor="start">160.0%</text>
+<line class="axis" x1="92" y1="390" x2="865" y2="390"></line>
+<line class="axis" x1="92" y1="70" x2="92" y2="390"></line>
+<line class="axis" x1="865" y1="70" x2="865" y2="390"></line>
+<line class="reference" x1="92" y1="262.00" x2="865" y2="262.00"></line>
+<text class="reference-label" x="860" y="256.00" text-anchor="end">100% unchanged</text>
+<text x="92.00" y="414" text-anchor="middle">32K</text>
+<text x="246.60" y="414" text-anchor="middle">64K</text>
+<text x="401.20" y="414" text-anchor="middle">128K</text>
+<text x="555.80" y="414" text-anchor="middle">256K</text>
+<text x="710.40" y="414" text-anchor="middle">512K</text>
+<text x="865.00" y="414" text-anchor="middle">1M</text>
+<path class="wait" d="M 92.00 385.24 L 246.60 380.46 L 401.20 370.83 L 555.80 348.28 L 710.40 300.00 L 865.00 204.35"></path>
+<path class="analytic" d="M 92.00 386.64 L 246.60 383.50 L 401.20 375.59 L 555.80 359.21 L 710.40 276.89 L 865.00 131.55"></path>
+<path class="ratio" d="M 92.00 356.00 L 246.60 363.85 L 401.20 341.53 L 555.80 345.86 L 710.40 179.83 L 865.00 136.51"></path>
+<circle class="wait-point" cx="92.00" cy="385.24" r="4" data-tooltip="32K: wait-only 7443.74 ms; analytic 5257.24 ms; ratio analytic/wait-only 70.63%"></circle>
+<circle class="analytic-point" cx="92.00" cy="386.64" r="4" data-tooltip="32K: wait-only 7443.74 ms; analytic 5257.24 ms; ratio analytic/wait-only 70.63%"></circle>
+<circle class="ratio-point" cx="92.00" cy="356.00" r="4" data-tooltip="32K: wait-only 7443.74 ms; analytic 5257.24 ms; ratio analytic/wait-only 70.63%"></circle>
+<circle class="wait-point" cx="246.60" cy="380.46" r="4" data-tooltip="64K: wait-only 14907.92 ms; analytic 10162.91 ms; ratio analytic/wait-only 68.17%"></circle>
+<circle class="analytic-point" cx="246.60" cy="383.50" r="4" data-tooltip="64K: wait-only 14907.92 ms; analytic 10162.91 ms; ratio analytic/wait-only 68.17%"></circle>
+<circle class="ratio-point" cx="246.60" cy="363.85" r="4" data-tooltip="64K: wait-only 14907.92 ms; analytic 10162.91 ms; ratio analytic/wait-only 68.17%"></circle>
+<circle class="wait-point" cx="401.20" cy="370.83" r="4" data-tooltip="128K: wait-only 29959.08 ms; analytic 22513.46 ms; ratio analytic/wait-only 75.15%"></circle>
+<circle class="analytic-point" cx="401.20" cy="375.59" r="4" data-tooltip="128K: wait-only 29959.08 ms; analytic 22513.46 ms; ratio analytic/wait-only 75.15%"></circle>
+<circle class="ratio-point" cx="401.20" cy="341.53" r="4" data-tooltip="128K: wait-only 29959.08 ms; analytic 22513.46 ms; ratio analytic/wait-only 75.15%"></circle>
+<circle class="wait-point" cx="555.80" cy="348.28" r="4" data-tooltip="256K: wait-only 65189.31 ms; analytic 48106.15 ms; ratio analytic/wait-only 73.79%"></circle>
+<circle class="analytic-point" cx="555.80" cy="359.21" r="4" data-tooltip="256K: wait-only 65189.31 ms; analytic 48106.15 ms; ratio analytic/wait-only 73.79%"></circle>
+<circle class="ratio-point" cx="555.80" cy="345.86" r="4" data-tooltip="256K: wait-only 65189.31 ms; analytic 48106.15 ms; ratio analytic/wait-only 73.79%"></circle>
+<circle class="wait-point" cx="710.40" cy="300.00" r="4" data-tooltip="512K: wait-only 140623.44 ms; analytic 176731.54 ms; ratio analytic/wait-only 125.68%"></circle>
+<circle class="analytic-point" cx="710.40" cy="276.89" r="4" data-tooltip="512K: wait-only 140623.44 ms; analytic 176731.54 ms; ratio analytic/wait-only 125.68%"></circle>
+<circle class="ratio-point" cx="710.40" cy="179.83" r="4" data-tooltip="512K: wait-only 140623.44 ms; analytic 176731.54 ms; ratio analytic/wait-only 125.68%"></circle>
+<circle class="wait-point" cx="865.00" cy="204.35" r="4" data-tooltip="1M: wait-only 290080.74 ms; analytic 403833.75 ms; ratio analytic/wait-only 139.21%"></circle>
+<circle class="analytic-point" cx="865.00" cy="131.55" r="4" data-tooltip="1M: wait-only 290080.74 ms; analytic 403833.75 ms; ratio analytic/wait-only 139.21%"></circle>
+<circle class="ratio-point" cx="865.00" cy="136.51" r="4" data-tooltip="1M: wait-only 290080.74 ms; analytic 403833.75 ms; ratio analytic/wait-only 139.21%"></circle>
+<line class="legend wait" x1="92" y1="465" x2="120" y2="465"></line>
+<text class="legend-label" x="128" y="469">wait-only (always LOAD)</text>
+<line class="legend analytic" x1="302" y1="465" x2="330" y2="465"></line>
+<text class="legend-label" x="338" y="469">analytic</text>
+<line class="legend ratio" x1="447" y1="465" x2="475" y2="465"></line>
+<text class="legend-label" x="483" y="469">positive pair ratio</text>
+<text class="axis-title" data-axis="x" x="490.0" y="502" text-anchor="middle">Input length</text>
+</svg><p class="source"><a href="../pair_comparisons/controlled/k3_p999.html">Open standalone pair chart</a></p></div><div class="phase-chart"><h4>Online stress</h4><svg class="pair-chart" viewBox="0 0 980 520" role="img" aria-labelledby="title-k3-p999-online_stress desc-k3-p999-online_stress">
+<title id="title-k3-p999-online_stress">G3 Kimi-K3 p999 (32 ms/chunk) wait-only versus analytic</title>
+<desc id="desc-k3-p999-online_stress">Paired wait-only and analytic TTFT results for six input lengths, with a positive analytic to wait-only ratio.</desc>
+<text class="title" x="490.0" y="28" text-anchor="middle">G3 · Kimi-K3 · p999 (32 ms/chunk)</text>
+<text class="axis-title" data-axis="y" x="23" y="230" text-anchor="middle" transform="rotate(-90 23 230)">TTFT (ms)</text>
+<text class="axis-title" data-axis="y-right" x="950" y="230" text-anchor="middle" transform="rotate(90 950 230)">analytic / wait-only (%)</text>
+<line class="grid" x1="92" y1="390.00" x2="865" y2="390.00"></line>
+<text x="82" y="394.00" text-anchor="end">0.0</text>
+<line class="grid" x1="92" y1="283.33" x2="865" y2="283.33"></line>
+<text x="82" y="287.33" text-anchor="end">1000.0K</text>
+<line class="grid" x1="92" y1="176.67" x2="865" y2="176.67"></line>
+<text x="82" y="180.67" text-anchor="end">2000.0K</text>
+<line class="grid" x1="92" y1="70.00" x2="865" y2="70.00"></line>
+<text x="82" y="74.00" text-anchor="end">3000.0K</text>
+<text x="875" y="394.00" text-anchor="start">0.0%</text>
+<text x="875" y="314.00" text-anchor="start">50.0%</text>
+<text x="875" y="234.00" text-anchor="start">100.0%</text>
+<text x="875" y="154.00" text-anchor="start">150.0%</text>
+<text x="875" y="74.00" text-anchor="start">200.0%</text>
+<line class="axis" x1="92" y1="390" x2="865" y2="390"></line>
+<line class="axis" x1="92" y1="70" x2="92" y2="390"></line>
+<line class="axis" x1="865" y1="70" x2="865" y2="390"></line>
+<line class="reference" x1="92" y1="230.00" x2="865" y2="230.00"></line>
+<text class="reference-label" x="860" y="224.00" text-anchor="end">100% unchanged</text>
+<text x="92.00" y="414" text-anchor="middle">32K</text>
+<text x="246.60" y="414" text-anchor="middle">64K</text>
+<text x="401.20" y="414" text-anchor="middle">128K</text>
+<text x="555.80" y="414" text-anchor="middle">256K</text>
+<text x="710.40" y="414" text-anchor="middle">512K</text>
+<text x="865.00" y="414" text-anchor="middle">1M</text>
+<path class="wait" d="M 92.00 383.79 L 246.60 380.92 L 401.20 383.51 L 555.80 370.35 L 710.40 298.93 L 865.00 204.76"></path>
+<path class="analytic" d="M 92.00 387.63 L 246.60 387.47 L 401.20 386.26 L 555.80 381.55 L 710.40 318.26 L 865.00 98.55"></path>
+<path class="ratio" d="M 92.00 328.98 L 246.60 345.36 L 401.20 297.80 L 555.80 321.16 L 710.40 263.97 L 865.00 138.26"></path>
+<circle class="wait-point" cx="92.00" cy="383.79" r="4" data-tooltip="32K: wait-only 58257.25 ms; analytic 22217.64 ms; ratio analytic/wait-only 38.14%"></circle>
+<circle class="analytic-point" cx="92.00" cy="387.63" r="4" data-tooltip="32K: wait-only 58257.25 ms; analytic 22217.64 ms; ratio analytic/wait-only 38.14%"></circle>
+<circle class="ratio-point" cx="92.00" cy="328.98" r="4" data-tooltip="32K: wait-only 58257.25 ms; analytic 22217.64 ms; ratio analytic/wait-only 38.14%"></circle>
+<circle class="wait-point" cx="246.60" cy="380.92" r="4" data-tooltip="64K: wait-only 85127.55 ms; analytic 23752.08 ms; ratio analytic/wait-only 27.90%"></circle>
+<circle class="analytic-point" cx="246.60" cy="387.47" r="4" data-tooltip="64K: wait-only 85127.55 ms; analytic 23752.08 ms; ratio analytic/wait-only 27.90%"></circle>
+<circle class="ratio-point" cx="246.60" cy="345.36" r="4" data-tooltip="64K: wait-only 85127.55 ms; analytic 23752.08 ms; ratio analytic/wait-only 27.90%"></circle>
+<circle class="wait-point" cx="401.20" cy="383.51" r="4" data-tooltip="128K: wait-only 60852.01 ms; analytic 35066.50 ms; ratio analytic/wait-only 57.63%"></circle>
+<circle class="analytic-point" cx="401.20" cy="386.26" r="4" data-tooltip="128K: wait-only 60852.01 ms; analytic 35066.50 ms; ratio analytic/wait-only 57.63%"></circle>
+<circle class="ratio-point" cx="401.20" cy="297.80" r="4" data-tooltip="128K: wait-only 60852.01 ms; analytic 35066.50 ms; ratio analytic/wait-only 57.63%"></circle>
+<circle class="wait-point" cx="555.80" cy="370.35" r="4" data-tooltip="256K: wait-only 184185.20 ms; analytic 79240.87 ms; ratio analytic/wait-only 43.02%"></circle>
+<circle class="analytic-point" cx="555.80" cy="381.55" r="4" data-tooltip="256K: wait-only 184185.20 ms; analytic 79240.87 ms; ratio analytic/wait-only 43.02%"></circle>
+<circle class="ratio-point" cx="555.80" cy="321.16" r="4" data-tooltip="256K: wait-only 184185.20 ms; analytic 79240.87 ms; ratio analytic/wait-only 43.02%"></circle>
+<circle class="wait-point" cx="710.40" cy="298.93" r="4" data-tooltip="512K: wait-only 853758.91 ms; analytic 672517.99 ms; ratio analytic/wait-only 78.77%"></circle>
+<circle class="analytic-point" cx="710.40" cy="318.26" r="4" data-tooltip="512K: wait-only 853758.91 ms; analytic 672517.99 ms; ratio analytic/wait-only 78.77%"></circle>
+<circle class="ratio-point" cx="710.40" cy="263.97" r="4" data-tooltip="512K: wait-only 853758.91 ms; analytic 672517.99 ms; ratio analytic/wait-only 78.77%"></circle>
+<circle class="wait-point" cx="865.00" cy="204.76" r="4" data-tooltip="1M: wait-only 1736599.37 ms; analytic 2732315.06 ms; ratio analytic/wait-only 157.34%"></circle>
+<circle class="analytic-point" cx="865.00" cy="98.55" r="4" data-tooltip="1M: wait-only 1736599.37 ms; analytic 2732315.06 ms; ratio analytic/wait-only 157.34%"></circle>
+<circle class="ratio-point" cx="865.00" cy="138.26" r="4" data-tooltip="1M: wait-only 1736599.37 ms; analytic 2732315.06 ms; ratio analytic/wait-only 157.34%"></circle>
+<line class="legend wait" x1="92" y1="465" x2="120" y2="465"></line>
+<text class="legend-label" x="128" y="469">wait-only (always LOAD)</text>
+<line class="legend analytic" x1="302" y1="465" x2="330" y2="465"></line>
+<text class="legend-label" x="338" y="469">analytic</text>
+<line class="legend ratio" x1="447" y1="465" x2="475" y2="465"></line>
+<text class="legend-label" x="483" y="469">positive pair ratio</text>
+<text class="axis-title" data-axis="x" x="490.0" y="502" text-anchor="middle">Input length</text>
+</svg><p class="source"><a href="../pair_comparisons/online_stress/k3_p999.html">Open standalone pair chart</a></p></div></div></section><section class="arm-card" data-arm="p9999"><h3>p9999 (64 ms/chunk)</h3><div class="phase-grid"><div class="phase-chart"><h4>Controlled</h4><svg class="pair-chart" viewBox="0 0 980 520" role="img" aria-labelledby="title-k3-p9999-controlled desc-k3-p9999-controlled">
+<title id="title-k3-p9999-controlled">G3 Kimi-K3 p9999 (64 ms/chunk) wait-only versus analytic</title>
+<desc id="desc-k3-p9999-controlled">Paired wait-only and analytic TTFT results for six input lengths, with a positive analytic to wait-only ratio.</desc>
+<text class="title" x="490.0" y="28" text-anchor="middle">G3 · Kimi-K3 · p9999 (64 ms/chunk)</text>
+<text class="axis-title" data-axis="y" x="23" y="230" text-anchor="middle" transform="rotate(-90 23 230)">TTFT (ms)</text>
+<text class="axis-title" data-axis="y-right" x="950" y="230" text-anchor="middle" transform="rotate(90 950 230)">analytic / wait-only (%)</text>
+<line class="grid" x1="92" y1="390.00" x2="865" y2="390.00"></line>
+<text x="82" y="394.00" text-anchor="end">0.0</text>
+<line class="grid" x1="92" y1="283.33" x2="865" y2="283.33"></line>
+<text x="82" y="287.33" text-anchor="end">200.0K</text>
+<line class="grid" x1="92" y1="176.67" x2="865" y2="176.67"></line>
+<text x="82" y="180.67" text-anchor="end">400.0K</text>
+<line class="grid" x1="92" y1="70.00" x2="865" y2="70.00"></line>
+<text x="82" y="74.00" text-anchor="end">600.0K</text>
+<text x="875" y="394.00" text-anchor="start">40.0%</text>
+<text x="875" y="314.00" text-anchor="start">50.0%</text>
+<text x="875" y="234.00" text-anchor="start">60.0%</text>
+<text x="875" y="154.00" text-anchor="start">70.0%</text>
+<text x="875" y="74.00" text-anchor="start">80.0%</text>
+<line class="axis" x1="92" y1="390" x2="865" y2="390"></line>
+<line class="axis" x1="92" y1="70" x2="92" y2="390"></line>
+<line class="axis" x1="865" y1="70" x2="865" y2="390"></line>
+<text x="92.00" y="414" text-anchor="middle">32K</text>
+<text x="246.60" y="414" text-anchor="middle">64K</text>
+<text x="401.20" y="414" text-anchor="middle">128K</text>
+<text x="555.80" y="414" text-anchor="middle">256K</text>
+<text x="710.40" y="414" text-anchor="middle">512K</text>
+<text x="865.00" y="414" text-anchor="middle">1M</text>
+<path class="wait" d="M 92.00 382.09 L 246.60 374.16 L 401.20 358.29 L 555.80 323.71 L 710.40 253.51 L 865.00 113.90"></path>
+<path class="analytic" d="M 92.00 386.32 L 246.60 381.60 L 401.20 373.28 L 555.80 350.92 L 710.40 294.00 L 865.00 185.21"></path>
+<path class="ratio" d="M 92.00 337.87 L 246.60 285.65 L 401.20 288.20 L 555.80 238.31 L 710.40 147.33 L 865.00 116.64"></path>
+<circle class="wait-point" cx="92.00" cy="382.09" r="4" data-tooltip="32K: wait-only 14835.74 ms; analytic 6900.95 ms; ratio analytic/wait-only 46.52%"></circle>
+<circle class="analytic-point" cx="92.00" cy="386.32" r="4" data-tooltip="32K: wait-only 14835.74 ms; analytic 6900.95 ms; ratio analytic/wait-only 46.52%"></circle>
+<circle class="ratio-point" cx="92.00" cy="337.87" r="4" data-tooltip="32K: wait-only 14835.74 ms; analytic 6900.95 ms; ratio analytic/wait-only 46.52%"></circle>
+<circle class="wait-point" cx="246.60" cy="374.16" r="4" data-tooltip="64K: wait-only 29691.92 ms; analytic 15749.73 ms; ratio analytic/wait-only 53.04%"></circle>
+<circle class="analytic-point" cx="246.60" cy="381.60" r="4" data-tooltip="64K: wait-only 29691.92 ms; analytic 15749.73 ms; ratio analytic/wait-only 53.04%"></circle>
+<circle class="ratio-point" cx="246.60" cy="285.65" r="4" data-tooltip="64K: wait-only 29691.92 ms; analytic 15749.73 ms; ratio analytic/wait-only 53.04%"></circle>
+<circle class="wait-point" cx="401.20" cy="358.29" r="4" data-tooltip="128K: wait-only 59461.69 ms; analytic 31351.51 ms; ratio analytic/wait-only 52.73%"></circle>
+<circle class="analytic-point" cx="401.20" cy="373.28" r="4" data-tooltip="128K: wait-only 59461.69 ms; analytic 31351.51 ms; ratio analytic/wait-only 52.73%"></circle>
+<circle class="ratio-point" cx="401.20" cy="288.20" r="4" data-tooltip="128K: wait-only 59461.69 ms; analytic 31351.51 ms; ratio analytic/wait-only 52.73%"></circle>
+<circle class="wait-point" cx="555.80" cy="323.71" r="4" data-tooltip="256K: wait-only 124289.20 ms; analytic 73283.03 ms; ratio analytic/wait-only 58.96%"></circle>
+<circle class="analytic-point" cx="555.80" cy="350.92" r="4" data-tooltip="256K: wait-only 124289.20 ms; analytic 73283.03 ms; ratio analytic/wait-only 58.96%"></circle>
+<circle class="ratio-point" cx="555.80" cy="238.31" r="4" data-tooltip="256K: wait-only 124289.20 ms; analytic 73283.03 ms; ratio analytic/wait-only 58.96%"></circle>
+<circle class="wait-point" cx="710.40" cy="253.51" r="4" data-tooltip="512K: wait-only 255919.44 ms; analytic 179996.71 ms; ratio analytic/wait-only 70.33%"></circle>
+<circle class="analytic-point" cx="710.40" cy="294.00" r="4" data-tooltip="512K: wait-only 255919.44 ms; analytic 179996.71 ms; ratio analytic/wait-only 70.33%"></circle>
+<circle class="ratio-point" cx="710.40" cy="147.33" r="4" data-tooltip="512K: wait-only 255919.44 ms; analytic 179996.71 ms; ratio analytic/wait-only 70.33%"></circle>
+<circle class="wait-point" cx="865.00" cy="113.90" r="4" data-tooltip="1M: wait-only 517696.74 ms; analytic 383973.90 ms; ratio analytic/wait-only 74.17%"></circle>
+<circle class="analytic-point" cx="865.00" cy="185.21" r="4" data-tooltip="1M: wait-only 517696.74 ms; analytic 383973.90 ms; ratio analytic/wait-only 74.17%"></circle>
+<circle class="ratio-point" cx="865.00" cy="116.64" r="4" data-tooltip="1M: wait-only 517696.74 ms; analytic 383973.90 ms; ratio analytic/wait-only 74.17%"></circle>
+<line class="legend wait" x1="92" y1="465" x2="120" y2="465"></line>
+<text class="legend-label" x="128" y="469">wait-only (always LOAD)</text>
+<line class="legend analytic" x1="302" y1="465" x2="330" y2="465"></line>
+<text class="legend-label" x="338" y="469">analytic</text>
+<line class="legend ratio" x1="447" y1="465" x2="475" y2="465"></line>
+<text class="legend-label" x="483" y="469">positive pair ratio</text>
+<text class="axis-title" data-axis="x" x="490.0" y="502" text-anchor="middle">Input length</text>
+</svg><p class="source"><a href="../pair_comparisons/controlled/k3_p9999.html">Open standalone pair chart</a></p></div><div class="phase-chart"><h4>Online stress</h4><svg class="pair-chart" viewBox="0 0 980 520" role="img" aria-labelledby="title-k3-p9999-online_stress desc-k3-p9999-online_stress">
+<title id="title-k3-p9999-online_stress">G3 Kimi-K3 p9999 (64 ms/chunk) wait-only versus analytic</title>
+<desc id="desc-k3-p9999-online_stress">Paired wait-only and analytic TTFT results for six input lengths, with a positive analytic to wait-only ratio.</desc>
+<text class="title" x="490.0" y="28" text-anchor="middle">G3 · Kimi-K3 · p9999 (64 ms/chunk)</text>
+<text class="axis-title" data-axis="y" x="23" y="230" text-anchor="middle" transform="rotate(-90 23 230)">TTFT (ms)</text>
+<text class="axis-title" data-axis="y-right" x="950" y="230" text-anchor="middle" transform="rotate(90 950 230)">analytic / wait-only (%)</text>
+<line class="grid" x1="92" y1="390.00" x2="865" y2="390.00"></line>
+<text x="82" y="394.00" text-anchor="end">0.0</text>
+<line class="grid" x1="92" y1="310.00" x2="865" y2="310.00"></line>
+<text x="82" y="314.00" text-anchor="end">2000.0K</text>
+<line class="grid" x1="92" y1="230.00" x2="865" y2="230.00"></line>
+<text x="82" y="234.00" text-anchor="end">4000.0K</text>
+<line class="grid" x1="92" y1="150.00" x2="865" y2="150.00"></line>
+<text x="82" y="154.00" text-anchor="end">6000.0K</text>
+<line class="grid" x1="92" y1="70.00" x2="865" y2="70.00"></line>
+<text x="82" y="74.00" text-anchor="end">8000.0K</text>
+<text x="875" y="394.00" text-anchor="start">0.0%</text>
+<text x="875" y="314.00" text-anchor="start">20.0%</text>
+<text x="875" y="234.00" text-anchor="start">40.0%</text>
+<text x="875" y="154.00" text-anchor="start">60.0%</text>
+<text x="875" y="74.00" text-anchor="start">80.0%</text>
+<line class="axis" x1="92" y1="390" x2="865" y2="390"></line>
+<line class="axis" x1="92" y1="70" x2="92" y2="390"></line>
+<line class="axis" x1="865" y1="70" x2="865" y2="390"></line>
+<text x="92.00" y="414" text-anchor="middle">32K</text>
+<text x="246.60" y="414" text-anchor="middle">64K</text>
+<text x="401.20" y="414" text-anchor="middle">128K</text>
+<text x="555.80" y="414" text-anchor="middle">256K</text>
+<text x="710.40" y="414" text-anchor="middle">512K</text>
+<text x="865.00" y="414" text-anchor="middle">1M</text>
+<path class="wait" d="M 92.00 383.09 L 246.60 377.43 L 401.20 369.35 L 555.80 345.97 L 710.40 278.62 L 865.00 166.46"></path>
+<path class="analytic" d="M 92.00 387.80 L 246.60 386.47 L 401.20 385.96 L 555.80 377.25 L 710.40 344.72 L 865.00 247.28"></path>
+<path class="ratio" d="M 92.00 262.57 L 246.60 277.64 L 401.20 311.70 L 555.80 274.13 L 710.40 227.39 L 865.00 134.61"></path>
+<circle class="wait-point" cx="92.00" cy="383.09" r="4" data-tooltip="32K: wait-only 172833.25 ms; analytic 55061.52 ms; ratio analytic/wait-only 31.86%"></circle>
+<circle class="analytic-point" cx="92.00" cy="387.80" r="4" data-tooltip="32K: wait-only 172833.25 ms; analytic 55061.52 ms; ratio analytic/wait-only 31.86%"></circle>
+<circle class="ratio-point" cx="92.00" cy="262.57" r="4" data-tooltip="32K: wait-only 172833.25 ms; analytic 55061.52 ms; ratio analytic/wait-only 31.86%"></circle>
+<circle class="wait-point" cx="246.60" cy="377.43" r="4" data-tooltip="64K: wait-only 314279.55 ms; analytic 88278.96 ms; ratio analytic/wait-only 28.09%"></circle>
+<circle class="analytic-point" cx="246.60" cy="386.47" r="4" data-tooltip="64K: wait-only 314279.55 ms; analytic 88278.96 ms; ratio analytic/wait-only 28.09%"></circle>
+<circle class="ratio-point" cx="246.60" cy="277.64" r="4" data-tooltip="64K: wait-only 314279.55 ms; analytic 88278.96 ms; ratio analytic/wait-only 28.09%"></circle>
+<circle class="wait-point" cx="401.20" cy="369.35" r="4" data-tooltip="128K: wait-only 516226.26 ms; analytic 101049.35 ms; ratio analytic/wait-only 19.57%"></circle>
+<circle class="analytic-point" cx="401.20" cy="385.96" r="4" data-tooltip="128K: wait-only 516226.26 ms; analytic 101049.35 ms; ratio analytic/wait-only 19.57%"></circle>
+<circle class="ratio-point" cx="401.20" cy="311.70" r="4" data-tooltip="128K: wait-only 516226.26 ms; analytic 101049.35 ms; ratio analytic/wait-only 19.57%"></circle>
+<circle class="wait-point" cx="555.80" cy="345.97" r="4" data-tooltip="256K: wait-only 1100743.67 ms; analytic 318860.54 ms; ratio analytic/wait-only 28.97%"></circle>
+<circle class="analytic-point" cx="555.80" cy="377.25" r="4" data-tooltip="256K: wait-only 1100743.67 ms; analytic 318860.54 ms; ratio analytic/wait-only 28.97%"></circle>
+<circle class="ratio-point" cx="555.80" cy="274.13" r="4" data-tooltip="256K: wait-only 1100743.67 ms; analytic 318860.54 ms; ratio analytic/wait-only 28.97%"></circle>
+<circle class="wait-point" cx="710.40" cy="278.62" r="4" data-tooltip="512K: wait-only 2784541.27 ms; analytic 1132019.72 ms; ratio analytic/wait-only 40.65%"></circle>
+<circle class="analytic-point" cx="710.40" cy="344.72" r="4" data-tooltip="512K: wait-only 2784541.27 ms; analytic 1132019.72 ms; ratio analytic/wait-only 40.65%"></circle>
+<circle class="ratio-point" cx="710.40" cy="227.39" r="4" data-tooltip="512K: wait-only 2784541.27 ms; analytic 1132019.72 ms; ratio analytic/wait-only 40.65%"></circle>
+<circle class="wait-point" cx="865.00" cy="166.46" r="4" data-tooltip="1M: wait-only 5588499.99 ms; analytic 3568055.73 ms; ratio analytic/wait-only 63.85%"></circle>
+<circle class="analytic-point" cx="865.00" cy="247.28" r="4" data-tooltip="1M: wait-only 5588499.99 ms; analytic 3568055.73 ms; ratio analytic/wait-only 63.85%"></circle>
+<circle class="ratio-point" cx="865.00" cy="134.61" r="4" data-tooltip="1M: wait-only 5588499.99 ms; analytic 3568055.73 ms; ratio analytic/wait-only 63.85%"></circle>
+<line class="legend wait" x1="92" y1="465" x2="120" y2="465"></line>
+<text class="legend-label" x="128" y="469">wait-only (always LOAD)</text>
+<line class="legend analytic" x1="302" y1="465" x2="330" y2="465"></line>
+<text class="legend-label" x="338" y="469">analytic</text>
+<line class="legend ratio" x1="447" y1="465" x2="475" y2="465"></line>
+<text class="legend-label" x="483" y="469">positive pair ratio</text>
+<text class="axis-title" data-axis="x" x="490.0" y="502" text-anchor="middle">Input length</text>
+</svg><p class="source"><a href="../pair_comparisons/online_stress/k3_p9999.html">Open standalone pair chart</a></p></div></div></section><section class="arm-card" data-arm="p99999"><h3>p99999 (128 ms/chunk)</h3><div class="phase-grid"><div class="phase-chart"><h4>Controlled</h4><svg class="pair-chart" viewBox="0 0 980 520" role="img" aria-labelledby="title-k3-p99999-controlled desc-k3-p99999-controlled">
+<title id="title-k3-p99999-controlled">G3 Kimi-K3 p99999 (128 ms/chunk) wait-only versus analytic</title>
+<desc id="desc-k3-p99999-controlled">Paired wait-only and analytic TTFT results for six input lengths, with a positive analytic to wait-only ratio.</desc>
+<text class="title" x="490.0" y="28" text-anchor="middle">G3 · Kimi-K3 · p99999 (128 ms/chunk)</text>
+<text class="axis-title" data-axis="y" x="23" y="230" text-anchor="middle" transform="rotate(-90 23 230)">TTFT (ms)</text>
+<text class="axis-title" data-axis="y-right" x="950" y="230" text-anchor="middle" transform="rotate(90 950 230)">analytic / wait-only (%)</text>
+<line class="grid" x1="92" y1="390.00" x2="865" y2="390.00"></line>
+<text x="82" y="394.00" text-anchor="end">0.0</text>
+<line class="grid" x1="92" y1="283.33" x2="865" y2="283.33"></line>
+<text x="82" y="287.33" text-anchor="end">500.0K</text>
+<line class="grid" x1="92" y1="176.67" x2="865" y2="176.67"></line>
+<text x="82" y="180.67" text-anchor="end">1000.0K</text>
+<line class="grid" x1="92" y1="70.00" x2="865" y2="70.00"></line>
+<text x="82" y="74.00" text-anchor="end">1500.0K</text>
+<text x="875" y="394.00" text-anchor="start">30.0%</text>
+<text x="875" y="314.00" text-anchor="start">40.0%</text>
+<text x="875" y="234.00" text-anchor="start">50.0%</text>
+<text x="875" y="154.00" text-anchor="start">60.0%</text>
+<text x="875" y="74.00" text-anchor="start">70.0%</text>
+<line class="axis" x1="92" y1="390" x2="865" y2="390"></line>
+<line class="axis" x1="92" y1="70" x2="92" y2="390"></line>
+<line class="axis" x1="865" y1="70" x2="865" y2="390"></line>
+<text x="92.00" y="414" text-anchor="middle">32K</text>
+<text x="246.60" y="414" text-anchor="middle">64K</text>
+<text x="401.20" y="414" text-anchor="middle">128K</text>
+<text x="555.80" y="414" text-anchor="middle">256K</text>
+<text x="710.40" y="414" text-anchor="middle">512K</text>
+<text x="865.00" y="414" text-anchor="middle">1M</text>
+<path class="wait" d="M 92.00 383.68 L 246.60 377.36 L 401.20 364.70 L 555.80 338.25 L 710.40 286.21 L 865.00 182.44"></path>
+<path class="analytic" d="M 92.00 387.34 L 246.60 384.05 L 401.20 381.09 L 555.80 366.88 L 710.40 330.07 L 865.00 255.81"></path>
+<path class="ratio" d="M 92.00 293.82 L 246.60 253.52 L 401.20 348.16 L 555.80 272.54 L 710.40 168.07 L 865.00 112.80"></path>
+<circle class="wait-point" cx="92.00" cy="383.68" r="4" data-tooltip="32K: wait-only 29619.74 ms; analytic 12446.87 ms; ratio analytic/wait-only 42.02%"></circle>
+<circle class="analytic-point" cx="92.00" cy="387.34" r="4" data-tooltip="32K: wait-only 29619.74 ms; analytic 12446.87 ms; ratio analytic/wait-only 42.02%"></circle>
+<circle class="ratio-point" cx="92.00" cy="293.82" r="4" data-tooltip="32K: wait-only 29619.74 ms; analytic 12446.87 ms; ratio analytic/wait-only 42.02%"></circle>
+<circle class="wait-point" cx="246.60" cy="377.36" r="4" data-tooltip="64K: wait-only 59259.92 ms; analytic 27888.02 ms; ratio analytic/wait-only 47.06%"></circle>
+<circle class="analytic-point" cx="246.60" cy="384.05" r="4" data-tooltip="64K: wait-only 59259.92 ms; analytic 27888.02 ms; ratio analytic/wait-only 47.06%"></circle>
+<circle class="ratio-point" cx="246.60" cy="253.52" r="4" data-tooltip="64K: wait-only 59259.92 ms; analytic 27888.02 ms; ratio analytic/wait-only 47.06%"></circle>
+<circle class="wait-point" cx="401.20" cy="364.70" r="4" data-tooltip="128K: wait-only 118597.69 ms; analytic 41782.32 ms; ratio analytic/wait-only 35.23%"></circle>
+<circle class="analytic-point" cx="401.20" cy="381.09" r="4" data-tooltip="128K: wait-only 118597.69 ms; analytic 41782.32 ms; ratio analytic/wait-only 35.23%"></circle>
+<circle class="ratio-point" cx="401.20" cy="348.16" r="4" data-tooltip="128K: wait-only 118597.69 ms; analytic 41782.32 ms; ratio analytic/wait-only 35.23%"></circle>
+<circle class="wait-point" cx="555.80" cy="338.25" r="4" data-tooltip="256K: wait-only 242561.20 ms; analytic 108381.53 ms; ratio analytic/wait-only 44.68%"></circle>
+<circle class="analytic-point" cx="555.80" cy="366.88" r="4" data-tooltip="256K: wait-only 242561.20 ms; analytic 108381.53 ms; ratio analytic/wait-only 44.68%"></circle>
+<circle class="ratio-point" cx="555.80" cy="272.54" r="4" data-tooltip="256K: wait-only 242561.20 ms; analytic 108381.53 ms; ratio analytic/wait-only 44.68%"></circle>
+<circle class="wait-point" cx="710.40" cy="286.21" r="4" data-tooltip="512K: wait-only 486511.44 ms; analytic 280918.01 ms; ratio analytic/wait-only 57.74%"></circle>
+<circle class="analytic-point" cx="710.40" cy="330.07" r="4" data-tooltip="512K: wait-only 486511.44 ms; analytic 280918.01 ms; ratio analytic/wait-only 57.74%"></circle>
+<circle class="ratio-point" cx="710.40" cy="168.07" r="4" data-tooltip="512K: wait-only 486511.44 ms; analytic 280918.01 ms; ratio analytic/wait-only 57.74%"></circle>
+<circle class="wait-point" cx="865.00" cy="182.44" r="4" data-tooltip="1M: wait-only 972928.74 ms; analytic 629003.66 ms; ratio analytic/wait-only 64.65%"></circle>
+<circle class="analytic-point" cx="865.00" cy="255.81" r="4" data-tooltip="1M: wait-only 972928.74 ms; analytic 629003.66 ms; ratio analytic/wait-only 64.65%"></circle>
+<circle class="ratio-point" cx="865.00" cy="112.80" r="4" data-tooltip="1M: wait-only 972928.74 ms; analytic 629003.66 ms; ratio analytic/wait-only 64.65%"></circle>
+<line class="legend wait" x1="92" y1="465" x2="120" y2="465"></line>
+<text class="legend-label" x="128" y="469">wait-only (always LOAD)</text>
+<line class="legend analytic" x1="302" y1="465" x2="330" y2="465"></line>
+<text class="legend-label" x="338" y="469">analytic</text>
+<line class="legend ratio" x1="447" y1="465" x2="475" y2="465"></line>
+<text class="legend-label" x="483" y="469">positive pair ratio</text>
+<text class="axis-title" data-axis="x" x="490.0" y="502" text-anchor="middle">Input length</text>
+</svg><p class="source"><a href="../pair_comparisons/controlled/k3_p99999.html">Open standalone pair chart</a></p></div><div class="phase-chart"><h4>Online stress</h4><svg class="pair-chart" viewBox="0 0 980 520" role="img" aria-labelledby="title-k3-p99999-online_stress desc-k3-p99999-online_stress">
+<title id="title-k3-p99999-online_stress">G3 Kimi-K3 p99999 (128 ms/chunk) wait-only versus analytic</title>
+<desc id="desc-k3-p99999-online_stress">Paired wait-only and analytic TTFT results for six input lengths, with a positive analytic to wait-only ratio.</desc>
+<text class="title" x="490.0" y="28" text-anchor="middle">G3 · Kimi-K3 · p99999 (128 ms/chunk)</text>
+<text class="axis-title" data-axis="y" x="23" y="230" text-anchor="middle" transform="rotate(-90 23 230)">TTFT (ms)</text>
+<text class="axis-title" data-axis="y-right" x="950" y="230" text-anchor="middle" transform="rotate(90 950 230)">analytic / wait-only (%)</text>
+<line class="grid" x1="92" y1="390.00" x2="865" y2="390.00"></line>
+<text x="82" y="394.00" text-anchor="end">0.0</text>
+<line class="grid" x1="92" y1="283.33" x2="865" y2="283.33"></line>
+<text x="82" y="287.33" text-anchor="end">5000.0K</text>
+<line class="grid" x1="92" y1="176.67" x2="865" y2="176.67"></line>
+<text x="82" y="180.67" text-anchor="end">10000.0K</text>
+<line class="grid" x1="92" y1="70.00" x2="865" y2="70.00"></line>
+<text x="82" y="74.00" text-anchor="end">15000.0K</text>
+<text x="875" y="394.00" text-anchor="start">25.0%</text>
+<text x="875" y="330.00" text-anchor="start">30.0%</text>
+<text x="875" y="266.00" text-anchor="start">35.0%</text>
+<text x="875" y="202.00" text-anchor="start">40.0%</text>
+<text x="875" y="138.00" text-anchor="start">45.0%</text>
+<text x="875" y="74.00" text-anchor="start">50.0%</text>
+<line class="axis" x1="92" y1="390" x2="865" y2="390"></line>
+<line class="axis" x1="92" y1="70" x2="92" y2="390"></line>
+<line class="axis" x1="865" y1="70" x2="865" y2="390"></line>
+<text x="92.00" y="414" text-anchor="middle">32K</text>
+<text x="246.60" y="414" text-anchor="middle">64K</text>
+<text x="401.20" y="414" text-anchor="middle">128K</text>
+<text x="555.80" y="414" text-anchor="middle">256K</text>
+<text x="710.40" y="414" text-anchor="middle">512K</text>
+<text x="865.00" y="414" text-anchor="middle">1M</text>
+<path class="wait" d="M 92.00 381.42 L 246.60 373.52 L 401.20 359.43 L 555.80 327.41 L 710.40 247.84 L 865.00 107.46"></path>
+<path class="analytic" d="M 92.00 387.16 L 246.60 384.86 L 401.20 381.68 L 555.80 370.70 L 710.40 340.52 L 865.00 254.83"></path>
+<path class="ratio" d="M 92.00 285.95 L 246.60 311.01 L 401.20 361.62 L 555.80 315.25 L 710.40 264.52 L 865.00 97.63"></path>
+<circle class="wait-point" cx="92.00" cy="381.42" r="4" data-tooltip="32K: wait-only 401985.25 ms; analytic 133173.80 ms; ratio analytic/wait-only 33.13%"></circle>
+<circle class="analytic-point" cx="92.00" cy="387.16" r="4" data-tooltip="32K: wait-only 401985.25 ms; analytic 133173.80 ms; ratio analytic/wait-only 33.13%"></circle>
+<circle class="ratio-point" cx="92.00" cy="285.95" r="4" data-tooltip="32K: wait-only 401985.25 ms; analytic 133173.80 ms; ratio analytic/wait-only 33.13%"></circle>
+<circle class="wait-point" cx="246.60" cy="373.52" r="4" data-tooltip="64K: wait-only 772583.55 ms; analytic 240825.71 ms; ratio analytic/wait-only 31.17%"></circle>
+<circle class="analytic-point" cx="246.60" cy="384.86" r="4" data-tooltip="64K: wait-only 772583.55 ms; analytic 240825.71 ms; ratio analytic/wait-only 31.17%"></circle>
+<circle class="ratio-point" cx="246.60" cy="311.01" r="4" data-tooltip="64K: wait-only 772583.55 ms; analytic 240825.71 ms; ratio analytic/wait-only 31.17%"></circle>
+<circle class="wait-point" cx="401.20" cy="359.43" r="4" data-tooltip="128K: wait-only 1432834.26 ms; analytic 389976.18 ms; ratio analytic/wait-only 27.22%"></circle>
+<circle class="analytic-point" cx="401.20" cy="381.68" r="4" data-tooltip="128K: wait-only 1432834.26 ms; analytic 389976.18 ms; ratio analytic/wait-only 27.22%"></circle>
+<circle class="ratio-point" cx="401.20" cy="361.62" r="4" data-tooltip="128K: wait-only 1432834.26 ms; analytic 389976.18 ms; ratio analytic/wait-only 27.22%"></circle>
+<circle class="wait-point" cx="555.80" cy="327.41" r="4" data-tooltip="256K: wait-only 2933959.67 ms; analytic 904828.42 ms; ratio analytic/wait-only 30.84%"></circle>
+<circle class="analytic-point" cx="555.80" cy="370.70" r="4" data-tooltip="256K: wait-only 2933959.67 ms; analytic 904828.42 ms; ratio analytic/wait-only 30.84%"></circle>
+<circle class="ratio-point" cx="555.80" cy="315.25" r="4" data-tooltip="256K: wait-only 2933959.67 ms; analytic 904828.42 ms; ratio analytic/wait-only 30.84%"></circle>
+<circle class="wait-point" cx="710.40" cy="247.84" r="4" data-tooltip="512K: wait-only 6663697.09 ms; analytic 2319161.64 ms; ratio analytic/wait-only 34.80%"></circle>
+<circle class="analytic-point" cx="710.40" cy="340.52" r="4" data-tooltip="512K: wait-only 6663697.09 ms; analytic 2319161.64 ms; ratio analytic/wait-only 34.80%"></circle>
+<circle class="ratio-point" cx="710.40" cy="264.52" r="4" data-tooltip="512K: wait-only 6663697.09 ms; analytic 2319161.64 ms; ratio analytic/wait-only 34.80%"></circle>
+<circle class="wait-point" cx="865.00" cy="107.46" r="4" data-tooltip="1M: wait-only 13244277.61 ms; analytic 6336253.74 ms; ratio analytic/wait-only 47.84%"></circle>
+<circle class="analytic-point" cx="865.00" cy="254.83" r="4" data-tooltip="1M: wait-only 13244277.61 ms; analytic 6336253.74 ms; ratio analytic/wait-only 47.84%"></circle>
+<circle class="ratio-point" cx="865.00" cy="97.63" r="4" data-tooltip="1M: wait-only 13244277.61 ms; analytic 6336253.74 ms; ratio analytic/wait-only 47.84%"></circle>
+<line class="legend wait" x1="92" y1="465" x2="120" y2="465"></line>
+<text class="legend-label" x="128" y="469">wait-only (always LOAD)</text>
+<line class="legend analytic" x1="302" y1="465" x2="330" y2="465"></line>
+<text class="legend-label" x="338" y="469">analytic</text>
+<line class="legend ratio" x1="447" y1="465" x2="475" y2="465"></line>
+<text class="legend-label" x="483" y="469">positive pair ratio</text>
+<text class="axis-title" data-axis="x" x="490.0" y="502" text-anchor="middle">Input length</text>
+</svg><p class="source"><a href="../pair_comparisons/online_stress/k3_p99999.html">Open standalone pair chart</a></p></div></div></section>
+
+<h2>该模型的汇总表</h2>
+<table>
+  <thead><tr><th>Phase</th><th>Tail arm</th><th>mean ratio</th><th>min ratio</th><th>max ratio</th><th>points &lt; 100%</th></tr></thead>
+  <tbody><tr><td>Controlled</td><td>avg (0.065 ms/chunk)</td><td>100.00%</td><td>100.00%</td><td>100.00%</td><td>0/6</td></tr><tr><td>Controlled</td><td>p999 (32 ms/chunk)</td><td>92.11%</td><td>68.17%</td><td>139.21%</td><td>4/6</td></tr><tr><td>Controlled</td><td>p9999 (64 ms/chunk)</td><td>59.29%</td><td>46.52%</td><td>74.17%</td><td>6/6</td></tr><tr><td>Controlled</td><td>p99999 (128 ms/chunk)</td><td>48.56%</td><td>35.23%</td><td>64.65%</td><td>6/6</td></tr><tr><td>Online stress</td><td>avg (0.065 ms/chunk)</td><td>99.90%</td><td>99.34%</td><td>100.04%</td><td>4/6</td></tr><tr><td>Online stress</td><td>p999 (32 ms/chunk)</td><td>67.13%</td><td>27.90%</td><td>157.34%</td><td>5/6</td></tr><tr><td>Online stress</td><td>p9999 (64 ms/chunk)</td><td>35.50%</td><td>19.57%</td><td>63.85%</td><td>6/6</td></tr><tr><td>Online stress</td><td>p99999 (128 ms/chunk)</td><td>34.17%</td><td>27.22%</td><td>47.84%</td><td>6/6</td></tr></tbody>
+</table>
+<p class="footnote">详细逐输入长度表：<a href="../pair_comparisons/g3_pair_comparisons_controlled.md">controlled Markdown</a> · <a href="../pair_comparisons/g3_pair_comparisons_online_stress.md">online stress Markdown</a>。这些页面只汇总已完成的 G3 数据，不改变实验或比值定义。</p>
+</body>
+</html>
