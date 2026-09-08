@@ -357,7 +357,7 @@ def _base_args(
         "--analytical_multi_level_cache_config_rps_analytic_gc_latency_ms",
         str(cell["actual_tail_latency_ms"]),
         "--analytical_multi_level_cache_config_rps_analytic_predictor_recall",
-        str(PREDICTOR_RECALL),
+        str(cell.get("predictor_recall", PREDICTOR_RECALL)),
         "--analytical_multi_level_cache_config_rps_analytic_gc_seed",
         str(cell["gc_seed"]),
         "--analytical_multi_level_cache_config_rps_analytic_predictor_seed",
@@ -452,6 +452,9 @@ def _decision_summary(path: Path) -> dict[str, Any]:
         "missing_load_start_count": 0,
         "missing_load_start_layers": [],
         "theoretical_prediction_count": 0,
+        "prediction_miss_count": 0,
+        "prediction_miss_forced_load_count": 0,
+        "no_tail_forced_load_count": 0,
         "actual_gc_count": 0,
         "predicted_gc_count": 0,
         "decision_trace_path": str(path),
@@ -485,8 +488,18 @@ def _decision_summary(path: Path) -> dict[str, Any]:
                 result["recompute_count"] += 1
             elif event.get("decision") == "load":
                 result["load_count"] += 1
-            if "i_hat_ms" in event and "c_prev_theoretical_ms" in event:
+            prediction_available = bool(
+                event.get("prediction_available", event.get("predicted_gc"))
+            )
+            if prediction_available:
                 result["theoretical_prediction_count"] += 1
+            else:
+                if event.get("actual_gc"):
+                    result["prediction_miss_count"] += 1
+                if event.get("decision_reason") == "prediction_miss_forced_load":
+                    result["prediction_miss_forced_load_count"] += 1
+                if event.get("decision_reason") == "no_tail_forced_load":
+                    result["no_tail_forced_load_count"] += 1
             result["actual_gc_count"] += int(bool(event.get("actual_gc")))
             result["predicted_gc_count"] += int(bool(event.get("predicted_gc")))
     missing: list[str] = []
@@ -703,6 +716,9 @@ def _policy_audit_summary(results: list[dict[str, Any]]) -> dict[str, Any]:
         "decision_count": 0,
         "recompute_count": 0,
         "load_count": 0,
+        "prediction_miss_count": 0,
+        "prediction_miss_forced_load_count": 0,
+        "no_tail_forced_load_count": 0,
         "max_i_hat_ms": None,
         "min_trigger_margin_ms": None,
     }
@@ -730,6 +746,17 @@ def _policy_audit_summary(results: list[dict[str, Any]]) -> dict[str, Any]:
                     summary["recompute_count"] += 1
                 elif decision == "load":
                     summary["load_count"] += 1
+                prediction_available = bool(
+                    event.get("prediction_available", event.get("predicted_gc"))
+                )
+                if not prediction_available:
+                    if event.get("actual_gc"):
+                        summary["prediction_miss_count"] += 1
+                    if event.get("decision_reason") == "prediction_miss_forced_load":
+                        summary["prediction_miss_forced_load_count"] += 1
+                    if event.get("decision_reason") == "no_tail_forced_load":
+                        summary["no_tail_forced_load_count"] += 1
+                    continue
                 try:
                     i_hat = float(event["i_hat_ms"])
                     threshold = float(event["c_prev_actual_ms"]) + float(
@@ -1013,7 +1040,7 @@ def _write_report(output_root: Path, results: list[dict[str, Any]], summaries: l
         "",
         "## 审计与物理可行性",
         "",
-        f"策略触发审计：analytic 共记录 {policy_audit['decision_count']} 个 layer decision，其中 LOAD={policy_audit['load_count']}、RECOMPUTE={policy_audit['recompute_count']}；最大预测 `I_hat`={policy_audit['max_i_hat_ms']:.6f} ms，最小 `C_prev_actual + R_l - I_hat` 裕量={policy_audit['min_trigger_margin_ms']:.6f} ms。",
+        f"策略触发审计：analytic 共记录 {policy_audit['decision_count']} 个 layer decision，其中 LOAD={policy_audit['load_count']}、RECOMPUTE={policy_audit['recompute_count']}；预测 miss={policy_audit['prediction_miss_count']}（强制 LOAD={policy_audit['prediction_miss_forced_load_count']}），无 tail 强制 LOAD={policy_audit['no_tail_forced_load_count']}；最大预测 `I_hat`={policy_audit['max_i_hat_ms'] if policy_audit['max_i_hat_ms'] is not None else '-'} ms，最小 `C_prev_actual + R_l - I_hat` 裕量={policy_audit['min_trigger_margin_ms'] if policy_audit['min_trigger_margin_ms'] is not None else '-'} ms。",
         "本矩阵中没有触发 RECOMPUTE，因此 TTFT 改善不能解释为已经观测到的 recompute 收益；结果主要验证了逐层审计、GC 预测流和并发下的 LOAD 连续性。若要测到正向 recompute 收益，需要提高固定/尾延迟、降低带宽或缩短可重算 roofline 窗口，使触发裕量跨过 0。",
         "每个优化 run 的 `decision_trace.jsonl` 记录 `i_hat_ms`、`i_actual_ms`、`c_prev_actual_ms`、理论 `c_prev_theoretical_ms`、`r_l_ms`、`D_l`、chunk 数、pool/switch concurrency 及实际/预测 GC。",
         "manifest/per-run JSON 额外记录 `load_expected_count` 与 `missing_load_start_count`；优化 run 的后者必须为 0，避免把未发出的 LOAD 误当作连续 ready。",
