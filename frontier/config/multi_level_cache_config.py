@@ -696,8 +696,9 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
     #
     # These fields are deliberately separate from the legacy ``enable_rps_gc``
     # service model.  The experiment model uses a deterministic per-request /
-    # per-layer Bernoulli sequence and applies the GC arm as one tail delta on
-    # top of the normal per-RDMA-chunk fixed latency.
+    # per-layer Bernoulli sequence and applies the GC arm on top of the
+    # normal per-RDMA-chunk fixed latency.  The analytical experiment enables
+    # per-chunk charging so a larger layer payload exposes more tail I/Os.
     # ------------------------------------------------------------------
     rps_analytic_gc_enabled: bool = field(
         default=False,
@@ -742,8 +743,9 @@ class AnalyticalMultiLevelCacheConfig(BaseMultiLevelCacheConfig):
         default=False,
         metadata={
             "help": (
-                "Charge the normal RPS fixed latency once per registered RDMA "
-                "chunk in the analytical layerwise path."
+                "Charge normal RPS fixed latency and analytical GC tail "
+                "latency once per registered RDMA chunk in the analytical "
+                "layerwise path."
             )
         },
     )

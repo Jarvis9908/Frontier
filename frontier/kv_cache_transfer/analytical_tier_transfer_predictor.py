@@ -334,10 +334,11 @@ class AnalyticalTierTransferPredictor:
 
         ``K * (ssd_latency + network_latency) + D/B_pool + D/B_switch``.
 
-        ``extra_latency_ms`` is a layer-level GC tail delta, not a second
-        charge per chunk.  This is intentional: the four CSV arms describe a
-        layer-level tail event while the normal fixed overhead is per RDMA
-        chunk.
+        In the per-chunk analytical mode, ``extra_latency_ms`` is the tail
+        delta for each registered RDMA chunk as well.  This keeps a tail-
+        affected layer's physical I/O cost proportional to its chunk count.
+        When chunk charging is disabled, the extra latency remains a single
+        layer-level delta for backwards-compatible callers.
         """
         size_bytes = max(int(size_bytes), 0)
         fixed = (
@@ -370,11 +371,11 @@ class AnalyticalTierTransferPredictor:
             switch_concurrency,
         )
         fixed_per_chunk_ms = fixed + float(self._config.rps_network_latency_ms)
+        tail_per_chunk_ms = max(float(extra_latency_ms), 0.0)
         return (
-            float(num_chunks) * fixed_per_chunk_ms
+            float(num_chunks) * (fixed_per_chunk_ms + tail_per_chunk_ms)
             + pool_data_ms
             + switch_data_ms
-            + max(float(extra_latency_ms), 0.0)
         )
 
     def get_rps_pool_time_ms(

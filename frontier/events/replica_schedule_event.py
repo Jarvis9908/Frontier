@@ -37,6 +37,25 @@ class ReplicaScheduleEvent(BaseEvent):
                    f"{self._cluster_type.name} cluster, replica {self._replica_id}, dp_id {self._dp_id}, "
                    f"pending_requests={pending_requests}")
 
+        # A layerwise analytic LOAD can be decided while the RPS buffer is
+        # temporarily full.  Its completion/release emits a schedule event,
+        # but that event may also be considered stale because a newer request
+        # is already at the head of the waiting queue.  Always give the
+        # layerwise retry path a chance before applying the stale-arrival
+        # early return; otherwise the pending load is lost and the simulator
+        # can terminate with a non-empty scheduler state and an empty event
+        # queue.
+        load_events = []
+        if hasattr(replica_scheduler, "take_pending_layerwise_load_events"):
+            load_events.extend(
+                replica_scheduler.take_pending_layerwise_load_events(
+                    self.time,
+                    self._replica_id,
+                    self._dp_id,
+                    self._cluster_type,
+                )
+            )
+
         waiting_requests = []
         if hasattr(replica_scheduler, "peek_waiting_requests"):
             waiting_requests = list(replica_scheduler.peek_waiting_requests())
@@ -54,7 +73,7 @@ class ReplicaScheduleEvent(BaseEvent):
                     request.id,
                     latest_arrival,
                 )
-                return []
+                return load_events
             thinking_home_cluster_type = getattr(
                 request,
                 "thinking_home_cluster_type",
@@ -80,19 +99,20 @@ class ReplicaScheduleEvent(BaseEvent):
                         thinking_home_arrival,
                         thinking_home_cluster_type.name,
                     )
-                    return []
+                    return load_events
         
         # bachting operation based on the replica scheduler (internal engine like orca/vllm/..., )
         # also consider current running batch in pipeline stage
         self._batches = replica_scheduler.on_schedule(self.time)
 
-        load_events = []
         if hasattr(replica_scheduler, "take_pending_multi_level_load_events"):
-            load_events = replica_scheduler.take_pending_multi_level_load_events(
-                self.time,
-                self._replica_id,
-                self._dp_id,
-                self._cluster_type,
+            load_events.extend(
+                replica_scheduler.take_pending_multi_level_load_events(
+                    self.time,
+                    self._replica_id,
+                    self._dp_id,
+                    self._cluster_type,
+                )
             )
         if hasattr(replica_scheduler, "take_pending_layerwise_load_events"):
             load_events.extend(

@@ -890,6 +890,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 "pool_concurrency": 0,
                 "switch_concurrency": 0,
                 "chunk_count": 0,
+                "tail_injection_count": 0,
             }
         if server_id < 0:
             request = self._find_request_by_id(request_id)
@@ -938,7 +939,44 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             "pool_concurrency": int(pool_concurrency),
             "switch_concurrency": int(switch_concurrency),
             "chunk_count": int(chunk_count),
+            "tail_injection_count": int(
+                chunk_count
+                if per_chunk and (actual_gc or predicted_gc)
+                else (
+                    1
+                    if actual_gc or predicted_gc
+                    else 0
+                )
+            ),
         }
+
+    @staticmethod
+    def _analytic_layerwise_decision(
+        *,
+        actual_gc: bool,
+        predicted_gc: bool,
+        predicted_i_ms: float,
+        c_prev_ms: float,
+        recompute_ms: float,
+    ) -> tuple[str, str]:
+        """Choose a layerwise path after the predictor has run.
+
+        A predictor miss is deliberately conservative: it must use the
+        wait-for-LOAD path and must not be allowed to win the numerical
+        LOAD-vs-RECOMPUTE comparison using a no-tail ``I_hat`` value.
+        """
+        if not predicted_gc:
+            reason = (
+                "prediction_miss_forced_load"
+                if actual_gc
+                else "no_tail_forced_load"
+            )
+            return "load", reason
+        if float(predicted_i_ms) >= max(float(c_prev_ms), 0.0) + max(
+            float(recompute_ms), 0.0
+        ):
+            return "recompute", "predicted_tail_exceeds_recompute"
+        return "load", "predicted_load_cheaper"
 
     def _start_analytic_rps_layer_load(
         self, plan, layer_id: int, time: float
@@ -1020,7 +1058,14 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 "size_bytes": int(layer_bytes),
                 "chunk_count": int(timing["chunk_count"]),
                 "actual_gc": bool(actual_gc),
+                "predicted_gc": bool(predicted_gc),
                 "transfer_time_ms": round(float(timing["actual_i_ms"]), 6),
+                "tail_injection_count": int(timing["tail_injection_count"]),
+                "tail_injection_scope": (
+                    "chunk"
+                    if self._rps_analytic_fixed_latency_per_chunk
+                    else "layer"
+                ),
                 "pool_concurrency": int(timing["pool_concurrency"]),
                 "switch_concurrency": int(timing["switch_concurrency"]),
             }
@@ -1094,21 +1139,27 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 predicted_gc=predicted_gc,
                 server_id=int(plan.server_id),
             )
-            recompute_ms = self._layer_recompute_cost_ms(
-                plan.prefix_cached_tokens, next_layer
+            recompute_ms = (
+                self._layer_recompute_cost_ms(
+                    plan.prefix_cached_tokens, next_layer
+                )
+                if predicted_gc
+                else 0.0
             )
             c_prev_ms = max(
                 float(previous_window_ms), float(plan.last_actual_window_ms), 0.0
             )
-            decision = (
-                "recompute"
-                if float(timing["predicted_i_ms"]) >= c_prev_ms + recompute_ms
-                else "load"
+            decision, decision_reason = self._analytic_layerwise_decision(
+                actual_gc=actual_gc,
+                predicted_gc=predicted_gc,
+                predicted_i_ms=float(timing["predicted_i_ms"]),
+                c_prev_ms=c_prev_ms,
+                recompute_ms=recompute_ms,
             )
             plan.layer_decisions[next_layer] = decision
             plan.last_actual_window_ms = c_prev_ms
             if decision == "recompute":
-                plan.recompute_ms[next_layer] = float(recompute_ms)
+                plan.mark_recompute_ready(next_layer, recompute_ms)
             else:
                 load_event = self._start_analytic_rps_layer_load(
                     plan, next_layer, time
@@ -1121,6 +1172,7 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     "request_id": int(plan.request_id),
                     "layer_id": int(next_layer),
                     "decision": decision,
+                    "decision_reason": decision_reason,
                     "d_l_bytes": int(layer_bytes),
                     "cached_prefix_tokens": int(plan.prefix_cached_tokens),
                     "c_prev_actual_ms": round(float(c_prev_ms), 6),
@@ -1128,11 +1180,26 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                         max(float(previous_window_ms), 0.0), 6
                     ),
                     "r_l_ms": round(float(recompute_ms), 6),
-                    "i_hat_ms": round(float(timing["predicted_i_ms"]), 6),
+                    # A predictor miss has no policy estimate.  It is a
+                    # forced LOAD path; do not expose the no-tail fallback as
+                    # an average I_hat.  i_actual_ms remains the physical
+                    # LOAD latency, including the actual tail.
+                    "i_hat_ms": (
+                        round(float(timing["predicted_i_ms"]), 6)
+                        if predicted_gc
+                        else None
+                    ),
                     "i_actual_ms": round(float(timing["actual_i_ms"]), 6),
+                    "prediction_available": bool(predicted_gc),
                     "actual_gc": bool(actual_gc),
                     "predicted_gc": bool(predicted_gc),
                     "chunk_count": int(timing["chunk_count"]),
+                    "tail_injection_count": int(timing["tail_injection_count"]),
+                    "tail_injection_scope": (
+                        "chunk"
+                        if self._rps_analytic_fixed_latency_per_chunk
+                        else "layer"
+                    ),
                     "pool_concurrency": int(timing["pool_concurrency"]),
                     "switch_concurrency": int(timing["switch_concurrency"]),
                     "decision_time_s": round(float(time), 9),
@@ -2724,6 +2791,68 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
             kv.on_load_complete([block_hash], success=False)
         return len(orphaned)
 
+    def _live_layerwise_pending_load_owners(
+        self, request: Request
+    ) -> List[int]:
+        """Return live layerwise plans that own a pending request hash.
+
+        A request can observe ``HIT_PENDING`` for a prefix block that is being
+        loaded by an earlier request.  The normal vLLM prepend rule stops at
+        that request, but this is unsafe for layerwise loads: the owner may be
+        later in the waiting queue and therefore never get admitted far enough
+        to release the pending hash.  Only return owners for which the current
+        request actually shares a gated hash, and only while the owner plan is
+        still incomplete.
+        """
+        kv = getattr(self, "_kv_cache_manager", None)
+        if kv is None:
+            return []
+        pending = set(getattr(kv, "_pending_load_hashes", set()))
+        request_hashes = set(self._get_request_block_hashes(request))
+        dependent_hashes = pending & request_hashes
+        if not dependent_hashes:
+            return []
+
+        live_ids: set[int] = set()
+        for attr in ("_running_requests", "_request_queue", "_waiting_requests"):
+            live_ids.update(
+                int(item.id) for item in getattr(self, attr, [])
+            )
+        live_ids.update(
+            int(req_id)
+            for req_id in getattr(
+                self, "_pending_multi_level_load_requests", set()
+            )
+        )
+
+        owners: List[int] = []
+        for req_id, plan in getattr(self, "_layerwise_load_plans", {}).items():
+            owner_id = int(req_id)
+            if (
+                owner_id == int(request.id)
+                or owner_id not in live_ids
+                or getattr(plan, "is_complete", True)
+            ):
+                continue
+            plan_hashes = set(getattr(plan, "cpu_hashes", []))
+            plan_hashes.update(getattr(plan, "ssd_hashes", []))
+            plan_hashes.update(getattr(plan, "rps_hashes", []))
+            if dependent_hashes & plan_hashes:
+                owners.append(owner_id)
+
+        for req_id, plan in getattr(
+            self, "_pending_multi_level_load_plans", {}
+        ).items():
+            owner_id = int(req_id)
+            if owner_id == int(request.id) or owner_id not in live_ids:
+                continue
+            plan_hashes = set(plan.get("cpu_hashes", []))
+            plan_hashes.update(plan.get("ssd_hashes", []))
+            plan_hashes.update(plan.get("rps_hashes", []))
+            if dependent_hashes & plan_hashes:
+                owners.append(owner_id)
+        return owners
+
     def _get_request_block_hashes(self, request: Request) -> List[object]:
         return list(request.block_hash_ids or [])
 
@@ -3970,15 +4099,18 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                     if analytic_event is not None:
                         events.append(analytic_event)
                     continue
+                analytic_gc_enabled = bool(
+                    getattr(self, "_rps_analytic_gc_enabled", False)
+                )
                 if (
                     plan.next_rps_load_layer < plan.num_layers
-                    and plan.next_rps_load_layer
-                    <= plan.rps_loaded_upto + 1
+                    and (
+                        analytic_gc_enabled
+                        or plan.next_rps_load_layer <= plan.rps_loaded_upto + 1
+                    )
                 ):
                     layer_id = plan.next_rps_load_layer
-                    if bool(
-                        getattr(self, "_rps_analytic_gc_enabled", False)
-                    ):
+                    if analytic_gc_enabled:
                         # Analytical loads must remain strictly contiguous.
                         # A one-layer-ahead decision can be recorded before
                         # the previous load releases the RDMA buffer budget;
@@ -7064,7 +7196,25 @@ class VLLMv1EngineReplicaScheduler(BaseReplicaScheduler):
                 continue
 
             if defer_load:
-                # HIT_PENDING (a copy is being written/loaded): retry later.
+                # HIT_PENDING (a copy is being written/loaded): normally keep
+                # prepend/FIFO semantics.  A live layerwise owner is the one
+                # exception: if the owner is later in this queue, stopping at
+                # the dependent request deadlocks the scheduler because the
+                # owner can never advance far enough to release the hash.
+                pending_owners = self._live_layerwise_pending_load_owners(
+                    request
+                )
+                if pending_owners:
+                    waiting_queue.popleft()
+                    skipped_waiting_requests.append(request)
+                    _log_frontier_vllm_v1_schedule_decision(
+                        {
+                            "event": "pending_load_dependency_skip",
+                            "request_id": request.id,
+                            "owner_request_ids": pending_owners,
+                        }
+                    )
+                    continue
                 break
 
             external_tokens = cpu_tokens + ssd_tokens + rps_tokens

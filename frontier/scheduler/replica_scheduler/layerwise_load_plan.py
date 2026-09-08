@@ -102,6 +102,21 @@ class LayerwiseLoadPlan:
             break
         return ready
 
+    def mark_recompute_ready(self, layer_id: int, delay_ms: float) -> None:
+        """Mark a layer as logically ready without issuing a source load.
+
+        Analytical layerwise scheduling can replace an RPS read with local
+        recompute.  The source cursor must advance past that layer as well;
+        otherwise the next LOAD is rejected as non-contiguous even though the
+        recomputed layer is already part of the ready prefix.
+        """
+        layer = int(layer_id)
+        self.recompute_ms[layer] = float(delay_ms)
+        if self.rps_hashes:
+            self.next_rps_load_layer = max(
+                int(self.next_rps_load_layer), layer + 1
+            )
+
     def __post_init__(self) -> None:
         # CPU-tier hits always stage through host memory (CPU->GPU chain)
         # regardless of the SSD transport; GDS only changes SSD->GPU reads.

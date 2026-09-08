@@ -163,6 +163,13 @@ def create_from_cli_args(cls) -> Any:
         action = None
         field_type = field.type
         help_text = cls.metadata_mapping[field.name].get("help", None)
+        if help_text is not None:
+            # argparse treats percent signs in help strings as interpolation
+            # markers.  Configuration descriptions contain literal modulo
+            # examples such as ``request_id % domains``; escape them before
+            # registering the option so Python 3.14's stricter validation does
+            # not reject an otherwise valid CLI.
+            help_text = str(help_text).replace("%", "%%")
 
         if is_list(field.type):
             assert is_composed_of_primitives(field.type)
@@ -177,11 +184,18 @@ def create_from_cli_args(cls) -> Any:
         elif is_bool(field.type):
             action = BooleanOptionalAction
 
+        # Python 3.14 removed ``type``/``metavar`` from
+        # argparse.BooleanOptionalAction.__init__.  Boolean fields already
+        # carry their conversion in the action, so do not pass the scalar
+        # ``type`` parameter when using that action.  Keeping it for all
+        # other fields preserves the existing CLI behavior on older Python.
         arg_params = {
-            "type": field_type,
-            "action": action,
             "help": help_text,
         }
+        if action is None:
+            arg_params["type"] = field_type
+        else:
+            arg_params["action"] = action
 
         # handle cases with default and default factory args
         if field.default is not MISSING:
